@@ -79,6 +79,7 @@ public data class Contact(
  * [id] is assigned by the world in creation order and never changes.
  * [mass] may be [Float.POSITIVE_INFINITY] for an immovable body (inverse mass 0).
  */
+@Suppress("LongParameterList") // body state record, created via world factories
 public class RigidBody internal constructor(
     public val id: Int,
     position: Vec3,
@@ -91,6 +92,10 @@ public class RigidBody internal constructor(
     public val friction: Float,
     public val gravityScale: Float,
     public val linearDamping: Float,
+    /** Bitmask of layers this body belongs to (collision filtering). */
+    public val collisionLayer: Int = -1,
+    /** Bitmask of layers this body collides with; 0 = ghost for dynamics. */
+    public val collisionMask: Int = -1,
 ) {
     public var position: Vec3 = position
         set(value) {
@@ -109,6 +114,14 @@ public class RigidBody internal constructor(
 
     /** True when the last step produced a contact with normal.y > 0.7. */
     public var isGrounded: Boolean = false
+        internal set
+
+    /**
+     * True after [PhysicsWorld.removeBody]. Removed bodies keep their id
+     * (ids are never reused, so replays and network snapshots stay stable),
+     * but they no longer integrate, collide, raycast or hash.
+     */
+    public var isRemoved: Boolean = false
         internal set
 
     private var accumulatedForce: Vec3 = Vec3.ZERO
@@ -191,6 +204,7 @@ public class PhysicsWorld(
         }
     }
 
+    @Suppress("LongParameterList") // factory with defaulted physical properties
     public fun addSphere(
         position: Vec3,
         radius: Float,
@@ -200,6 +214,8 @@ public class PhysicsWorld(
         friction: Float = 0.5f,
         gravityScale: Float = 1f,
         linearDamping: Float = 0f,
+        collisionLayer: Int = -1,
+        collisionMask: Int = -1,
     ): RigidBody =
         addBody(
             RigidBody(
@@ -214,9 +230,12 @@ public class PhysicsWorld(
                 friction = friction,
                 gravityScale = gravityScale,
                 linearDamping = linearDamping,
+                collisionLayer = collisionLayer,
+                collisionMask = collisionMask,
             ),
         )
 
+    @Suppress("LongParameterList") // factory with defaulted physical properties
     public fun addBox(
         position: Vec3,
         halfExtents: Vec3,
@@ -226,6 +245,8 @@ public class PhysicsWorld(
         friction: Float = 0.5f,
         gravityScale: Float = 1f,
         linearDamping: Float = 0f,
+        collisionLayer: Int = -1,
+        collisionMask: Int = -1,
     ): RigidBody =
         addBody(
             RigidBody(
@@ -240,6 +261,8 @@ public class PhysicsWorld(
                 friction = friction,
                 gravityScale = gravityScale,
                 linearDamping = linearDamping,
+                collisionLayer = collisionLayer,
+                collisionMask = collisionMask,
             ),
         )
 
@@ -263,8 +286,37 @@ public class PhysicsWorld(
         return statics.size - 1
     }
 
-    /** Bodies in ascending id order (snapshot copy). */
-    public fun bodies(): List<RigidBody> = bodies.toList()
+    /** Alive bodies in ascending id order (snapshot copy; removed excluded). */
+    public fun bodies(): List<RigidBody> = bodies.filter { !it.isRemoved }
+
+    /** Number of bodies not removed; the entity-budget view of the world. */
+    public val aliveBodyCount: Int
+        get() = bodies.count { !it.isRemoved }
+
+    /** Total bodies ever created, including removed tombstones. */
+    public val createdBodyCount: Int
+        get() = bodies.size
+
+    public fun isAlive(id: Int): Boolean = id in bodies.indices && !bodies[id].isRemoved
+
+    /**
+     * Removes a body from simulation (despawn). The id is tombstoned, never
+     * reused: later bodies keep ascending ids, so recorded contacts,
+     * snapshots and replays referencing old ids stay unambiguous. Returns
+     * false when the id is unknown or already removed. Removal between
+     * steps is deterministic; removing during a step is not supported.
+     */
+    public fun removeBody(id: Int): Boolean {
+        if (id !in bodies.indices) return false
+        val body = bodies[id]
+        if (body.isRemoved) return false
+        body.isRemoved = true
+        body.velocity = Vec3.ZERO
+        body.isGrounded = false
+        return true
+    }
+
+    public fun removeBody(body: RigidBody): Boolean = removeBody(body.id)
 
     /** Static colliders in insertion order (snapshot copy). */
     public fun staticColliders(): List<StaticCollider> = statics.toList()
@@ -287,6 +339,7 @@ public class PhysicsWorld(
         val dt = fixedTimeStep
         stepCount++
         for (body in bodies) {
+            if (body.isRemoved) continue
             val force = body.takeForce()
             if (body.inverseMass == 0f) continue
             val acceleration = gravity * body.gravityScale + force * body.inverseMass
@@ -301,6 +354,7 @@ public class PhysicsWorld(
         repeat(SOLVER_ITERATIONS) { iteration ->
             resolveDynamicPairs()
             for (body in bodies) {
+                if (body.isRemoved) continue
                 for ((staticIndex, static) in statics.withIndex()) {
                     resolveBodyStatic(body, static, staticIndex, iteration == 0, contacts)
                 }
@@ -344,6 +398,7 @@ public class PhysicsWorld(
     public fun raycast(
         ray: Ray,
         maxDistance: Float = 1000f,
+        layerMask: Int = -1,
     ): RayHit? {
         var best: RayHit? = null
         for ((index, static) in statics.withIndex()) {
@@ -357,6 +412,8 @@ public class PhysicsWorld(
             }
         }
         for (body in bodies) {
+            if (body.isRemoved) continue
+            if (body.collisionLayer and layerMask == 0) continue
             val hit =
                 when (body.shapeKind) {
                     BodyShapeKind.SPHERE -> Raycasts.raySphere(ray, body.sphere(), maxDistance)
@@ -379,6 +436,11 @@ public class PhysicsWorld(
         var hash = FNV_OFFSET
         hash = mix(hash, stepCount)
         for (body in bodies) {
+            if (body.isRemoved) {
+                // Tombstone marker: removal itself is hashed state.
+                hash = mix(hash, -body.id.toLong() - 1L)
+                continue
+            }
             hash = mix(hash, body.id.toLong())
             hash =
                 mix(
@@ -436,6 +498,9 @@ public class PhysicsWorld(
             for (j in i + 1 until bodies.size) {
                 val a = bodies[i]
                 val b = bodies[j]
+                if (a.isRemoved || b.isRemoved) continue
+                if (a.collisionLayer and b.collisionMask == 0) continue
+                if (b.collisionLayer and a.collisionMask == 0) continue
                 if (a.shapeKind != BodyShapeKind.SPHERE || b.shapeKind != BodyShapeKind.SPHERE) {
                     continue
                 }

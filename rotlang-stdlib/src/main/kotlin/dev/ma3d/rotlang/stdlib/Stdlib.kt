@@ -45,6 +45,7 @@ public object RotlangStdlib {
         docs += registerDataLib(registry, randomSeed)
         docs += registerDataFormatsLib(registry)
         docs += registerTimeTextLib(registry)
+        docs += registerGameLib(registry)
         return docs.sortedWith(compareBy({ it.category }, { it.name }))
     }
 
