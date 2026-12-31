@@ -249,7 +249,7 @@ public object DemoScene {
         log.info("Ma3d Editor — Compose Multiplatform desktop frontend")
         log.info("Opened project 'Ma3d Demo', scene 'Demo Level' (34 nodes)")
         log.success("Scene loaded in 41 ms; no missing assets")
-        log.info("Renderer: software viewport placeholder (wireframe projection)")
+        log.info("Viewport: embedded frame bridge (software rasterizer until GPU connects)")
         log.warning("Ground material has no normal map bound (demo content)")
         log.info("Type 'help' in the console for editor commands")
     }
