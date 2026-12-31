@@ -41,6 +41,39 @@ public val captureVariants: List<CaptureVariant> =
             state.play()
         },
         CaptureVariant("editor-compact", 1100, 720) { },
+        CaptureVariant("editor-viewport-frame", 1600, 1000) { state ->
+            // Multi-selection over the embedded rendered frame: gizmo at
+            // the centroid, selection outlines, frame stats overlay.
+            val crates =
+                listOf("Crate_A", "Crate_B", "Crate_C", "Barrel")
+                    .mapNotNull {
+                        state.session.scene.root
+                            .findByName(it)
+                    }
+            state.selectNodesUi(crates)
+            val centroid =
+                crates.fold(dev.ma3d.math.Vec3.ZERO) { acc, node ->
+                    acc + node.worldPosition()
+                } * (1f / crates.size)
+            state.setCamera(
+                state.camera.copy(target = centroid, distance = 10f),
+            )
+        },
+        CaptureVariant("editor-assets", 1600, 1000) { state ->
+            state.togglePanel(EditorPanel.Assets)
+            state.assetBrowser.setQuery("crate")
+            state.assetBrowser.select("assets/models/crate.ma3dmesh")
+            state.refresh()
+        },
+        CaptureVariant("editor-frame-profiler", 1600, 1000) { state ->
+            state.togglePanel(EditorPanel.FrameProfiler)
+            state.activatePanelTab(EditorPanel.FrameProfiler)
+        },
+        CaptureVariant("editor-console-commands", 1600, 1000) { state ->
+            state.executeConsoleCommand("select Crate*")
+            state.executeConsoleCommand("stats")
+            state.executeConsoleCommand("assets ground")
+        },
     )
 
 /**
