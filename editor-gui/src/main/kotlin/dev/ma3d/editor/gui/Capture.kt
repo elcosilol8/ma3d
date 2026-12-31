@@ -1,0 +1,165 @@
+package dev.ma3d.editor.gui
+
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.unit.Density
+import org.jetbrains.skia.EncodedImageFormat
+import java.nio.file.Files
+import java.nio.file.Path
+
+/*
+ * Headless UI capture through [ImageComposeScene].
+ *
+ * The editor UI is rendered off-screen with Skiko's raster surface — no
+ * window, no display, no GPU — and encoded as PNG. This is what CI runs on
+ * ubuntu/windows/macos to produce editor screenshots as build artifacts,
+ * and what the render test uses to prove the GUI actually draws.
+ *
+ * Determinism: the demo scene, layout, camera and console seed are all
+ * fixed, so captures differ between runs only in font rasterization.
+ */
+
+/** One named capture variant (window size plus state preparation). */
+public data class CaptureVariant(
+    public val name: String,
+    public val width: Int,
+    public val height: Int,
+    public val prepare: (EditorGuiState) -> Unit,
+)
+
+/** Capture variants rendered by `--capture-all`. */
+public val captureVariants: List<CaptureVariant> =
+    listOf(
+        CaptureVariant("editor-main", 1600, 1000) { },
+        CaptureVariant("editor-timeline", 1600, 1000) { state ->
+            state.activatePanelTab(EditorPanel.Timeline)
+        },
+        CaptureVariant("editor-material", 1600, 1000) { state ->
+            state.activatePanelTab(EditorPanel.Material)
+            state.selectMaterialNode(5)
+        },
+        CaptureVariant("editor-playing", 1600, 1000) { state ->
+            state.play()
+        },
+        CaptureVariant("editor-compact", 1100, 720) { },
+    )
+
+/**
+ * Renders [state] at [width]x[height] pixels and writes a PNG to [output],
+ * creating parent directories. Returns the written file size in bytes.
+ */
+public fun captureEditorPng(
+    state: EditorGuiState,
+    output: Path,
+    width: Int = 1600,
+    height: Int = 1000,
+): Long {
+    require(width > 0 && height > 0) { "capture size must be positive, was ${width}x$height" }
+    val scene =
+        ImageComposeScene(
+            width = width,
+            height = height,
+            density = Density(1f),
+        ) {
+            EditorApp(state)
+        }
+    try {
+        val image = scene.render()
+        val data =
+            image.encodeToData(EncodedImageFormat.PNG)
+                ?: throw IllegalStateException("Skiko failed to encode the capture as PNG")
+        val parent = output.toAbsolutePath().parent
+        if (parent != null) {
+            Files.createDirectories(parent)
+        }
+        Files.write(output, data.bytes)
+        return data.bytes.size.toLong()
+    } finally {
+        scene.close()
+    }
+}
+
+/**
+ * Renders every [captureVariants] entry into [directory] as
+ * `<variant>.png`, each from a fresh demo state. Returns the written files.
+ */
+public fun captureAllVariants(directory: Path): List<Path> {
+    Files.createDirectories(directory)
+    val written = mutableListOf<Path>()
+    for (variant in captureVariants) {
+        val state = EditorGuiState()
+        variant.prepare(state)
+        val output = directory.resolve("${variant.name}.png")
+        val bytes = captureEditorPng(state, output, variant.width, variant.height)
+        println("capture ${variant.name}: ${variant.width}x${variant.height} -> $output ($bytes bytes)")
+        written.add(output)
+    }
+    return written
+}
+
+/** Parsed command-line options for the editor entry point. */
+public data class EditorArgs(
+    public val captureFile: Path? = null,
+    public val captureAllDir: Path? = null,
+    public val width: Int = 1600,
+    public val height: Int = 1000,
+    public val sceneFile: Path? = null,
+    public val showHelp: Boolean = false,
+)
+
+/**
+ * Parses editor arguments:
+ * - `--capture <file.png>` render one headless capture and exit
+ * - `--capture-all <dir>` render every capture variant and exit
+ * - `--width <px>` / `--height <px>` capture size
+ * - `--scene <file>` open a scene file in the window
+ * - `--help` print usage
+ * Unknown arguments are rejected so CI typos fail loudly.
+ */
+public fun parseEditorArgs(args: Array<String>): EditorArgs {
+    var captureFile: Path? = null
+    var captureAllDir: Path? = null
+    var width = 1600
+    var height = 1000
+    var sceneFile: Path? = null
+    var showHelp = false
+    var index = 0
+
+    fun nextValue(flag: String): String {
+        index++
+        require(index < args.size) { "$flag needs a value" }
+        return args[index]
+    }
+    while (index < args.size) {
+        when (val arg = args[index]) {
+            "--capture" -> captureFile = Path.of(nextValue(arg))
+            "--capture-all" -> captureAllDir = Path.of(nextValue(arg))
+            "--width" ->
+                width = nextValue(arg).toIntOrNull()
+                    ?: throw IllegalArgumentException("--width needs an integer")
+            "--height" ->
+                height = nextValue(arg).toIntOrNull()
+                    ?: throw IllegalArgumentException("--height needs an integer")
+            "--scene" -> sceneFile = Path.of(nextValue(arg))
+            "--help", "-h" -> showHelp = true
+            else -> throw IllegalArgumentException("unknown argument '$arg' (try --help)")
+        }
+        index++
+    }
+    require(width > 0 && height > 0) { "capture size must be positive" }
+    return EditorArgs(captureFile, captureAllDir, width, height, sceneFile, showHelp)
+}
+
+/** Usage text for `--help`. */
+public fun editorUsage(): String =
+    """
+    Ma3d Editor (Compose Multiplatform desktop)
+
+    Usage:
+      editor-gui [--scene <file.ma3dscene>]
+      editor-gui --capture <file.png> [--width <px>] [--height <px>]
+      editor-gui --capture-all <directory>
+      editor-gui --help
+
+    Without capture flags the editor window opens. Capture modes render the
+    UI headlessly with ImageComposeScene (no display needed) and exit.
+    """.trimIndent()
