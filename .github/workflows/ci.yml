@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-14]
+        os: [ubuntu-24.04, windows-2022, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -84,11 +84,13 @@ jobs:
           cache: gradle
       - name: Render vertical slice frames
         run: ./gradlew :samples:vertical-slice:run --args="$PWD/captures/frames" --console=plain
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Frames to video
         run: |
           ls captures/frames
           if ls captures/frames/*.png >/dev/null 2>&1; then
-            ffmpeg -y -framerate 10 -pattern_type glob -i 'captures/frames/*.png' \
+            ffmpeg -y -framerate 2 -start_number 0 -i 'captures/frames/slice-frame-%d.png' \
               -c:v libx264 -pix_fmt yuv420p captures/slice.mp4 || true
           fi
           ls -la captures captures/frames || true
@@ -111,15 +113,24 @@ jobs:
       - name: Assemble debug APK
         working-directory: android-app
         run: ../gradlew assembleDebug --console=plain
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
       - name: Emulator instrumented test + screenshot
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
           arch: x86_64
           profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
           working-directory: android-app
           script: |
             ../gradlew connectedDebugAndroidTest --console=plain
+            adb shell am start -n dev.ma3d.android/.MainActivity
+            sleep 3
             adb shell screencap -p /sdcard/ma3d-android.png
             adb pull /sdcard/ma3d-android.png ../captures-android.png || true
       - name: Upload Android artifacts

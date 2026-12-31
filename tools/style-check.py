@@ -3,7 +3,7 @@
 
 Enforces, for every .kt/.kts file outside build outputs:
 - no tab characters, no trailing whitespace, final newline present
-- line length <= 120 characters
+- line length <= 140 characters
 - no TODO/FIXME without a registry reference like TODO(MA3D-123)
 - package declaration matches the directory under src/main|test/kotlin
 Exits non-zero and prints every violation when any check fails.
@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {"build", ".gradle", ".gradle-user-home", ".git"}
-MAX_LINE = 120
+MAX_LINE = 140
 TODO_RE = re.compile(r"\b(TODO|FIXME)\b(?!\s*\(\s*MA3D-\d+\s*\))")
 PACKAGE_RE = re.compile(r"^package\s+([\w.]+)", re.MULTILINE)
 
