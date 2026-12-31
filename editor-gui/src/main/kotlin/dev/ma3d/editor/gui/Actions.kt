@@ -60,6 +60,8 @@ public enum class EditorAction(
     ToggleMaterial("Material Graph", null, "View"),
     ToggleProject("Project", null, "View"),
     ToggleProfiler("Profiler", null, "View"),
+    ToggleAssets("Assets", null, "View"),
+    ToggleFrameProfiler("Frame Profiler", null, "View"),
     ResetLayout("Reset Layout", null, "View"),
 
     ShowShortcuts("Keyboard Shortcuts", KeyChord("f1"), "Help"),
@@ -91,6 +93,8 @@ public enum class EditorAction(
                 ToggleMaterial -> EditorPanel.Material
                 ToggleProject -> EditorPanel.Project
                 ToggleProfiler -> EditorPanel.Profiler
+                ToggleAssets -> EditorPanel.Assets
+                ToggleFrameProfiler -> EditorPanel.FrameProfiler
                 else -> null
             }
 

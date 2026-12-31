@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import dev.ma3d.core.SceneNode
+import dev.ma3d.editor.AlignMode
 import dev.ma3d.editor.EditorSession
 import dev.ma3d.editor.Gizmo
 import dev.ma3d.editor.GizmoAxis
@@ -14,10 +15,15 @@ import dev.ma3d.editor.InspectorValidation
 import dev.ma3d.editor.KeyChord
 import dev.ma3d.editor.KeyboardWorkflow
 import dev.ma3d.editor.MaterialGraph
+import dev.ma3d.editor.MultiTransform
 import dev.ma3d.editor.PlayState
 import dev.ma3d.editor.ProfilerModel
 import dev.ma3d.editor.ProjectBrowser
+import dev.ma3d.editor.SelectionHistory
+import dev.ma3d.editor.SelectionSets
 import dev.ma3d.editor.Timeline
+import dev.ma3d.editor.TransformPivot
+import dev.ma3d.editor.WorldAxis
 import dev.ma3d.math.Quat
 import dev.ma3d.math.Transform
 import dev.ma3d.math.Vec3
@@ -58,6 +64,39 @@ public class EditorGuiState(
     /** Profiler samples shown in the profiler panel. */
     public val profiler: ProfilerModel = ProfilerModel()
 
+    /** Frame profiler with per-scope budgets (Frame Profiler panel). */
+    public val frameProfiler: FrameProfilerModel = FrameProfilerModel()
+
+    /** Searchable asset browser model (Assets panel). */
+    public val assetBrowser: AssetBrowserModel =
+        AssetBrowserModel(projectBrowser.all())
+
+    /** Named selection sets + structural selection operations. */
+    public val selectionSets: SelectionSets = SelectionSets(session)
+
+    /** Back/forward selection history. */
+    public val selectionHistory: SelectionHistory = SelectionHistory(session)
+
+    /** Embedded-viewport frame bridge (software source until GPU connects). */
+    public val viewportBridge: ViewportBridge = ViewportBridge()
+
+    /** Viewport gesture controller (orbit/pick/gizmo/marquee/bookmarks). */
+    public val viewportController: ViewportController = ViewportController(this)
+
+    /** Console command history (up/down navigation). */
+    public val consoleHistory: ConsoleHistory = ConsoleHistory()
+
+    /** Console command registry (help/completion stay in sync with dispatch). */
+    public val consoleCommands: ConsoleCommandRegistry = buildConsoleRegistry()
+
+    /** User preferences; the single source for grid/labels/snap/camera feel. */
+    public var preferences: EditorPreferences = EditorPreferences()
+        private set
+
+    /** Recent scene files, most recent first (persisted in the workspace). */
+    public var recentScenes: List<String> = emptyList()
+        private set
+
     private val keyboard: KeyboardWorkflow = KeyboardWorkflow(session)
 
     /** Monotonic change counter; reading it subscribes a composable. */
@@ -69,16 +108,16 @@ public class EditorGuiState(
         private set
 
     /** Whether the ground grid is drawn in the viewport. */
-    public var showGrid: Boolean = true
-        private set
+    public val showGrid: Boolean
+        get() = preferences.showGrid
 
     /** Whether node name labels are drawn in the viewport. */
-    public var showLabels: Boolean = true
-        private set
+    public val showLabels: Boolean
+        get() = preferences.showLabels
 
-    /** Whether gizmo dragging snaps (0.25 world units / 15 degrees). */
-    public var snapEnabled: Boolean = false
-        private set
+    /** Whether gizmo dragging snaps (preference step / angle). */
+    public val snapEnabled: Boolean
+        get() = preferences.snapEnabled
 
     /** Hierarchy search text (empty shows the whole tree). */
     public var hierarchyFilter: String = ""
@@ -145,8 +184,10 @@ public class EditorGuiState(
             for (i in 0 until 60) {
                 val wave = kotlin.math.sin(i * 0.35 + base) * base * 0.12
                 profiler.record(scope, base + wave)
+                frameProfiler.record(scope, base + wave)
             }
         }
+        frameProfiler.record("editor-ui", 1.8)
     }
 
     private fun bump() {
@@ -223,6 +264,7 @@ public class EditorGuiState(
     ) {
         runGuarded("Select") {
             session.select(node, additive)
+            selectionHistory.record()
             status("Selected ${node.name}")
         }
         bump()
@@ -230,7 +272,10 @@ public class EditorGuiState(
 
     /** Toggles [node] in the selection (Ctrl+click on a selected row). */
     public fun toggleNode(node: SceneNode) {
-        runGuarded("Toggle selection") { session.toggleSelect(node) }
+        runGuarded("Toggle selection") {
+            session.toggleSelect(node)
+            selectionHistory.record()
+        }
         bump()
     }
 
@@ -583,6 +628,7 @@ public class EditorGuiState(
         runGuarded("Save scene") {
             session.saveSceneToFile(file)
             sceneFile = file
+            noteRecentScene(file)
             console.success("Saved '${session.scene.name}' to $file")
             status("Saved ${file.fileName}")
         }
@@ -594,6 +640,7 @@ public class EditorGuiState(
         runGuarded("Open scene") {
             session.loadSceneFromFile(file)
             sceneFile = file
+            noteRecentScene(file)
             expandAll()
             console.success("Opened '${session.scene.name}' from $file")
             status("Opened ${file.fileName}")
@@ -620,25 +667,45 @@ public class EditorGuiState(
     /** Active gizmo tool. */
     public fun tool(): GizmoMode = gizmo.mode
 
-    /** Toggles gizmo snapping (0.25 units, 15 degrees). */
+    /** Toggles gizmo snapping (preference step / angle). */
     public fun toggleSnap() {
-        snapEnabled = !snapEnabled
-        gizmo.snapStep = if (snapEnabled) 0.25f else 0f
-        gizmo.angleSnapDegrees = if (snapEnabled) 15f else 0f
-        status(if (snapEnabled) "Snapping on (0.25)" else "Snapping off")
+        preferences = preferences.copy(snapEnabled = !preferences.snapEnabled)
+        syncGizmoSnap()
+        status(
+            if (snapEnabled) {
+                "Snapping on (${formatFloat(preferences.snapStep)})"
+            } else {
+                "Snapping off"
+            },
+        )
         bump()
     }
 
     /** Toggles the viewport ground grid. */
     public fun toggleGrid() {
-        showGrid = !showGrid
+        preferences = preferences.copy(showGrid = !preferences.showGrid)
         bump()
     }
 
     /** Toggles viewport node labels. */
     public fun toggleLabels() {
-        showLabels = !showLabels
+        preferences = preferences.copy(showLabels = !preferences.showLabels)
         bump()
+    }
+
+    /** Replaces preferences wholesale (workspace load, console `set`). */
+    public fun applyPreferences(newPreferences: EditorPreferences) {
+        preferences = newPreferences
+        syncGizmoSnap()
+        frameProfiler.setTargetFps(newPreferences.targetFps)
+        viewportBridge.invalidate()
+        bump()
+    }
+
+    private fun syncGizmoSnap() {
+        gizmo.snapStep = if (preferences.snapEnabled) preferences.snapStep else 0f
+        gizmo.angleSnapDegrees =
+            if (preferences.snapEnabled) preferences.angleSnapDegrees else 0f
     }
 
     /** Replaces the viewport camera (orbit/pan/dolly gestures). */
@@ -851,7 +918,8 @@ public class EditorGuiState(
         when (action) {
             EditorAction.ToggleHierarchy, EditorAction.ToggleInspector, EditorAction.ToggleConsole,
             EditorAction.ToggleTimeline, EditorAction.ToggleMaterial, EditorAction.ToggleProject,
-            EditorAction.ToggleProfiler,
+            EditorAction.ToggleProfiler, EditorAction.ToggleAssets,
+            EditorAction.ToggleFrameProfiler,
             -> action.panel?.let { togglePanel(it) }
             EditorAction.ResetLayout -> resetLayout()
             EditorAction.ShowShortcuts -> {
@@ -895,6 +963,29 @@ public class EditorGuiState(
             dispatch(action)
             return true
         }
+        if (chord.alt && chord.key == "arrowleft") {
+            selectionBack()
+            return true
+        }
+        if (chord.alt && chord.key == "arrowright") {
+            selectionForward()
+            return true
+        }
+        val digit = chord.key.toIntOrNull()
+        if (chord.alt ||
+            chord.key == "home" ||
+            chord.key == "+" ||
+            chord.key == "-" ||
+            chord.key == "=" ||
+            (digit != null && digit in 1..9)
+        ) {
+            val consumed =
+                viewportController.onCameraKey(
+                    chord.key.lowercase(),
+                    ViewportModifiers(ctrl = chord.ctrl, shift = chord.shift, alt = chord.alt),
+                )
+            if (consumed) return true
+        }
         val result = keyboard.handle(chord)
         if (result != null) {
             status(result)
@@ -907,40 +998,116 @@ public class EditorGuiState(
     // ----- console commands -----
 
     /**
-     * Executes one console command line. Supported: `help`, `clear`,
-     * `nodes`, `select <name>`, `add <name>`, `delete`, `duplicate`,
-     * `undo`, `redo`, `play`, `stop`, `save`, `frame`, `layout`.
-     * Unknown commands are reported as errors, never thrown.
+     * Executes one console command line through the registry-backed
+     * language (quoting, aliases, help, suggestions). Unknown commands and
+     * bad arguments are reported as console errors, never thrown.
+     * Run `help` for the full list, `help <cmd>` for one command.
      */
     public fun executeConsoleCommand(raw: String) {
-        val line = raw.trim()
-        if (line.isEmpty()) return
-        console.command("> $line")
-        val parts = line.split(Regex("\\s+"), limit = 2)
-        val verb = parts[0].lowercase()
-        val argument = parts.getOrNull(1)?.trim().orEmpty()
+        val parsed =
+            try {
+                CommandLineParser.parse(raw)
+            } catch (e: IllegalArgumentException) {
+                console.error(e.message ?: "bad command line")
+                bump()
+                return
+            } ?: return
+        console.command("> ${raw.trim()}")
+        consoleHistory.record(raw.trim())
+        val spec = consoleCommands.find(parsed.verb)
+        if (spec == null) {
+            console.error(consoleCommands.helpFor(parsed.verb))
+            bump()
+            return
+        }
+        try {
+            dispatchConsoleCommand(spec.name, parsed)
+        } catch (e: IllegalArgumentException) {
+            console.error("${spec.name}: ${e.message}")
+            console.info("usage: ${spec.usage}")
+        } catch (e: IllegalStateException) {
+            console.error("${spec.name}: ${e.message}")
+        }
+        bump()
+    }
+
+    /** Tab-completion for the console input box. */
+    public fun completeConsole(line: String): ConsoleCompleter.Completion {
+        val completer =
+            ConsoleCompleter(consoleCommands) { verb ->
+                when (verb) {
+                    "select", "focus" ->
+                        session.hierarchy().map { it.node.name }
+                    "panel" -> EditorPanel.entries.map { it.id }
+                    "set", "get" -> EditorPreferences.KEYS
+                    "view" -> listOf("front", "back", "left", "right", "top", "bottom", "iso")
+                    "tool" -> listOf("translate", "rotate", "scale")
+                    "set-save", "set-recall", "set-delete" -> selectionSets.names()
+                    "align" -> listOf("x", "y", "z", "min", "center", "max")
+                    "help" -> consoleCommands.all().map { it.name }
+                    else -> emptyList()
+                }
+            }
+        return completer.complete(line)
+    }
+
+    private fun dispatchConsoleCommand(
+        verb: String,
+        parsed: ParsedCommand,
+    ) {
+        val handled =
+            dispatchConsoleScene(verb, parsed) ||
+                dispatchConsoleView(verb, parsed) ||
+                dispatchConsoleTransform(verb, parsed) ||
+                dispatchConsoleSystem(verb, parsed) ||
+                dispatchConsoleSets(verb, parsed)
+        if (!handled) {
+            console.error(consoleCommands.helpFor(verb))
+        }
+    }
+
+    private fun dispatchConsoleScene(
+        verb: String,
+        parsed: ParsedCommand,
+    ): Boolean {
+        val args = parsed.arguments
         when (verb) {
             "help" -> {
-                console.info("Commands: help, clear, nodes, select <name>, add <name>,")
-                console.info("  delete, duplicate, undo, redo, play, stop, save, frame, layout")
+                if (args.isEmpty()) {
+                    console.info("Editor commands (help <cmd> for details):")
+                    for (line in consoleCommands.helpLines()) {
+                        console.info("  $line")
+                    }
+                } else {
+                    console.info(consoleCommands.helpFor(args.first()))
+                }
             }
             "clear" -> console.clear()
+            "echo" -> console.info(parsed.tail())
             "nodes" -> {
                 for (entry in session.hierarchy()) {
                     console.info("${"  ".repeat(entry.depth)}${entry.node.name}")
                 }
             }
-            "select" -> {
-                val node = session.scene.root.findByName(argument)
-                if (node == null) {
-                    console.error("No node named '$argument'")
-                } else {
-                    selectNode(node)
-                }
+            "select" -> consoleSelect(args, parsed)
+            "select-all" -> selectAll()
+            "select-none" -> clearSelection()
+            "select-similar" -> {
+                val count = selectionSets.selectSimilar()
+                selectionHistory.record()
+                console.info("Selected $count similar node(s)")
+                bump()
             }
-            "add" -> addNode(argument.ifEmpty { "Node" })
+            "invert" -> {
+                val count = selectionSets.invertSelection()
+                selectionHistory.record()
+                console.info("Inverted selection: $count node(s)")
+                bump()
+            }
+            "add" -> addNode(parsed.tail().ifEmpty { "Node" })
             "delete" -> deleteSelected()
             "duplicate" -> duplicateSelected()
+            "array" -> consoleArray(args)
             "undo" -> undo()
             "redo" -> redo()
             "play" -> play()
@@ -953,11 +1120,598 @@ public class EditorGuiState(
                     console.warning("Scene has no file yet; use File > Save Scene As")
                 }
             }
+            else -> return false
+        }
+        return true
+    }
+
+    private fun dispatchConsoleView(
+        verb: String,
+        parsed: ParsedCommand,
+    ): Boolean {
+        val args = parsed.arguments
+        when (verb) {
             "frame" -> frameSelection()
+            "frame-all" -> frameAll()
             "layout" -> console.info(dock.serialize())
-            else -> console.error("Unknown command '$verb' (try 'help')")
+            "layout-reset" -> resetLayout()
+            "panel" -> consolePanel(args)
+            "tool" -> consoleTool(args)
+            "snap" -> toggleSnap()
+            "grid" -> toggleGrid()
+            "labels" -> toggleLabels()
+            "view" -> {
+                val name = args.firstOrNull() ?: throw IllegalArgumentException("view needs a name")
+                if (!viewportController.presetView(name)) {
+                    throw IllegalArgumentException("unknown view '$name'")
+                }
+                console.info("View: $name")
+            }
+            "camera" -> consoleCamera(args)
+            else -> return false
+        }
+        return true
+    }
+
+    private fun dispatchConsoleTransform(
+        verb: String,
+        parsed: ParsedCommand,
+    ): Boolean {
+        val args = parsed.arguments
+        when (verb) {
+            "move" -> {
+                val delta = parseVec3(args, "move")
+                moveSelected(delta)
+            }
+            "rotate" -> {
+                val degrees =
+                    args.firstOrNull()?.toFloatOrNull()
+                        ?: throw IllegalArgumentException("rotate needs degrees")
+                rotateSelection(Vec3.UP, degrees)
+            }
+            "scale" -> {
+                val factor =
+                    args.firstOrNull()?.toFloatOrNull()
+                        ?: throw IllegalArgumentException("scale needs a factor")
+                scaleSelection(Vec3(factor, factor, factor))
+            }
+            "align" -> consoleAlign(args)
+            "distribute" -> distributeSelection(parseAxis(args.firstOrNull()))
+            "mirror" -> mirrorSelection(parseAxis(args.firstOrNull()))
+            "drop" -> dropSelectionToFloor()
+            "snap-grid" -> snapSelectionToGrid()
+            else -> return false
+        }
+        return true
+    }
+
+    private fun dispatchConsoleSystem(
+        verb: String,
+        parsed: ParsedCommand,
+    ): Boolean {
+        val args = parsed.arguments
+        when (verb) {
+            "set" -> consoleSetPreference(args)
+            "get" -> consoleGetPreference(args)
+            "stats" -> {
+                for (line in frameProfiler.reportText().lines()) {
+                    if (line.isNotBlank()) console.info(line)
+                }
+                val frame = viewportBridge.mailbox.latest
+                if (frame != null) {
+                    console.info(
+                        "viewport frame ${frame.widthPx}x${frame.heightPx} " +
+                            "from ${viewportBridge.source.name} " +
+                            "(${FrameProfilerModel.formatMillis(frame.stats.renderMillis)} ms, " +
+                            "${frame.stats.drawCalls} draws, ${frame.stats.triangles} tris)",
+                    )
+                }
+            }
+            "assets" -> consoleAssets(args)
+            else -> return false
+        }
+        return true
+    }
+
+    private fun dispatchConsoleSets(
+        verb: String,
+        parsed: ParsedCommand,
+    ): Boolean {
+        val args = parsed.arguments
+        when (verb) {
+            "set-save" -> {
+                val name = parsed.tail()
+                if (name.isEmpty()) throw IllegalArgumentException("set-save needs a name")
+                saveSelectionSet(name)
+            }
+            "set-recall" -> {
+                val name = parsed.tail()
+                if (name.isEmpty()) throw IllegalArgumentException("set-recall needs a name")
+                recallSelectionSet(name)
+            }
+            "set-list" -> {
+                val lines = selectionSets.describe()
+                if (lines.isEmpty()) {
+                    console.info("No selection sets saved")
+                } else {
+                    lines.forEach { console.info(it) }
+                }
+            }
+            "set-delete" -> {
+                val name = parsed.tail()
+                if (selectionSets.delete(name)) {
+                    console.info("Deleted selection set '$name'")
+                } else {
+                    console.error("No selection set named '$name'")
+                }
+                bump()
+            }
+            "history" -> {
+                consoleHistory.entries().forEachIndexed { index, line ->
+                    console.info("${index + 1}  $line")
+                }
+            }
+            "workspace-save" -> {
+                val path = args.firstOrNull()?.let { Path.of(it) } ?: WorkspaceStore.defaultFile()
+                saveWorkspaceTo(path)
+            }
+            "workspace-load" -> {
+                val path = args.firstOrNull()?.let { Path.of(it) } ?: WorkspaceStore.defaultFile()
+                loadWorkspaceFrom(path)
+            }
+            "focus" -> {
+                val name = parsed.tail()
+                val node = session.scene.root.findByName(name)
+                if (node == null) {
+                    console.error("No node named '$name'")
+                } else {
+                    selectNode(node)
+                    frameSelection()
+                }
+            }
+            else -> return false
+        }
+        return true
+    }
+
+    private fun consoleSelect(
+        args: List<String>,
+        parsed: ParsedCommand,
+    ) {
+        if (args.isEmpty()) throw IllegalArgumentException("select needs a name or pattern")
+        val pattern = parsed.tail()
+        val exact = session.scene.root.findByName(pattern)
+        if (exact != null) {
+            selectNode(exact)
+            selectionHistory.record()
+            return
+        }
+        val count = selectionSets.selectByNamePattern(pattern)
+        if (count == 0) {
+            console.error("No node matches '$pattern'")
+        } else {
+            selectionHistory.record()
+            console.info("Selected $count node(s) matching '$pattern'")
+            status("Selected $count node(s)")
         }
         bump()
+    }
+
+    private fun consoleArray(args: List<String>) {
+        val count =
+            args.getOrNull(0)?.toIntOrNull()
+                ?: throw IllegalArgumentException("array needs a count")
+        val step =
+            if (args.size >= 4) {
+                parseVec3(args.drop(1), "array")
+            } else {
+                Vec3(2f, 0f, 0f)
+            }
+        duplicateArray(count, step)
+    }
+
+    private fun consolePanel(args: List<String>) {
+        val id = args.firstOrNull() ?: throw IllegalArgumentException("panel needs a panel id")
+        val panel =
+            EditorPanel.byId(id.lowercase())
+                ?: throw IllegalArgumentException(
+                    "unknown panel '$id' (have: ${EditorPanel.entries.joinToString { it.id }})",
+                )
+        togglePanel(panel)
+    }
+
+    private fun consoleTool(args: List<String>) {
+        when (args.firstOrNull()?.lowercase()) {
+            "translate", "move" -> setTool(GizmoMode.TRANSLATE)
+            "rotate" -> setTool(GizmoMode.ROTATE)
+            "scale" -> setTool(GizmoMode.SCALE)
+            else -> throw IllegalArgumentException("tool needs translate|rotate|scale")
+        }
+    }
+
+    private fun consoleCamera(args: List<String>) {
+        val camera = this.camera
+        when (args.firstOrNull()?.lowercase()) {
+            null, "show" ->
+                console.info(
+                    "camera target=${formatVec3(camera.target)} yaw=${formatFloat(camera.yawDegrees)} " +
+                        "pitch=${formatFloat(camera.pitchDegrees)} dist=${formatFloat(camera.distance)} " +
+                        "fov=${formatFloat(camera.fovDegrees)}",
+                )
+            "reset" -> setCamera(OrbitCamera())
+            "bookmark" -> {
+                val slot =
+                    args.getOrNull(1)?.toIntOrNull()
+                        ?: throw IllegalArgumentException("camera bookmark needs a slot 1..9")
+                if (slot !in 1..9) throw IllegalArgumentException("slot must be in 1..9")
+                viewportController.bookmarks[slot] = CameraBookmark(slot, camera)
+                console.info("Camera bookmark $slot stored")
+                bump()
+            }
+            "recall" -> {
+                val slot =
+                    args.getOrNull(1)?.toIntOrNull()
+                        ?: throw IllegalArgumentException("camera recall needs a slot 1..9")
+                val bookmark = viewportController.bookmarks[slot]
+                if (bookmark == null) {
+                    console.error("No camera bookmark in slot $slot")
+                } else {
+                    setCamera(bookmark.camera)
+                }
+            }
+            else -> throw IllegalArgumentException("camera show|reset|bookmark <n>|recall <n>")
+        }
+    }
+
+    private fun consoleAlign(args: List<String>) {
+        val axis = parseAxis(args.getOrNull(0))
+        val mode =
+            when (args.getOrNull(1)?.lowercase()) {
+                null, "center" -> AlignMode.CENTER
+                "min" -> AlignMode.MIN
+                "max" -> AlignMode.MAX
+                else -> throw IllegalArgumentException("align mode must be min|center|max")
+            }
+        alignSelection(axis, mode)
+    }
+
+    private fun consoleSetPreference(args: List<String>) {
+        if (args.isEmpty()) {
+            for (key in EditorPreferences.KEYS) {
+                console.info("$key = ${preferences.valueOf(key)}")
+            }
+            return
+        }
+        val key = args[0]
+        val value =
+            args.getOrNull(1)
+                ?: throw IllegalArgumentException("set $key needs a value")
+        val updated =
+            preferences.withKey(key, value)
+                ?: throw IllegalArgumentException(
+                    "unknown preference '$key' (have: ${EditorPreferences.KEYS.joinToString()})",
+                )
+        applyPreferences(updated)
+        console.success("$key = ${preferences.valueOf(key)}")
+    }
+
+    private fun consoleGetPreference(args: List<String>) {
+        val key = args.firstOrNull() ?: throw IllegalArgumentException("get needs a key")
+        val value =
+            preferences.valueOf(key)
+                ?: throw IllegalArgumentException("unknown preference '$key'")
+        console.info("$key = $value")
+    }
+
+    private fun consoleAssets(args: List<String>) {
+        val query = args.joinToString(" ")
+        assetBrowser.setQuery(query)
+        val visible = assetBrowser.visible()
+        console.info("${visible.size} asset(s) matching '${query.ifEmpty { "*" }}':")
+        for (item in visible.take(20)) {
+            console.info("  ${item.path} (${item.kind.label}, ${formatBytes(item.sizeBytes)})")
+        }
+        if (visible.size > 20) console.info("  … and ${visible.size - 20} more")
+        bump()
+    }
+
+    private fun parseAxis(token: String?): WorldAxis =
+        when (token?.lowercase()) {
+            null, "x" -> WorldAxis.X
+            "y" -> WorldAxis.Y
+            "z" -> WorldAxis.Z
+            else -> throw IllegalArgumentException("axis must be x|y|z")
+        }
+
+    private fun parseVec3(
+        args: List<String>,
+        verb: String,
+    ): Vec3 {
+        if (args.size < 3) throw IllegalArgumentException("$verb needs x y z")
+        val values =
+            args.take(3).map { token ->
+                token.toFloatOrNull()
+                    ?: throw IllegalArgumentException("$verb: '$token' is not a number")
+            }
+        return Vec3(values[0], values[1], values[2])
+    }
+
+    // ----- multi-selection transforms (wave 4) -----
+
+    /** Selects [nodes] from the UI (marquee/assets), optionally additive. */
+    public fun selectNodesUi(
+        nodes: List<SceneNode>,
+        additive: Boolean = false,
+    ) {
+        runGuarded("Select") {
+            val merged =
+                if (additive) {
+                    (session.selection + nodes).distinctByIdentity()
+                } else {
+                    nodes
+                }
+            session.selectNodes(merged)
+            selectionHistory.record()
+            status("Selected ${session.selection.size} node(s)")
+        }
+        bump()
+    }
+
+    /**
+     * Commits a viewport gizmo drag over [nodes] from their drag-start
+     * transforms as ONE undoable command (multi-selection aware).
+     * Returns how many nodes moved.
+     */
+    public fun applyGizmoDragSelection(
+        nodes: List<SceneNode>,
+        startTransforms: List<Transform>,
+        axis: GizmoAxis,
+        delta: Vec3,
+        pivotWorld: Vec3,
+    ): Int {
+        var applied = 0
+        runGuarded("Gizmo drag") {
+            applied =
+                MultiTransform.gizmoDragSelection(
+                    session = session,
+                    nodes = nodes,
+                    startTransforms = startTransforms,
+                    mode = gizmo.mode,
+                    axis = axis,
+                    delta = delta,
+                    pivotWorld = pivotWorld,
+                    snapStep = if (snapEnabled) preferences.snapStep else 0f,
+                    angleSnapDegrees =
+                        if (snapEnabled) preferences.angleSnapDegrees else 0f,
+                )
+            if (applied > 0) {
+                status("${gizmo.mode.name.lowercase().replaceFirstChar { it.uppercase() }} $applied node(s)")
+            }
+        }
+        bump()
+        return applied
+    }
+
+    /** Rotates the selection around its centroid (one undo step). */
+    public fun rotateSelection(
+        axis: Vec3,
+        angleDegrees: Float,
+    ): Int {
+        var applied = 0
+        runGuarded("Rotate selection") {
+            applied =
+                MultiTransform.rotateSelection(
+                    session,
+                    axis,
+                    angleDegrees * OrbitCamera.DEG_TO_RAD,
+                    TransformPivot.CENTROID,
+                    if (snapEnabled) preferences.angleSnapDegrees else 0f,
+                )
+            if (applied > 0) status("Rotated $applied node(s)")
+        }
+        bump()
+        return applied
+    }
+
+    /** Scales the selection about its centroid (one undo step). */
+    public fun scaleSelection(factors: Vec3): Int {
+        var applied = 0
+        runGuarded("Scale selection") {
+            applied = MultiTransform.scaleSelection(session, factors)
+            if (applied > 0) status("Scaled $applied node(s)")
+        }
+        bump()
+        return applied
+    }
+
+    /** Aligns the selection along [axis] (one undo step). */
+    public fun alignSelection(
+        axis: WorldAxis,
+        mode: AlignMode,
+    ): Int {
+        var applied = 0
+        runGuarded("Align") {
+            applied = MultiTransform.alignSelection(session, axis, mode)
+            status(if (applied > 0) "Aligned $applied node(s)" else "Nothing to align")
+        }
+        bump()
+        return applied
+    }
+
+    /** Distributes the selection evenly along [axis] (one undo step). */
+    public fun distributeSelection(axis: WorldAxis): Int {
+        var applied = 0
+        runGuarded("Distribute") {
+            applied = MultiTransform.distributeSelection(session, axis)
+            status(if (applied > 0) "Distributed selection" else "Need 3+ nodes to distribute")
+        }
+        bump()
+        return applied
+    }
+
+    /** Mirrors the selection across a world plane (one undo step). */
+    public fun mirrorSelection(axis: WorldAxis): Int {
+        var applied = 0
+        runGuarded("Mirror") {
+            applied = MultiTransform.mirrorSelection(session, axis)
+            if (applied > 0) status("Mirrored $applied node(s)")
+        }
+        bump()
+        return applied
+    }
+
+    /** Drops the selection onto the ground plane (one undo step). */
+    public fun dropSelectionToFloor(): Int {
+        var applied = 0
+        runGuarded("Drop to floor") {
+            applied = MultiTransform.dropSelectionToFloor(session)
+            if (applied > 0) status("Dropped $applied node(s) to floor")
+        }
+        bump()
+        return applied
+    }
+
+    /** Snaps selection positions to the preference grid (one undo step). */
+    public fun snapSelectionToGrid(): Int {
+        var applied = 0
+        runGuarded("Snap to grid") {
+            applied = MultiTransform.snapSelectionToGrid(session, preferences.snapStep)
+            if (applied > 0) status("Snapped $applied node(s)")
+        }
+        bump()
+        return applied
+    }
+
+    /** Linear duplicate array of the primary selection (one undo step). */
+    public fun duplicateArray(
+        count: Int,
+        step: Vec3,
+    ): Int {
+        var created = 0
+        runGuarded("Array") {
+            created = MultiTransform.duplicateLinearArray(session, count, step).size
+            if (created > 0) {
+                console.success("Array created $created cop(ies)")
+                status("Array x$count")
+            }
+        }
+        bump()
+        return created
+    }
+
+    // ----- selection sets / history -----
+
+    /** Saves the current selection as a named set. */
+    public fun saveSelectionSet(name: String): Boolean {
+        val saved = selectionSets.saveCurrent(name)
+        if (saved == null) {
+            status("Select nodes before saving a set")
+        } else {
+            console.success("Selection set '${saved.name}' saved (${saved.size} nodes)")
+            status("Saved set ${saved.name}")
+        }
+        bump()
+        return saved != null
+    }
+
+    /** Recalls a named selection set. */
+    public fun recallSelectionSet(
+        name: String,
+        additive: Boolean = false,
+    ): Int {
+        val count = selectionSets.recall(name, additive)
+        when {
+            count < 0 -> console.error("No selection set named '$name'")
+            count == 0 -> console.warning("Selection set '$name' is empty now")
+            else -> status("Recalled set $name ($count nodes)")
+        }
+        if (count > 0) selectionHistory.record()
+        bump()
+        return count
+    }
+
+    /** Steps back in selection history. */
+    public fun selectionBack(): Int {
+        val count = selectionHistory.back()
+        if (count >= 0) status("Selection back ($count nodes)")
+        bump()
+        return count
+    }
+
+    /** Steps forward in selection history. */
+    public fun selectionForward(): Int {
+        val count = selectionHistory.forward()
+        if (count >= 0) status("Selection forward ($count nodes)")
+        bump()
+        return count
+    }
+
+    // ----- workspace persistence -----
+
+    /** Current workspace snapshot (preferences/layout/camera/bookmarks/…). */
+    public fun currentWorkspace(): EditorWorkspace =
+        EditorWorkspace(
+            preferences = preferences,
+            layoutText = dock.serialize(),
+            camera = camera,
+            bookmarks = viewportController.bookmarks.toMap(),
+            recentScenes = recentScenes,
+            consoleHistory = consoleHistory.entries(),
+        )
+
+    /** Applies a loaded workspace; returns warnings worth showing. */
+    public fun applyWorkspace(workspace: EditorWorkspace): List<String> {
+        val warnings = mutableListOf<String>()
+        applyPreferences(workspace.preferences)
+        workspace.layoutText?.let { layout ->
+            try {
+                dock.restoreFrom(GuiDockLayout.parse(layout))
+            } catch (e: IllegalArgumentException) {
+                warnings += "ignored invalid saved layout: ${e.message}"
+            }
+        }
+        workspace.camera?.let { saved -> camera = saved }
+        viewportController.bookmarks.clear()
+        viewportController.bookmarks.putAll(workspace.bookmarks)
+        recentScenes = workspace.recentScenes
+        consoleHistory.clear()
+        for (line in workspace.consoleHistory) {
+            consoleHistory.record(line)
+        }
+        status("Workspace restored")
+        bump()
+        return warnings
+    }
+
+    /** Saves the workspace to [file] (atomic write via [WorkspaceStore]). */
+    public fun saveWorkspaceTo(file: Path) {
+        runGuarded("Save workspace") {
+            WorkspaceStore.saveToFile(currentWorkspace(), file)
+            console.success("Workspace saved to $file")
+            status("Workspace saved")
+        }
+        bump()
+    }
+
+    /** Loads and applies the workspace at [file]; warnings go to console. */
+    public fun loadWorkspaceFrom(file: Path) {
+        runGuarded("Load workspace") {
+            val result = WorkspaceStore.loadFromFile(file)
+            for (warning in result.warnings) {
+                console.warning(warning)
+            }
+            for (warning in applyWorkspace(result.workspace)) {
+                console.warning(warning)
+            }
+            console.success("Workspace loaded from $file")
+        }
+        bump()
+    }
+
+    /** Notes a scene file in the recents list (persisted with workspace). */
+    public fun noteRecentScene(file: Path) {
+        recentScenes =
+            currentWorkspace().withRecentScene(file.toString()).recentScenes
     }
 
     // ----- helpers -----
@@ -1003,3 +1757,76 @@ public fun formatFloat(value: Float): String {
 
 /** Formats a [Vec3] as `(x, y, z)` with [formatFloat] components. */
 public fun formatVec3(value: Vec3): String = "(${formatFloat(value.x)}, ${formatFloat(value.y)}, ${formatFloat(value.z)})"
+
+/** Builtin console commands, registered once per editor state. */
+public fun buildConsoleRegistry(): ConsoleCommandRegistry {
+    val registry = ConsoleCommandRegistry()
+
+    fun spec(
+        name: String,
+        usage: String,
+        description: String,
+        aliases: List<String> = emptyList(),
+    ) {
+        registry.register(ConsoleCommandSpec(name, usage, description, aliases))
+    }
+    spec("help", "help [cmd]", "List commands or explain one", listOf("?"))
+    spec("clear", "clear", "Clear the console")
+    spec("echo", "echo <text>", "Print text to the console")
+    spec("nodes", "nodes", "List scene nodes")
+    spec("select", "select <name|pattern>", "Select by name or wildcard pattern", listOf("sel"))
+    spec("select-all", "select-all", "Select every node")
+    spec("select-none", "select-none", "Clear the selection")
+    spec("select-similar", "select-similar", "Select nodes like the primary selection")
+    spec("invert", "invert", "Invert the selection")
+    spec("focus", "focus <name>", "Select and frame a node")
+    spec("add", "add [name]", "Add a node under the selection")
+    spec("delete", "delete", "Delete the selection", listOf("del"))
+    spec("duplicate", "duplicate", "Duplicate the primary selection", listOf("dup"))
+    spec("array", "array <count> [x y z]", "Duplicate in a linear array")
+    spec("undo", "undo", "Undo one step")
+    spec("redo", "redo", "Redo one step")
+    spec("play", "play", "Enter play mode")
+    spec("stop", "stop", "Leave play mode, restoring the scene")
+    spec("save", "save", "Save the scene to its file")
+    spec("frame", "frame", "Frame the selection in the viewport")
+    spec("frame-all", "frame-all", "Frame the whole scene")
+    spec("layout", "layout", "Print the dock layout")
+    spec("layout-reset", "layout-reset", "Restore the default layout")
+    spec("panel", "panel <id>", "Toggle a dock panel")
+    spec("tool", "tool <translate|rotate|scale>", "Switch the gizmo tool")
+    spec("snap", "snap", "Toggle gizmo snapping")
+    spec("grid", "grid", "Toggle the viewport grid")
+    spec("labels", "labels", "Toggle viewport labels")
+    spec("view", "view <front|back|left|right|top|bottom|iso>", "Preset camera view")
+    spec("camera", "camera [show|reset|bookmark n|recall n]", "Inspect/store/recall the camera")
+    spec("move", "move <x> <y> <z>", "Move the selection by a delta")
+    spec("rotate", "rotate <degrees>", "Rotate the selection around Y")
+    spec("scale", "scale <factor>", "Scale the selection about its centroid")
+    spec("align", "align <x|y|z> [min|center|max]", "Align the selection")
+    spec("distribute", "distribute <x|y|z>", "Distribute the selection evenly")
+    spec("mirror", "mirror <x|y|z>", "Mirror the selection across a plane")
+    spec("drop", "drop", "Drop the selection onto the floor")
+    spec("snap-grid", "snap-grid", "Snap selection positions to the grid")
+    spec("set", "set [key value]", "Show or set a preference")
+    spec("get", "get <key>", "Show one preference")
+    spec("stats", "stats", "Frame profiler + viewport frame statistics")
+    spec("assets", "assets [query]", "Search project assets")
+    spec("set-save", "set-save <name>", "Save the selection as a named set")
+    spec("set-recall", "set-recall <name>", "Recall a named selection set")
+    spec("set-list", "set-list", "List selection sets")
+    spec("set-delete", "set-delete <name>", "Delete a selection set")
+    spec("history", "history", "Show console command history")
+    spec("workspace-save", "workspace-save [file]", "Persist layout/preferences/camera")
+    spec("workspace-load", "workspace-load [file]", "Restore layout/preferences/camera")
+    return registry
+}
+
+/** Identity-based de-duplication for node lists (selection merging). */
+private fun List<SceneNode>.distinctByIdentity(): List<SceneNode> {
+    val result = mutableListOf<SceneNode>()
+    for (node in this) {
+        if (result.none { it === node }) result.add(node)
+    }
+    return result
+}
