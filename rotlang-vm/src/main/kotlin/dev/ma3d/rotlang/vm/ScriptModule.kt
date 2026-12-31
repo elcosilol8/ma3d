@@ -236,6 +236,25 @@ public class ScriptModule(
         return result
     }
 
+    /**
+     * Writes a mutable global, e.g. restoring tuning state from a save game.
+     * Returns false when not loaded, the global is unknown, or it is not
+     * declared mutable. The value kind must match the current value kind.
+     */
+    public fun setGlobal(
+        name: String,
+        value: RotValue,
+    ): Boolean {
+        val current = module ?: return false
+        val store = globals ?: return false
+        val index = current.globals.indexOfFirst { it.name == name }
+        if (index < 0 || !current.globals[index].mutable) return false
+        val existing = store.values[index]
+        if (existing != null && existing::class != value::class) return false
+        store.values[index] = value
+        return true
+    }
+
     /** Compiles and loads [source], replacing any previous module and state. */
     public fun load(source: String): LoadResult {
         file = null
