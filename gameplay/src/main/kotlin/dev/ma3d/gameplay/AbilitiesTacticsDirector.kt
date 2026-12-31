@@ -802,6 +802,25 @@ public class DifficultyDirector(
         phaseTimer = 0f
         orderTimer = 0f
     }
+
+    /** Current phase timer in seconds, for save games. */
+    public fun phaseTimerSeconds(): Float = phaseTimer
+
+    /** Restores director state from a save game. */
+    public fun restoreState(
+        phaseName: String,
+        intensity: Float,
+        skillEstimate: Float,
+        phaseTimerSeconds: Float,
+    ) {
+        phase =
+            runCatching { DirectorPhase.valueOf(phaseName) }
+                .getOrDefault(DirectorPhase.BUILD_UP)
+        this.intensity = max(0f, intensity)
+        this.skillEstimate = skillEstimate.coerceIn(0.2f, 3f)
+        phaseTimer = max(0f, phaseTimerSeconds)
+        orderTimer = 0f
+    }
 }
 
 public data class EnemyScaling(
