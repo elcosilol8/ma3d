@@ -1,5 +1,13 @@
 // Root project: module conventions live in build-logic.
 // This file intentionally declares no production code.
+// Kotlin plugins are declared apply-false here so every subproject shares
+// one classloader for the Kotlin Gradle plugin; without this, creating
+// native (linuxX64) tasks in kmp-core fails with a build-service
+// classloader conflict against sibling JVM modules (wave 4 lane B).
+plugins {
+    alias(libs.plugins.kotlin.multiplatform) apply false
+    alias(libs.plugins.kotlin.jvm) apply false
+}
 tasks.register("verifyAll") {
     group = "verification"
     description = "Runs style check, compilation and tests for every module."

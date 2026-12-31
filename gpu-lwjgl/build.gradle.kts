@@ -55,6 +55,12 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
+    // Native Vulkan tests print device + operation/VkResult diagnostics
+    // to stderr; without streams the CI log keeps only the exception
+    // class and test line, which made wave-4 GPU failures undiagnosable.
+    testLogging {
+        showStandardStreams = true
+    }
     if (isMac) {
         // GLFW/Cocoa requires the main thread on macOS.
         jvmArgs("-XstartOnFirstThread")
@@ -74,6 +80,21 @@ tasks.register<JavaExec>("captureOffscreen") {
     description = "Render the demo PBR scene offscreen (GL FBO) and write a PNG capture."
     classpath = sourceSets["main"].runtimeClasspath
     mainClass.set("dev.ma3d.gpulwjgl.BackendFactoryKt")
+    if (isMac) {
+        jvmArgs("-XstartOnFirstThread")
+    }
+}
+
+// Renders the demo PBR scene through Vulkan offscreen (lavapipe in CI) and
+// writes a PNG + report; --present N additionally presents N swapchain
+// frames (needs a display, e.g. xvfb-run). Without a Vulkan device the
+// task still succeeds and writes a .fallback.txt next to the PNG.
+// Usage: ./gradlew :gpu-lwjgl:captureVulkan --args="captures/vulkan.png 960 720 --present 30"
+tasks.register<JavaExec>("captureVulkan") {
+    group = "verification"
+    description = "Render the demo PBR scene with Vulkan offscreen and write a PNG capture."
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("dev.ma3d.gpulwjgl.VulkanCaptureMainKt")
     if (isMac) {
         jvmArgs("-XstartOnFirstThread")
     }
