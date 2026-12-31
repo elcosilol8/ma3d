@@ -43,6 +43,8 @@ public object RotlangStdlib {
         docs += registerCollectionsLib(registry)
         docs += registerPlatformLib(registry, fileSystem)
         docs += registerDataLib(registry, randomSeed)
+        docs += registerDataFormatsLib(registry)
+        docs += registerTimeTextLib(registry)
         return docs.sortedWith(compareBy({ it.category }, { it.name }))
     }
 
