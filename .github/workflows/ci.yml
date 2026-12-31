@@ -88,7 +88,7 @@ jobs:
         run: |
           ls captures/frames
           if ls captures/frames/*.png >/dev/null 2>&1; then
-            ffmpeg -y -framerate 2 -i 'captures/frames/slice-frame-%d.png' \
+            ffmpeg -y -framerate 2 -start_number 0 -i 'captures/frames/slice-frame-%d.png' \
               -c:v libx264 -pix_fmt yuv420p captures/slice.mp4 || true
           fi
           ls -la captures captures/frames || true
@@ -127,6 +127,8 @@ jobs:
           working-directory: android-app
           script: |
             ../gradlew connectedDebugAndroidTest --console=plain
+            adb shell am start -n dev.ma3d.android/.MainActivity
+            sleep 3
             adb shell screencap -p /sdcard/ma3d-android.png
             adb pull /sdcard/ma3d-android.png ../captures-android.png || true
       - name: Upload Android artifacts
