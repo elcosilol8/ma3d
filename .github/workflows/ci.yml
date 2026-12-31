@@ -88,7 +88,7 @@ jobs:
         run: |
           ls captures/frames
           if ls captures/frames/*.png >/dev/null 2>&1; then
-            ffmpeg -y -framerate 10 -pattern_type glob -i 'captures/frames/*.png' \
+            ffmpeg -y -framerate 2 -i 'captures/frames/slice-frame-%d.png' \
               -c:v libx264 -pix_fmt yuv420p captures/slice.mp4 || true
           fi
           ls -la captures captures/frames || true
@@ -111,12 +111,19 @@ jobs:
       - name: Assemble debug APK
         working-directory: android-app
         run: ../gradlew assembleDebug --console=plain
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
       - name: Emulator instrumented test + screenshot
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
           arch: x86_64
           profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
           working-directory: android-app
           script: |
             ../gradlew connectedDebugAndroidTest --console=plain

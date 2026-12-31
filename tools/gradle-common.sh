@@ -9,7 +9,7 @@ ma3d_setup_env() {
     if [[ -z "${JAVA_HOME:-}" && -x "$parent/toolchains/jdk-21/bin/java" ]]; then
         export JAVA_HOME="$parent/toolchains/jdk-21"
     fi
-    if [[ -z "${JAVA_HOME:-}" ]] || [[ ! -x "$JAVA_HOME/bin/java" ]]; then
+    if [[ -z "${JAVA_HOME:-}" ]] || { [[ ! -x "$JAVA_HOME/bin/java" ]] && [[ ! -x "$JAVA_HOME/bin/java.exe" ]]; }; then
         "$ROOT/tools/bootstrap-toolchain.sh"
         export JAVA_HOME="$parent/toolchains/jdk-21"
     fi
