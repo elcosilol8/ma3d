@@ -1,0 +1,1293 @@
+package dev.ma3d.gpulwjgl
+
+import dev.ma3d.renderpbr.SpirvEnum
+import dev.ma3d.renderpbr.SpirvOp
+import dev.ma3d.renderpbr.SpirvParser
+import dev.ma3d.renderpbr.SpirvValidator
+
+/**
+ * Hand-assembled, Vulkan-valid SPIR-V for the native renderer.
+ *
+ * Why not render-pbr's SpirvCompiler? That lowering emits uniforms as
+ * standalone variables (its own docs say so), which is not a legal Vulkan
+ * uniform block: a real driver requires an OpTypeStruct decorated Block
+ * with per-member Offset decorations, MatrixStride/ColMajor on matrix
+ * members and ArrayStride on array types, plus OpMemberDecorate — none of
+ * which the graph compiler produces. Feeding its output to lavapipe would
+ * fail pipeline creation. This assembler therefore builds the two modules
+ * the renderer needs (PBR vertex/fragment, plus a buffer-less triangle for
+ * smoke tests) with exact block layout, and the layout constants below are
+ * shared with the CPU-side uniform packing so the two cannot drift apart.
+ *
+ * The fragment shader is the same metallic-roughness model as the GL
+ * backend (GGX + Smith + Schlick + hemispheric ambient + ACES), unrolled
+ * over the fixed light array so no structured control flow is needed:
+ * lights past the active count contribute exactly zero through a select.
+ * Output is linear HDR after tonemapping; sRGB encoding is left to the
+ * framebuffer format when it is an sRGB format, and applied in-shader only
+ * when the uniform flag says the target is UNORM.
+ */
+public object VulkanShaderLayout {
+    // Scene uniform block (set 0, binding 0), std140. See VulkanShaders.
+    public const val UNIFORM_SET: Int = 0
+    public const val UNIFORM_BINDING: Int = 0
+    public const val SAMPLER_BINDING: Int = 1
+
+    public const val OFFSET_VIEW_PROJECTION: Int = 0
+    public const val OFFSET_CAMERA_POSITION: Int = 64
+    public const val OFFSET_LIGHT_DIRECTIONS: Int = 80
+    public const val OFFSET_LIGHT_COLORS: Int = 144
+    public const val OFFSET_AMBIENT_SKY: Int = 208
+    public const val OFFSET_AMBIENT_GROUND: Int = 224
+    public const val OFFSET_MISC: Int = 240
+    public const val UNIFORM_BLOCK_BYTES: Int = 256
+    public const val MAX_LIGHTS: Int = 4
+    public const val LIGHT_ARRAY_STRIDE: Int = 16
+
+    // Push constants: model matrix + material. 112 bytes fits the 128-byte
+    // minimum every Vulkan implementation guarantees.
+    public const val PUSH_OFFSET_MODEL: Int = 0
+    public const val PUSH_OFFSET_ALBEDO: Int = 64
+    public const val PUSH_OFFSET_MATERIAL: Int = 80
+    public const val PUSH_OFFSET_EMISSIVE: Int = 96
+    public const val PUSH_CONSTANT_BYTES: Int = 112
+
+    /** SPIR-V version word a device with [apiVersion] accepts. */
+    public fun spirvVersionWord(apiVersion: VulkanVersion): Int =
+        when {
+            apiVersion >= VulkanVersion(1, 3, 0) -> 0x00010600
+            apiVersion >= VulkanVersion(1, 2, 0) -> 0x00010500
+            apiVersion >= VulkanVersion(1, 1, 0) -> 0x00010300
+            else -> 0x00010000
+        }
+}
+
+/**
+ * Minimal SPIR-V assembler with correct section ordering and the
+ * decorations Vulkan blocks require. Types/constants are deduplicated;
+ * ids are allocated monotonically. Only the instruction subset the
+ * built-in shaders use is exposed, which keeps every emitted module
+ * auditable word by word in tests.
+ */
+public class SpirvAssembler(
+    public val versionWord: Int = 0x00010000,
+) {
+    private class EntryPointDecl(
+        val executionModel: Int,
+        val functionId: Int,
+        val name: String,
+        val interfaceIds: List<Int>,
+    )
+
+    private var nextId: Int = 1
+    private val capabilities: MutableSet<Int> = sortedSetOf()
+    private var extInstImportId: Int = 0
+    private val entryPoints: MutableList<EntryPointDecl> = mutableListOf()
+
+    // Global variable id -> storage class, for entry-point interface rules.
+    private val globalVariables: MutableMap<Int, Int> = mutableMapOf()
+    private val executionModes: MutableList<IntArray> = mutableListOf()
+    private val debugNames: MutableList<IntArray> = mutableListOf()
+    private val memberNames: MutableList<IntArray> = mutableListOf()
+    private val annotations: MutableList<IntArray> = mutableListOf()
+    private val typesAndConstants: MutableList<IntArray> = mutableListOf()
+    private val globals: MutableList<IntArray> = mutableListOf()
+    private val functions: MutableList<IntArray> = mutableListOf()
+    private val typeCache: MutableMap<String, Int> = mutableMapOf()
+    private val constantCache: MutableMap<String, Int> = mutableMapOf()
+
+    public fun newId(): Int = nextId++
+
+    public val bound: Int
+        get() = nextId
+
+    public fun capability(capability: Int): SpirvAssembler {
+        capabilities.add(capability)
+        return this
+    }
+
+    public fun importGlslStd450(): Int {
+        if (extInstImportId == 0) extInstImportId = newId()
+        return extInstImportId
+    }
+
+    /**
+     * Declares the entry point. [interfaceIds] must list every global
+     * variable the module declares: since SPIR-V 1.4 the OpEntryPoint
+     * interface operands are required to name all statically used global
+     * variables (uniform/push-constant/sampler variables included, not
+     * just Input/Output as in SPIR-V 1.3 and earlier). Drivers that
+     * compile eagerly at vkCreateShaderModule — Mesa/lavapipe among
+     * them — reject modules that omit them, which is exactly how the
+     * wave-4 CI native tests failed while image upload passed. For
+     * pre-1.4 version words [build] filters the list down to the
+     * Input/Output variables those versions allow, so callers always
+     * pass the complete list and the assembler emits the legal subset.
+     */
+    public fun entryPoint(
+        executionModel: Int,
+        functionId: Int,
+        name: String,
+        interfaceIds: List<Int>,
+    ): SpirvAssembler {
+        entryPoints.add(EntryPointDecl(executionModel, functionId, name, interfaceIds))
+        return this
+    }
+
+    public fun executionMode(
+        entryPointId: Int,
+        mode: Int,
+        vararg operands: Int,
+    ): SpirvAssembler {
+        executionModes.add(intArrayOf(entryPointId, mode) + operands)
+        return this
+    }
+
+    public fun name(
+        targetId: Int,
+        name: String,
+    ): SpirvAssembler {
+        debugNames.add(intArrayOf(targetId) + encodeWords(name))
+        return this
+    }
+
+    public fun memberName(
+        structId: Int,
+        member: Int,
+        name: String,
+    ): SpirvAssembler {
+        memberNames.add(intArrayOf(structId, member) + encodeWords(name))
+        return this
+    }
+
+    public fun decorate(
+        targetId: Int,
+        decoration: Int,
+        vararg operands: Int,
+    ): SpirvAssembler {
+        annotations.add(intArrayOf(SpirvOp.DECORATE, targetId, decoration) + operands)
+        return this
+    }
+
+    public fun memberDecorate(
+        structId: Int,
+        member: Int,
+        decoration: Int,
+        vararg operands: Int,
+    ): SpirvAssembler {
+        annotations.add(intArrayOf(SpirvOp.MEMBER_DECORATE, structId, member, decoration) + operands)
+        return this
+    }
+
+    private fun type(
+        key: String,
+        opcode: Int,
+        operands: IntArray,
+    ): Int =
+        typeCache.getOrPut(key) {
+            val id = newId()
+            typesAndConstants.add(instruction(opcode, intArrayOf(id) + operands))
+            id
+        }
+
+    public fun typeVoid(): Int = type("void", SpirvOp.TYPE_VOID, intArrayOf())
+
+    public fun typeBool(): Int = type("bool", SpirvOp.TYPE_BOOL, intArrayOf())
+
+    public fun typeFloat(): Int = type("float", SpirvOp.TYPE_FLOAT, intArrayOf(32))
+
+    public fun typeInt(signed: Boolean = true): Int = type("int$signed", SpirvOp.TYPE_INT, intArrayOf(32, if (signed) 1 else 0))
+
+    public fun typeVector(
+        componentType: Int,
+        count: Int,
+    ): Int = type("vec<$componentType,$count>", SpirvOp.TYPE_VECTOR, intArrayOf(componentType, count))
+
+    public fun typeMatrix(
+        columnType: Int,
+        columns: Int,
+    ): Int = type("mat<$columnType,$columns>", SpirvOp.TYPE_MATRIX, intArrayOf(columnType, columns))
+
+    public fun typeArray(
+        elementType: Int,
+        lengthConstantId: Int,
+    ): Int = type("array<$elementType,$lengthConstantId>", SpirvOp.TYPE_ARRAY, intArrayOf(elementType, lengthConstantId))
+
+    public fun typeStruct(memberTypes: List<Int>): Int =
+        type("struct<${memberTypes.joinToString(",")}>", SpirvOp.TYPE_STRUCT, memberTypes.toIntArray())
+
+    public fun typePointer(
+        storageClass: Int,
+        pointeeType: Int,
+    ): Int = type("ptr<$storageClass,$pointeeType>", SpirvOp.TYPE_POINTER, intArrayOf(storageClass, pointeeType))
+
+    public fun typeFunction(returnType: Int): Int = type("fn<$returnType>", SpirvOp.TYPE_FUNCTION, intArrayOf(returnType))
+
+    /** Combined image sampler over a 2D float image (Sampled=1). */
+    public fun typeSampledImage2D(): Int {
+        val image =
+            type(
+                "image2d",
+                SpirvOp.TYPE_IMAGE,
+                intArrayOf(typeFloat(), SpirvEnum.DIM_2D, 0, 0, 0, 1, SpirvEnum.IMAGE_FORMAT_UNKNOWN),
+            )
+        return type("sampledImage2d", SpirvOp.TYPE_SAMPLED_IMAGE, intArrayOf(image))
+    }
+
+    /**
+     * Storage image over a 2D float image with a declared format
+     * (Sampled=2, Depth=2 no-indication, as glslang emits).
+     */
+    public fun typeStorageImage(imageFormat: Int): Int =
+        type(
+            "storageImage2d$imageFormat",
+            SpirvOp.TYPE_IMAGE,
+            // Depth=2 (no indication), as glslang emits for storage images.
+            intArrayOf(typeFloat(), SpirvEnum.DIM_2D, 2, 0, 0, 2, imageFormat),
+        )
+
+    public fun constantFloat(value: Float): Int {
+        val bits = value.toRawBits()
+        return constantCache.getOrPut("f$bits") {
+            val id = newId()
+            typesAndConstants.add(instruction(SpirvOp.CONSTANT, intArrayOf(typeFloat(), id, bits)))
+            id
+        }
+    }
+
+    public fun constantInt(value: Int): Int =
+        constantCache.getOrPut("i$value") {
+            val id = newId()
+            typesAndConstants.add(instruction(SpirvOp.CONSTANT, intArrayOf(typeInt(), id, value)))
+            id
+        }
+
+    public fun constantComposite(
+        typeId: Int,
+        constituents: List<Int>,
+    ): Int =
+        constantCache.getOrPut("composite<$typeId,${constituents.joinToString(",")}>") {
+            val id = newId()
+            typesAndConstants.add(
+                instruction(SpirvOp.CONSTANT_COMPOSITE, intArrayOf(typeId, id) + constituents.toIntArray()),
+            )
+            id
+        }
+
+    /** Declares a module-scope variable; returns its id. */
+    public fun globalVariable(
+        storageClass: Int,
+        pointeeType: Int,
+        name: String? = null,
+    ): Int {
+        val id = newId()
+        val pointerType = typePointer(storageClass, pointeeType)
+        globals.add(instruction(SpirvOp.VARIABLE, intArrayOf(pointerType, id, storageClass)))
+        globalVariables[id] = storageClass
+        if (name != null) name(id, name)
+        return id
+    }
+
+    public fun function(name: String? = null): SpirvFunction {
+        val functionId = newId()
+        val functionType = typeFunction(typeVoid())
+        if (name != null) name(functionId, name)
+        return SpirvFunction(this, functionId, typeVoid(), functionType)
+    }
+
+    internal fun emitFunction(words: IntArray) {
+        functions.add(words)
+    }
+
+    private fun instruction(
+        opcode: Int,
+        operands: IntArray,
+    ): IntArray = intArrayOf(((operands.size + 1) shl 16) or opcode) + operands
+
+    /**
+     * OpEntryPoint operands with the interface list legal for
+     * [versionWord]: SPIR-V 1.4+ requires every global variable to be
+     * listed (checked here so an omission fails assembly in unit tests,
+     * not shader-module creation on a real driver); earlier versions
+     * allow only Input/Output variables, so the rest are filtered out.
+     */
+    private fun entryPointOperands(entry: EntryPointDecl): IntArray {
+        val interfaceIds =
+            if (versionWord >= SPIRV_1_4) {
+                val missing = globalVariables.keys - entry.interfaceIds.toSet()
+                check(missing.isEmpty()) {
+                    "SPIR-V 1.4+ entry point '${entry.name}' interface omits global variable(s) " +
+                        "${missing.sorted()}; list every global variable in entryPoint()"
+                }
+                entry.interfaceIds
+            } else {
+                entry.interfaceIds.filter { id ->
+                    globalVariables[id] == SpirvEnum.STORAGE_INPUT ||
+                        globalVariables[id] == SpirvEnum.STORAGE_OUTPUT
+                }
+            }
+        return intArrayOf(entry.executionModel, entry.functionId) +
+            encodeWords(entry.name) + interfaceIds.toIntArray()
+    }
+
+    /** Final module words, sections in specification order. */
+    public fun build(): IntArray {
+        val out = ArrayList<Int>()
+        out.add(SpirvEnum.MAGIC)
+        out.add(versionWord)
+        out.add(SpirvEnum.GENERATOR_MA3D)
+        out.add(bound)
+        out.add(0)
+        for (capability in capabilities) {
+            out.addAll(instruction(SpirvOp.CAPABILITY, intArrayOf(capability)).toList())
+        }
+        if (extInstImportId != 0) {
+            out.addAll(
+                instruction(SpirvOp.EXT_INST_IMPORT, intArrayOf(extInstImportId) + encodeWords("GLSL.std.450")).toList(),
+            )
+        }
+        out.addAll(
+            instruction(
+                SpirvOp.MEMORY_MODEL,
+                intArrayOf(SpirvEnum.ADDRESSING_LOGICAL, SpirvEnum.MEMORY_GLSL450),
+            ).toList(),
+        )
+        for (entry in entryPoints) {
+            out.addAll(instruction(SpirvOp.ENTRY_POINT, entryPointOperands(entry)).toList())
+        }
+        for (mode in executionModes) out.addAll(instruction(SpirvOp.EXECUTION_MODE, mode).toList())
+        for (debug in debugNames) out.addAll(instruction(SpirvOp.NAME, debug).toList())
+        for (debug in memberNames) out.addAll(instruction(SpirvOp.MEMBER_NAME, debug).toList())
+        for (annotation in annotations) {
+            // Annotation rows carry their opcode first (Decorate/MemberDecorate).
+            out.addAll(instruction(annotation[0], annotation.copyOfRange(1, annotation.size)).toList())
+        }
+        for (typeOrConstant in typesAndConstants) out.addAll(typeOrConstant.toList())
+        for (global in globals) out.addAll(global.toList())
+        for (function in functions) out.addAll(function.toList())
+        return out.toIntArray()
+    }
+
+    public companion object {
+        /** First SPIR-V version whose entry-point interface lists all globals. */
+        public const val SPIRV_1_4: Int = 0x00010400
+
+        internal fun encodeWords(text: String): IntArray {
+            val bytes = text.encodeToByteArray() + byteArrayOf(0)
+            val words = IntArray((bytes.size + 3) / 4)
+            for (i in bytes.indices) {
+                words[i / 4] = words[i / 4] or ((bytes[i].toInt() and 0xFF) shl (8 * (i % 4)))
+            }
+            return words
+        }
+    }
+}
+
+/**
+ * One function body under construction. Helpers are typed by result type id
+ * so call sites read like the GLSL they replace; every helper emits exactly
+ * the instruction its name says, nothing is folded or reordered.
+ */
+public class SpirvFunction internal constructor(
+    private val module: SpirvAssembler,
+    public val functionId: Int,
+    returnType: Int,
+    functionType: Int,
+) {
+    private val words: MutableList<Int> = mutableListOf()
+    private var finished: Boolean = false
+
+    init {
+        emit(SpirvOp.FUNCTION, returnType, functionId, 0, functionType)
+    }
+
+    public fun emit(
+        opcode: Int,
+        vararg operands: Int,
+    ): SpirvFunction {
+        check(!finished) { "function already finished" }
+        words.add(((operands.size + 1) shl 16) or opcode)
+        operands.forEach { words.add(it) }
+        return this
+    }
+
+    public fun result(
+        opcode: Int,
+        resultType: Int,
+        vararg operands: Int,
+    ): Int {
+        val id = module.newId()
+        emit(opcode, resultType, id, *operands)
+        return id
+    }
+
+    public fun label(): Int {
+        val id = module.newId()
+        emit(SpirvOp.LABEL, id)
+        return id
+    }
+
+    public fun load(
+        resultType: Int,
+        pointerId: Int,
+    ): Int = result(SpirvOp.LOAD, resultType, pointerId)
+
+    public fun store(
+        pointerId: Int,
+        valueId: Int,
+    ): SpirvFunction = emit(SpirvOp.STORE, pointerId, valueId)
+
+    /**
+     * OpAccessChain into [baseId]; [pointerType] is the pointer type of the
+     * final element, [indices] are constant int ids.
+     */
+    public fun accessChain(
+        pointerType: Int,
+        baseId: Int,
+        indices: List<Int>,
+    ): Int = result(SpirvOp.ACCESS_CHAIN, pointerType, baseId, *indices.toIntArray())
+
+    public fun extract(
+        resultType: Int,
+        compositeId: Int,
+        index: Int,
+    ): Int = result(SpirvOp.COMPOSITE_EXTRACT, resultType, compositeId, index)
+
+    public fun construct(
+        resultType: Int,
+        constituents: List<Int>,
+    ): Int = result(SpirvOp.COMPOSITE_CONSTRUCT, resultType, *constituents.toIntArray())
+
+    public fun shuffle(
+        resultType: Int,
+        vectorA: Int,
+        vectorB: Int,
+        components: List<Int>,
+    ): Int = result(SpirvOp.VECTOR_SHUFFLE, resultType, vectorA, vectorB, *components.toIntArray())
+
+    public fun binary(
+        opcode: Int,
+        resultType: Int,
+        left: Int,
+        right: Int,
+    ): Int = result(opcode, resultType, left, right)
+
+    public fun fAdd(
+        type: Int,
+        a: Int,
+        b: Int,
+    ): Int = binary(SpirvOp.F_ADD, type, a, b)
+
+    public fun fSub(
+        type: Int,
+        a: Int,
+        b: Int,
+    ): Int = binary(SpirvOp.F_SUB, type, a, b)
+
+    public fun fMul(
+        type: Int,
+        a: Int,
+        b: Int,
+    ): Int = binary(SpirvOp.F_MUL, type, a, b)
+
+    public fun fDiv(
+        type: Int,
+        a: Int,
+        b: Int,
+    ): Int = binary(SpirvOp.F_DIV, type, a, b)
+
+    public fun fNegate(
+        type: Int,
+        a: Int,
+    ): Int = result(SpirvOp.F_NEGATE, type, a)
+
+    public fun dot(
+        floatType: Int,
+        a: Int,
+        b: Int,
+    ): Int = binary(SpirvOp.DOT, floatType, a, b)
+
+    public fun vectorTimesScalar(
+        vectorType: Int,
+        vector: Int,
+        scalar: Int,
+    ): Int = binary(SpirvOp.VECTOR_TIMES_SCALAR, vectorType, vector, scalar)
+
+    public fun matrixTimesVector(
+        vectorType: Int,
+        matrix: Int,
+        vector: Int,
+    ): Int = binary(SpirvOp.MATRIX_TIMES_VECTOR, vectorType, matrix, vector)
+
+    /** GLSL.std.450 extended instruction ([instruction] is its enumerant). */
+    public fun extInst(
+        resultType: Int,
+        setId: Int,
+        instruction: Int,
+        vararg operands: Int,
+    ): Int = result(SpirvOp.EXT_INST, resultType, setId, instruction, *operands)
+
+    public fun select(
+        resultType: Int,
+        condition: Int,
+        trueValue: Int,
+        falseValue: Int,
+    ): Int = result(SpirvOp.SELECT, resultType, condition, trueValue, falseValue)
+
+    public fun fOrdGreaterThan(
+        boolType: Int,
+        a: Int,
+        b: Int,
+    ): Int = binary(SpirvOp.F_ORD_GREATER_THAN, boolType, a, b)
+
+    public fun fOrdLessThan(
+        boolType: Int,
+        a: Int,
+        b: Int,
+    ): Int = binary(SpirvOp.F_ORD_LESS_THAN, boolType, a, b)
+
+    public fun sampleImplicitLod(
+        vec4Type: Int,
+        sampledImage: Int,
+        coordinate: Int,
+    ): Int = binary(SpirvOp.IMAGE_SAMPLE_IMPLICIT_LOD, vec4Type, sampledImage, coordinate)
+
+    public fun returnVoid(): SpirvFunction = emit(SpirvOp.RETURN)
+
+    public fun finish(): Int {
+        check(!finished) { "function already finished" }
+        finished = true
+        words.add((1 shl 16) or SpirvOp.FUNCTION_END)
+        module.emitFunction(words.toIntArray())
+        return functionId
+    }
+}
+
+/** GLSL.std.450 enumerants the built-in shaders use. */
+internal object GlslStd450 {
+    const val POW: Int = 26
+    const val SQRT: Int = 31
+    const val F_MIN: Int = 37
+    const val F_MAX: Int = 40
+    const val F_CLAMP: Int = 43
+    const val F_MIX: Int = 46
+    const val LENGTH: Int = 66
+    const val NORMALIZE: Int = 69
+}
+
+/** Decoration enumerants beyond render-pbr's table. */
+internal object SpirvDecoration {
+    const val COL_MAJOR: Int = 5
+    const val ARRAY_STRIDE: Int = 6
+    const val MATRIX_STRIDE: Int = 7
+    const val BUILT_IN_VERTEX_INDEX: Int = 42
+}
+
+/**
+ * The built-in Vulkan shader modules. Vertex inputs match
+ * [VertexPacking.STANDARD_LAYOUT] locations 0..4 exactly, so the same
+ * interleaved buffers feed GL and Vulkan.
+ */
+public object VulkanShaders {
+    public const val ENTRY_POINT: String = "main"
+
+    /**
+     * Structural validation (render-pbr's validator) plus entry-point
+     * checks, including the SPIR-V 1.4+ rule that the OpEntryPoint
+     * interface lists every global variable. That rule is the one
+     * Mesa/lavapipe enforces at vkCreateShaderModule and render-pbr's
+     * structural validator does not know about, so it is checked here
+     * before any module reaches a driver.
+     */
+    public fun validate(words: IntArray): List<String> {
+        val errors = SpirvValidator.validate(words).toMutableList()
+        if (errors.isNotEmpty()) return errors
+        if (ENTRY_POINT !in SpirvParser.entryPointNames(words)) {
+            errors.add("entry point '$ENTRY_POINT' not declared")
+        }
+        errors.addAll(entryInterfaceErrors(words))
+        return errors
+    }
+
+    private fun entryInterfaceErrors(words: IntArray): List<String> {
+        val instructions = SpirvParser.parse(words)
+        // Module-scope OpVariable: operands are pointer type, result id,
+        // storage class. (Function-scope variables share the opcode but
+        // appear after OpFunction; globals are the ones before it.)
+        val globals = mutableMapOf<Int, Int>()
+        for (instruction in instructions) {
+            if (instruction.opcode == SpirvOp.FUNCTION) break
+            if (instruction.opcode == SpirvOp.VARIABLE && instruction.operands.size >= 3) {
+                globals[instruction.operands[1]] = instruction.operands[2]
+            }
+        }
+        val errors = mutableListOf<String>()
+        for (instruction in instructions.filter { it.opcode == SpirvOp.ENTRY_POINT }) {
+            val interfaceIds = entryInterfaceIds(instruction.operands)
+            if (words[1] >= SpirvAssembler.SPIRV_1_4) {
+                val missing = globals.keys - interfaceIds.toSet()
+                if (missing.isNotEmpty()) {
+                    errors.add(
+                        "SPIR-V 1.4+ entry point interface omits global variable(s) " +
+                            "${missing.sorted()} (uniform/push-constant/sampler variables must be listed)",
+                    )
+                }
+            } else {
+                val illegal =
+                    interfaceIds.filter { id ->
+                        globals[id] != SpirvEnum.STORAGE_INPUT && globals[id] != SpirvEnum.STORAGE_OUTPUT
+                    }
+                if (illegal.isNotEmpty()) {
+                    errors.add(
+                        "pre-1.4 SPIR-V entry point interface lists non-Input/Output variable(s) $illegal",
+                    )
+                }
+            }
+        }
+        return errors
+    }
+
+    /** Interface ids of an OpEntryPoint, skipping the encoded name. */
+    internal fun entryInterfaceIds(operands: IntArray): List<Int> {
+        var index = 2
+        while (index < operands.size) {
+            val word = operands[index]
+            index++
+            // The name ends at the first word containing a NUL byte.
+            if (word and 0xFF == 0 || word and 0xFF00 == 0 || word and 0xFF0000 == 0 || word ushr 24 == 0) {
+                break
+            }
+        }
+        return operands.drop(index)
+    }
+
+    private class Blocks(
+        val uniformVariable: Int,
+        val pushVariable: Int,
+        val uniformStruct: Int,
+        val pushStruct: Int,
+    )
+
+    /**
+     * Declares the shared scene uniform block and push-constant block with
+     * exact std140/std430-style offsets from [VulkanShaderLayout]. Both
+     * PBR stages declare identical blocks; that is what makes one
+     * descriptor set layout and one push range valid for the whole
+     * pipeline. [includeUniform] is false for the triangle fragment,
+     * whose pipeline layout has no descriptor sets: declaring an unused
+     * uniform block there would demand a set-0 binding the layout does
+     * not provide.
+     */
+    private fun declareBlocks(
+        module: SpirvAssembler,
+        includeUniform: Boolean = true,
+    ): Blocks {
+        val floatType = module.typeFloat()
+        val vec4Type = module.typeVector(floatType, 4)
+        val mat4Type = module.typeMatrix(vec4Type, 4)
+
+        var uniformStruct = -1
+        if (includeUniform) {
+            val lightArrayType = module.typeArray(vec4Type, module.constantInt(VulkanShaderLayout.MAX_LIGHTS))
+            module.decorate(lightArrayType, SpirvDecoration.ARRAY_STRIDE, VulkanShaderLayout.LIGHT_ARRAY_STRIDE)
+            uniformStruct =
+                module.typeStruct(
+                    listOf(mat4Type, vec4Type, lightArrayType, lightArrayType, vec4Type, vec4Type, vec4Type),
+                )
+            module.name(uniformStruct, "SceneUniforms")
+            module.decorate(uniformStruct, SpirvEnum.DECORATION_BLOCK)
+            val uniformMembers =
+                listOf(
+                    "viewProjection" to VulkanShaderLayout.OFFSET_VIEW_PROJECTION,
+                    "cameraPosition" to VulkanShaderLayout.OFFSET_CAMERA_POSITION,
+                    "lightDirections" to VulkanShaderLayout.OFFSET_LIGHT_DIRECTIONS,
+                    "lightColors" to VulkanShaderLayout.OFFSET_LIGHT_COLORS,
+                    "ambientSky" to VulkanShaderLayout.OFFSET_AMBIENT_SKY,
+                    "ambientGround" to VulkanShaderLayout.OFFSET_AMBIENT_GROUND,
+                    "misc" to VulkanShaderLayout.OFFSET_MISC,
+                )
+            uniformMembers.forEachIndexed { index, (memberName, offset) ->
+                module.memberName(uniformStruct, index, memberName)
+                module.memberDecorate(uniformStruct, index, SpirvEnum.DECORATION_OFFSET, offset)
+            }
+            module.memberDecorate(uniformStruct, 0, SpirvDecoration.MATRIX_STRIDE, 16)
+            module.memberDecorate(uniformStruct, 0, SpirvDecoration.COL_MAJOR)
+        }
+
+        val pushStruct = module.typeStruct(listOf(mat4Type, vec4Type, vec4Type, vec4Type))
+        module.name(pushStruct, "DrawPushConstants")
+        module.decorate(pushStruct, SpirvEnum.DECORATION_BLOCK)
+        val pushMembers =
+            listOf(
+                "model" to VulkanShaderLayout.PUSH_OFFSET_MODEL,
+                "albedo" to VulkanShaderLayout.PUSH_OFFSET_ALBEDO,
+                "material" to VulkanShaderLayout.PUSH_OFFSET_MATERIAL,
+                "emissive" to VulkanShaderLayout.PUSH_OFFSET_EMISSIVE,
+            )
+        pushMembers.forEachIndexed { index, (memberName, offset) ->
+            module.memberName(pushStruct, index, memberName)
+            module.memberDecorate(pushStruct, index, SpirvEnum.DECORATION_OFFSET, offset)
+        }
+        module.memberDecorate(pushStruct, 0, SpirvDecoration.MATRIX_STRIDE, 16)
+        module.memberDecorate(pushStruct, 0, SpirvDecoration.COL_MAJOR)
+
+        var uniformVariable = -1
+        if (includeUniform) {
+            uniformVariable = module.globalVariable(SpirvEnum.STORAGE_UNIFORM, uniformStruct, "scene")
+            module.decorate(uniformVariable, SpirvEnum.DECORATION_DESCRIPTOR_SET, VulkanShaderLayout.UNIFORM_SET)
+            module.decorate(uniformVariable, SpirvEnum.DECORATION_BINDING, VulkanShaderLayout.UNIFORM_BINDING)
+        }
+        val pushVariable = module.globalVariable(SpirvEnum.STORAGE_PUSH_CONSTANT, pushStruct, "draw")
+        return Blocks(uniformVariable, pushVariable, uniformStruct, pushStruct)
+    }
+
+    private fun loadMember(
+        module: SpirvAssembler,
+        function: SpirvFunction,
+        storageClass: Int,
+        memberType: Int,
+        variable: Int,
+        member: Int,
+    ): Int {
+        val pointerType = module.typePointer(storageClass, memberType)
+        val chain = function.accessChain(pointerType, variable, listOf(module.constantInt(member)))
+        return function.load(memberType, chain)
+    }
+
+    private fun loadArrayElement(
+        module: SpirvAssembler,
+        function: SpirvFunction,
+        elementType: Int,
+        variable: Int,
+        member: Int,
+        index: Int,
+    ): Int {
+        val pointerType = module.typePointer(SpirvEnum.STORAGE_UNIFORM, elementType)
+        val chain =
+            function.accessChain(
+                pointerType,
+                variable,
+                listOf(module.constantInt(member), module.constantInt(index)),
+            )
+        return function.load(elementType, chain)
+    }
+
+    public fun pbrVertex(apiVersion: VulkanVersion = VulkanVersion(1, 0, 0)): IntArray {
+        val module = SpirvAssembler(VulkanShaderLayout.spirvVersionWord(apiVersion))
+        module.capability(SpirvEnum.CAPABILITY_SHADER)
+        module.capability(SpirvEnum.CAPABILITY_MATRIX)
+        val floatType = module.typeFloat()
+        val vec2Type = module.typeVector(floatType, 2)
+        val vec3Type = module.typeVector(floatType, 3)
+        val vec4Type = module.typeVector(floatType, 4)
+        val mat4Type = module.typeMatrix(vec4Type, 4)
+        val blocks = declareBlocks(module)
+
+        fun input(
+            type: Int,
+            location: Int,
+            name: String,
+        ): Int {
+            val id = module.globalVariable(SpirvEnum.STORAGE_INPUT, type, name)
+            module.decorate(id, SpirvEnum.DECORATION_LOCATION, location)
+            return id
+        }
+
+        fun output(
+            type: Int,
+            location: Int,
+            name: String,
+        ): Int {
+            val id = module.globalVariable(SpirvEnum.STORAGE_OUTPUT, type, name)
+            module.decorate(id, SpirvEnum.DECORATION_LOCATION, location)
+            return id
+        }
+
+        val inPosition = input(vec3Type, 0, "aPosition")
+        val inNormal = input(vec3Type, 1, "aNormal")
+        val inUv = input(vec2Type, 2, "aUv")
+        val inTangent = input(vec3Type, 3, "aTangent")
+        val inColor = input(vec4Type, 4, "aColor")
+        val outWorldPos = output(vec3Type, 0, "vWorldPos")
+        val outNormal = output(vec3Type, 1, "vNormal")
+        val outUv = output(vec2Type, 2, "vUv")
+        val outColor = output(vec4Type, 3, "vColor")
+        val glPosition = module.globalVariable(SpirvEnum.STORAGE_OUTPUT, vec4Type, "gl_Position")
+        module.decorate(glPosition, SpirvEnum.DECORATION_BUILT_IN, SpirvEnum.BUILT_IN_POSITION)
+
+        val function = module.function(ENTRY_POINT)
+        module.entryPoint(
+            SpirvEnum.EXEC_VERTEX,
+            function.functionId,
+            ENTRY_POINT,
+            listOf(
+                blocks.uniformVariable,
+                blocks.pushVariable,
+                inPosition,
+                inNormal,
+                inUv,
+                inTangent,
+                inColor,
+                outWorldPos,
+                outNormal,
+                outUv,
+                outColor,
+                glPosition,
+            ),
+        )
+        function.label()
+        val position = function.load(vec3Type, inPosition)
+        val normal = function.load(vec3Type, inNormal)
+        val model =
+            loadMember(module, function, SpirvEnum.STORAGE_PUSH_CONSTANT, mat4Type, blocks.pushVariable, 0)
+        val viewProjection =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, mat4Type, blocks.uniformVariable, 0)
+        val one = module.constantFloat(1f)
+        val localPosition =
+            function.construct(
+                vec4Type,
+                listOf(
+                    function.extract(floatType, position, 0),
+                    function.extract(floatType, position, 1),
+                    function.extract(floatType, position, 2),
+                    one,
+                ),
+            )
+        val worldPosition = function.matrixTimesVector(vec4Type, model, localPosition)
+        function.store(outWorldPos, function.shuffle(vec3Type, worldPosition, worldPosition, listOf(0, 1, 2)))
+        // Normal by the model's upper 3x3 (columns scaled by normal
+        // components); exact for rotation + uniform scale, normalized in
+        // the fragment stage. Non-uniform scale is a documented limit.
+        var worldNormal: Int? = null
+        for (column in 0..2) {
+            val columnVector = function.extract(vec4Type, model, column)
+            val columnXyz = function.shuffle(vec3Type, columnVector, columnVector, listOf(0, 1, 2))
+            val component = function.extract(floatType, normal, column)
+            val term = function.vectorTimesScalar(vec3Type, columnXyz, component)
+            worldNormal = if (worldNormal == null) term else function.fAdd(vec3Type, worldNormal, term)
+        }
+        function.store(outNormal, worldNormal!!)
+        function.store(outUv, function.load(vec2Type, inUv))
+        function.store(outColor, function.load(vec4Type, inColor))
+        function.store(glPosition, function.matrixTimesVector(vec4Type, viewProjection, worldPosition))
+        function.returnVoid()
+        function.finish()
+        return module.build()
+    }
+
+    @Suppress("LongMethod")
+    public fun pbrFragment(apiVersion: VulkanVersion = VulkanVersion(1, 0, 0)): IntArray {
+        val module = SpirvAssembler(VulkanShaderLayout.spirvVersionWord(apiVersion))
+        module.capability(SpirvEnum.CAPABILITY_SHADER)
+        module.capability(SpirvEnum.CAPABILITY_MATRIX)
+        val extInst = module.importGlslStd450()
+        val floatType = module.typeFloat()
+        val boolType = module.typeBool()
+        val vec2Type = module.typeVector(floatType, 2)
+        val vec3Type = module.typeVector(floatType, 3)
+        val vec4Type = module.typeVector(floatType, 4)
+        val boolVec3Type = module.typeVector(boolType, 3)
+        val blocks = declareBlocks(module)
+
+        fun input(
+            type: Int,
+            location: Int,
+            name: String,
+        ): Int {
+            val id = module.globalVariable(SpirvEnum.STORAGE_INPUT, type, name)
+            module.decorate(id, SpirvEnum.DECORATION_LOCATION, location)
+            return id
+        }
+
+        val inWorldPos = input(vec3Type, 0, "vWorldPos")
+        val inNormal = input(vec3Type, 1, "vNormal")
+        val inUv = input(vec2Type, 2, "vUv")
+        val inColor = input(vec4Type, 3, "vColor")
+        val outColor = module.globalVariable(SpirvEnum.STORAGE_OUTPUT, vec4Type, "fragColor")
+        module.decorate(outColor, SpirvEnum.DECORATION_LOCATION, 0)
+        val samplerVariable =
+            module.globalVariable(SpirvEnum.STORAGE_UNIFORM_CONSTANT, module.typeSampledImage2D(), "albedoMap")
+        module.decorate(samplerVariable, SpirvEnum.DECORATION_DESCRIPTOR_SET, VulkanShaderLayout.UNIFORM_SET)
+        module.decorate(samplerVariable, SpirvEnum.DECORATION_BINDING, VulkanShaderLayout.SAMPLER_BINDING)
+
+        val function = module.function(ENTRY_POINT)
+        module.entryPoint(
+            SpirvEnum.EXEC_FRAGMENT,
+            function.functionId,
+            ENTRY_POINT,
+            listOf(
+                blocks.uniformVariable,
+                blocks.pushVariable,
+                inWorldPos,
+                inNormal,
+                inUv,
+                inColor,
+                outColor,
+                samplerVariable,
+            ),
+        )
+        module.executionMode(function.functionId, SpirvEnum.MODE_ORIGIN_UPPER_LEFT)
+        function.label()
+
+        fun const(value: Float): Int = module.constantFloat(value)
+
+        fun splat3(value: Int): Int = function.construct(vec3Type, listOf(value, value, value))
+
+        fun constVec3(value: Float): Int = splat3(const(value))
+
+        fun xyz(vector: Int): Int = function.shuffle(vec3Type, vector, vector, listOf(0, 1, 2))
+
+        fun component(
+            vector: Int,
+            index: Int,
+        ): Int = function.extract(floatType, vector, index)
+
+        fun clampScalar(
+            value: Int,
+            low: Float,
+            high: Float,
+        ): Int = function.extInst(floatType, extInst, GlslStd450.F_CLAMP, value, const(low), const(high))
+
+        fun maxScalar(
+            value: Int,
+            floor: Float,
+        ): Int = function.extInst(floatType, extInst, GlslStd450.F_MAX, value, const(floor))
+
+        fun normalize3(vector: Int): Int = function.extInst(vec3Type, extInst, GlslStd450.NORMALIZE, vector)
+
+        fun powScalar(
+            base: Int,
+            exponent: Float,
+        ): Int = function.extInst(floatType, extInst, GlslStd450.POW, base, const(exponent))
+
+        val worldPos = function.load(vec3Type, inWorldPos)
+        val normal = normalize3(function.load(vec3Type, inNormal))
+        val uv = function.load(vec2Type, inUv)
+        val vertexColor = function.load(vec4Type, inColor)
+        val cameraPosition =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, vec4Type, blocks.uniformVariable, 1)
+        val misc = loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, vec4Type, blocks.uniformVariable, 6)
+        val albedoPush =
+            loadMember(module, function, SpirvEnum.STORAGE_PUSH_CONSTANT, vec4Type, blocks.pushVariable, 1)
+        val material =
+            loadMember(module, function, SpirvEnum.STORAGE_PUSH_CONSTANT, vec4Type, blocks.pushVariable, 2)
+        val emissive =
+            loadMember(module, function, SpirvEnum.STORAGE_PUSH_CONSTANT, vec4Type, blocks.pushVariable, 3)
+
+        val metallic = clampScalar(component(material, 0), 0f, 1f)
+        val roughness = clampScalar(component(material, 1), 0.05f, 1f)
+        val useAlbedoMap = component(material, 2)
+
+        var base = function.fMul(vec4Type, albedoPush, vertexColor)
+        val sampledImage = function.load(module.typeSampledImage2D(), samplerVariable)
+        val texel = function.sampleImplicitLod(vec4Type, sampledImage, uv)
+        val texturedBase = function.fMul(vec4Type, base, texel)
+        val useMapCondition = function.fOrdGreaterThan(boolType, useAlbedoMap, const(0.5f))
+        base = function.select(vec4Type, useMapCondition, texturedBase, base)
+        val albedo = xyz(base)
+        val alpha = component(base, 3)
+
+        val viewDir = normalize3(function.fSub(vec3Type, xyz(cameraPosition), worldPos))
+        val exposure = component(cameraPosition, 3)
+        val lightCount = component(misc, 0)
+        val encodeSrgb = component(misc, 2)
+        val ndv = maxScalar(function.dot(floatType, normal, viewDir), 0f)
+        val f0 =
+            function.extInst(
+                vec3Type,
+                extInst,
+                GlslStd450.F_MIX,
+                constVec3(0.04f),
+                albedo,
+                metallic,
+            )
+        val alphaRough = function.fMul(floatType, roughness, roughness)
+        val alphaRough2 = function.fMul(floatType, alphaRough, alphaRough)
+        val geometryK =
+            function.fDiv(
+                floatType,
+                function.fMul(
+                    floatType,
+                    function.fAdd(floatType, roughness, const(1f)),
+                    function.fAdd(floatType, roughness, const(1f)),
+                ),
+                const(8f),
+            )
+
+        fun geometrySchlick(ndx: Int): Int {
+            val numerator = ndx
+            val denominator =
+                function.fAdd(
+                    floatType,
+                    function.fMul(floatType, ndx, function.fSub(floatType, const(1f), geometryK)),
+                    geometryK,
+                )
+            return function.fDiv(floatType, numerator, denominator)
+        }
+
+        var outgoing = constVec3(0f)
+        for (light in 0 until VulkanShaderLayout.MAX_LIGHTS) {
+            val direction4 =
+                loadArrayElement(module, function, vec4Type, blocks.uniformVariable, 2, light)
+            val radiance4 =
+                loadArrayElement(module, function, vec4Type, blocks.uniformVariable, 3, light)
+            val activeCondition = function.fOrdLessThan(boolType, const(light.toFloat()), lightCount)
+            val active = function.select(floatType, activeCondition, const(1f), const(0f))
+            val lightDir = normalize3(xyz(direction4))
+            val radiance = xyz(radiance4)
+            val halfDir = normalize3(function.fAdd(vec3Type, viewDir, lightDir))
+            val ndl = maxScalar(function.dot(floatType, normal, lightDir), 0f)
+            val ndh = maxScalar(function.dot(floatType, normal, halfDir), 0f)
+            val hdv = maxScalar(function.dot(floatType, halfDir, viewDir), 0f)
+
+            val distributionDenominatorBase =
+                function.fAdd(
+                    floatType,
+                    function.fMul(
+                        floatType,
+                        function.fMul(floatType, ndh, ndh),
+                        function.fSub(floatType, alphaRough2, const(1f)),
+                    ),
+                    const(1f),
+                )
+            val distribution =
+                function.fDiv(
+                    floatType,
+                    alphaRough2,
+                    function.fMul(
+                        floatType,
+                        const(3.14159265359f),
+                        function.fMul(floatType, distributionDenominatorBase, distributionDenominatorBase),
+                    ),
+                )
+            val geometry = function.fMul(floatType, geometrySchlick(ndv), geometrySchlick(ndl))
+            val fresnelPower = powScalar(clampScalar(function.fSub(floatType, const(1f), hdv), 0f, 1f), 5f)
+            val fresnel =
+                function.fAdd(
+                    vec3Type,
+                    f0,
+                    function.vectorTimesScalar(
+                        vec3Type,
+                        function.fSub(vec3Type, constVec3(1f), f0),
+                        fresnelPower,
+                    ),
+                )
+            val specularDenominator =
+                maxScalar(
+                    function.fMul(floatType, const(4f), function.fMul(floatType, ndv, ndl)),
+                    0.0001f,
+                )
+            val specularScale =
+                function.fDiv(floatType, function.fMul(floatType, distribution, geometry), specularDenominator)
+            val specular = function.vectorTimesScalar(vec3Type, fresnel, specularScale)
+            val kd =
+                function.vectorTimesScalar(
+                    vec3Type,
+                    function.fSub(vec3Type, constVec3(1f), fresnel),
+                    function.fSub(floatType, const(1f), metallic),
+                )
+            val diffuse =
+                function.vectorTimesScalar(
+                    vec3Type,
+                    function.fMul(vec3Type, kd, albedo),
+                    function.fDiv(floatType, const(1f), const(3.14159265359f)),
+                )
+            val brdf = function.fAdd(vec3Type, diffuse, specular)
+            val contributionScale = function.fMul(floatType, ndl, active)
+            val contribution =
+                function.vectorTimesScalar(
+                    vec3Type,
+                    function.fMul(vec3Type, brdf, radiance),
+                    contributionScale,
+                )
+            outgoing = function.fAdd(vec3Type, outgoing, contribution)
+        }
+
+        val ambientSky =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, vec4Type, blocks.uniformVariable, 4)
+        val ambientGround =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, vec4Type, blocks.uniformVariable, 5)
+        val hemisphere =
+            function.fAdd(
+                floatType,
+                function.fMul(floatType, component(normal, 1), const(0.5f)),
+                const(0.5f),
+            )
+        val irradiance =
+            function.vectorTimesScalar(
+                vec3Type,
+                function.extInst(vec3Type, extInst, GlslStd450.F_MIX, xyz(ambientGround), xyz(ambientSky), hemisphere),
+                component(ambientSky, 3),
+            )
+        val ambientDiffuse =
+            function.vectorTimesScalar(
+                vec3Type,
+                function.fMul(vec3Type, albedo, irradiance),
+                function.fSub(floatType, const(1f), function.fMul(floatType, metallic, const(0.5f))),
+            )
+        val ambientSpecular =
+            function.vectorTimesScalar(
+                vec3Type,
+                function.fMul(vec3Type, f0, irradiance),
+                powScalar(function.fSub(floatType, const(1f), roughness), 2f),
+            )
+        val ambient = function.fAdd(vec3Type, ambientDiffuse, ambientSpecular)
+        var color = function.fAdd(vec3Type, function.fAdd(vec3Type, ambient, outgoing), xyz(emissive))
+        color = function.vectorTimesScalar(vec3Type, color, exposure)
+
+        // ACES filmic approximation, component-wise on vec3.
+        val acesNumerator =
+            function.fMul(
+                vec3Type,
+                color,
+                function.fAdd(
+                    vec3Type,
+                    function.vectorTimesScalar(vec3Type, color, const(2.51f)),
+                    constVec3(0.03f),
+                ),
+            )
+        val acesDenominator =
+            function.fAdd(
+                vec3Type,
+                function.fMul(
+                    vec3Type,
+                    color,
+                    function.fAdd(
+                        vec3Type,
+                        function.vectorTimesScalar(vec3Type, color, const(2.43f)),
+                        constVec3(0.59f),
+                    ),
+                ),
+                constVec3(0.14f),
+            )
+        color =
+            function.extInst(
+                vec3Type,
+                extInst,
+                GlslStd450.F_CLAMP,
+                function.fDiv(vec3Type, acesNumerator, acesDenominator),
+                constVec3(0f),
+                constVec3(1f),
+            )
+
+        // Manual sRGB encode only for UNORM targets; sRGB framebuffers do
+        // this in hardware and must receive the linear value above.
+        val linearPart = function.vectorTimesScalar(vec3Type, color, const(12.92f))
+        val gammaPart =
+            function.fSub(
+                vec3Type,
+                function.vectorTimesScalar(
+                    vec3Type,
+                    function.extInst(
+                        vec3Type,
+                        extInst,
+                        GlslStd450.POW,
+                        color,
+                        constVec3(1f / 2.4f),
+                    ),
+                    const(1.055f),
+                ),
+                constVec3(0.055f),
+            )
+        val aboveThreshold =
+            function.fOrdGreaterThan(boolVec3Type, color, constVec3(0.0031308f))
+        val encoded = function.select(vec3Type, aboveThreshold, gammaPart, linearPart)
+        val encodeCondition = function.fOrdGreaterThan(boolType, encodeSrgb, const(0.5f))
+        color = function.select(vec3Type, encodeCondition, encoded, color)
+
+        val finalColor =
+            function.construct(
+                vec4Type,
+                listOf(component(color, 0), component(color, 1), component(color, 2), alpha),
+            )
+        function.store(outColor, finalColor)
+        function.returnVoid()
+        function.finish()
+        return module.build()
+    }
+
+    /**
+     * Buffer-less fullscreen-style triangle from gl_VertexIndex; the
+     * smallest pipeline that proves shader modules, dynamic viewport and
+     * present work before any scene buffers exist.
+     */
+    public fun triangleVertex(apiVersion: VulkanVersion = VulkanVersion(1, 0, 0)): IntArray {
+        val module = SpirvAssembler(VulkanShaderLayout.spirvVersionWord(apiVersion))
+        module.capability(SpirvEnum.CAPABILITY_SHADER)
+        val floatType = module.typeFloat()
+        val intType = module.typeInt()
+        val boolType = module.typeBool()
+        val vec2Type = module.typeVector(floatType, 2)
+        val vec4Type = module.typeVector(floatType, 4)
+        val vertexIndex = module.globalVariable(SpirvEnum.STORAGE_INPUT, intType, "gl_VertexIndex")
+        module.decorate(vertexIndex, SpirvEnum.DECORATION_BUILT_IN, SpirvDecoration.BUILT_IN_VERTEX_INDEX)
+        val glPosition = module.globalVariable(SpirvEnum.STORAGE_OUTPUT, vec4Type, "gl_Position")
+        module.decorate(glPosition, SpirvEnum.DECORATION_BUILT_IN, SpirvEnum.BUILT_IN_POSITION)
+        val function = module.function(ENTRY_POINT)
+        module.entryPoint(SpirvEnum.EXEC_VERTEX, function.functionId, ENTRY_POINT, listOf(vertexIndex, glPosition))
+        function.label()
+
+        fun constVec2(
+            x: Float,
+            y: Float,
+        ): Int =
+            module.constantComposite(
+                vec2Type,
+                listOf(module.constantFloat(x), module.constantFloat(y)),
+            )
+
+        val index = function.load(intType, vertexIndex)
+        val isFirst =
+            function.binary(SpirvOp.I_EQUAL, boolType, index, module.constantInt(0))
+        val isSecond =
+            function.binary(SpirvOp.I_EQUAL, boolType, index, module.constantInt(1))
+        val position =
+            function.select(
+                vec2Type,
+                isFirst,
+                constVec2(-0.75f, 0.75f),
+                function.select(vec2Type, isSecond, constVec2(0.75f, 0.75f), constVec2(0f, -0.75f)),
+            )
+        val clip =
+            function.construct(
+                vec4Type,
+                listOf(
+                    function.extract(floatType, position, 0),
+                    function.extract(floatType, position, 1),
+                    module.constantFloat(0f),
+                    module.constantFloat(1f),
+                ),
+            )
+        function.store(glPosition, clip)
+        function.returnVoid()
+        function.finish()
+        return module.build()
+    }
+
+    /** Solid-color fragment reading albedo from the shared push block. */
+    public fun triangleFragment(apiVersion: VulkanVersion = VulkanVersion(1, 0, 0)): IntArray {
+        val module = SpirvAssembler(VulkanShaderLayout.spirvVersionWord(apiVersion))
+        module.capability(SpirvEnum.CAPABILITY_SHADER)
+        module.capability(SpirvEnum.CAPABILITY_MATRIX)
+        val floatType = module.typeFloat()
+        val vec4Type = module.typeVector(floatType, 4)
+        val blocks = declareBlocks(module, includeUniform = false)
+        val outColor = module.globalVariable(SpirvEnum.STORAGE_OUTPUT, vec4Type, "fragColor")
+        module.decorate(outColor, SpirvEnum.DECORATION_LOCATION, 0)
+        val function = module.function(ENTRY_POINT)
+        module.entryPoint(
+            SpirvEnum.EXEC_FRAGMENT,
+            function.functionId,
+            ENTRY_POINT,
+            listOf(blocks.pushVariable, outColor),
+        )
+        module.executionMode(function.functionId, SpirvEnum.MODE_ORIGIN_UPPER_LEFT)
+        function.label()
+        val albedo =
+            loadMember(module, function, SpirvEnum.STORAGE_PUSH_CONSTANT, vec4Type, blocks.pushVariable, 1)
+        function.store(outColor, albedo)
+        function.returnVoid()
+        function.finish()
+        return module.build()
+    }
+}
