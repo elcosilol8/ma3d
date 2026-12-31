@@ -39,6 +39,8 @@ public enum class EditorPanel(
     Material("material", "Material Graph", 260f, 110f),
     Project("project", "Project", 200f, 140f),
     Profiler("profiler", "Profiler", 220f, 120f),
+    Assets("assets", "Assets", 220f, 160f),
+    FrameProfiler("frame-profiler", "Frame Profiler", 300f, 140f),
     ;
 
     public companion object {
@@ -277,9 +279,11 @@ public class GuiDockLayout(
             }
         val side =
             when (panel) {
-                EditorPanel.Hierarchy, EditorPanel.Project -> DockSide.LEFT
+                EditorPanel.Hierarchy, EditorPanel.Project, EditorPanel.Assets -> DockSide.LEFT
                 EditorPanel.Inspector, EditorPanel.Profiler -> DockSide.RIGHT
-                EditorPanel.Console, EditorPanel.Timeline, EditorPanel.Material -> DockSide.BOTTOM
+                EditorPanel.Console, EditorPanel.Timeline, EditorPanel.Material,
+                EditorPanel.FrameProfiler,
+                -> DockSide.BOTTOM
                 EditorPanel.Viewport -> DockSide.CENTER
             }
         val ratio =
@@ -302,6 +306,13 @@ public class GuiDockLayout(
             showPanel(panel)
             true
         }
+
+    /** Adopts another layout's tree (workspace restore). */
+    public fun restoreFrom(other: GuiDockLayout) {
+        layout = DockLayout(other.root)
+        hiddenPanels.clear()
+        hiddenPanels.addAll(other.hiddenPanels)
+    }
 
     /** Restores the default workspace arrangement and unhides every panel. */
     public fun resetToDefault() {
