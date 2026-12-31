@@ -643,7 +643,7 @@ public object FormatSniff {
             } catch (e: CharacterCodingException) {
                 return Format.UNKNOWN
             }
-        val trimmed = text.trimStart('', ' ', '\n', '\r', '\t')
+        val trimmed = text.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
         return when {
             trimmed.startsWith("{") || trimmed.startsWith("[") -> Format.JSON
             trimmed.startsWith("<") -> Format.XML

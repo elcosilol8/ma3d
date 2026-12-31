@@ -16,7 +16,9 @@ public class MainActivity : Activity() {
     }
 }
 
-private class SceneView(context: android.content.Context) : View(context) {
+private class SceneView(
+    context: android.content.Context,
+) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var frame = 0
 
