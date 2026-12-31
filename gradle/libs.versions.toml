@@ -3,9 +3,10 @@
 # runs as a user-level binary instead of a Gradle dependency. Emanuel's rule:
 # if we use a library, it gets listed here.
 #
-# Runtime policy: production modules depend on the Kotlin standard library
-# only; everything else below is test, build or quality tooling. Adding a
-# production dependency needs an ADR and an entry in this file first.
+# Runtime policy: core engine modules depend on the Kotlin standard library
+# only. Platform/presentation modules may add production dependencies with
+# an ADR and an entry here first: gpu-lwjgl uses LWJGL and editor-gui uses
+# Compose Multiplatform (ADR-0007, wave 3).
 #
 # External (non-Gradle) tools, recorded for reproducibility:
 #   bloodmotion 0.5.0  - preview/Reels video rendering, user-level binary
@@ -27,6 +28,10 @@ junit-platform = "1.13.4"
 # from the ktlint core version and is deliberately not guessed here)
 ktlint = "1.5.0"
 detekt = "1.23.8"
+# Native GPU backend (gpu-lwjgl) and editor GUI (editor-gui), ADR-0007
+lwjgl = "3.3.6"
+compose = "1.7.3"
+skiko = "0.8.18"
 
 [libraries]
 kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
@@ -38,6 +43,18 @@ junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher
 # instead of a binary. Not depended on by any module yet.
 detekt-cli = { module = "io.gitlab.arturbosch.detekt:detekt-cli", version.ref = "detekt" }
 detekt-formatting = { module = "io.gitlab.arturbosch.detekt:detekt-formatting", version.ref = "detekt" }
+
+lwjgl-core = { module = "org.lwjgl:lwjgl", version.ref = "lwjgl" }
+lwjgl-glfw = { module = "org.lwjgl:lwjgl-glfw", version.ref = "lwjgl" }
+lwjgl-opengl = { module = "org.lwjgl:lwjgl-opengl", version.ref = "lwjgl" }
+lwjgl-vulkan = { module = "org.lwjgl:lwjgl-vulkan", version.ref = "lwjgl" }
+compose-ui-desktop = { module = "org.jetbrains.compose.ui:ui-desktop", version.ref = "compose" }
+compose-foundation-desktop = { module = "org.jetbrains.compose.foundation:foundation-desktop", version.ref = "compose" }
+compose-runtime-desktop = { module = "org.jetbrains.compose.runtime:runtime-desktop", version.ref = "compose" }
+skiko-awt-runtime-linux-x64 = { module = "org.jetbrains.skiko:skiko-awt-runtime-linux-x64", version.ref = "skiko" }
+skiko-awt-runtime-windows-x64 = { module = "org.jetbrains.skiko:skiko-awt-runtime-windows-x64", version.ref = "skiko" }
+skiko-awt-runtime-macos-x64 = { module = "org.jetbrains.skiko:skiko-awt-runtime-macos-x64", version.ref = "skiko" }
+skiko-awt-runtime-macos-arm64 = { module = "org.jetbrains.skiko:skiko-awt-runtime-macos-arm64", version.ref = "skiko" }
 
 [bundles]
 test = ["kotlin-test", "junit-jupiter"]
@@ -51,3 +68,6 @@ kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 # Prepared: quality as a Gradle plugin once CI provisions the tools.
 # Today tools/quality.sh runs the pinned binaries directly.
 detekt = { id = "io.gitlab.arturbosch.detekt", version.ref = "detekt" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+# Prepared, not applied: editor-gui uses explicit *-desktop artifacts.
+compose-multiplatform = { id = "org.jetbrains.compose", version.ref = "compose" }
