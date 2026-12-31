@@ -9,6 +9,7 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         mavenCentral()
+        google()
     }
 }
 
@@ -44,4 +45,9 @@ include(
     "samples:hello-engine",
     "samples:vertical-slice",
     "samples:ui-hud",
+    "gpu-lwjgl",
+    "kmp-core",
+    "editor-gui",
+    "samples:arena-game",
+    "samples:puzzle-game",
 )
