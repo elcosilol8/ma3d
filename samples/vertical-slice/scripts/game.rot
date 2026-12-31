@@ -1,0 +1,25 @@
+// Vertical slice gameplay script. Edit `walkSpeed` and hot-reload:
+// the `let` tuning takes the new value, `var` state is preserved.
+let walkSpeed = 3.0
+let spinSpeed = 120.0
+var pickupAngle = 0.0
+var pickups = 0
+var hudScore = 0
+
+fn speed() -> Float {
+    return walkSpeed
+}
+
+fn tickPickup(dt: Float, touching: Bool) -> Float {
+    pickupAngle = (pickupAngle + spinSpeed * dt) % 360.0
+    if (touching) {
+        pickups += 1
+        hudScore += 100
+        emitPickup(pickups)
+    }
+    return pickupAngle
+}
+
+fn hud() -> Int {
+    return hudScore
+}

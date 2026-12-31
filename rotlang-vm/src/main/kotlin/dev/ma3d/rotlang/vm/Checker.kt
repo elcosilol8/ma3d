@@ -1,0 +1,1983 @@
+package dev.ma3d.rotlang.vm
+
+import dev.ma3d.rotlang.HostRegistry
+import dev.ma3d.rotlang.RotValue
+
+/** A module global after checking: name, static type and mutability. */
+public data class GlobalInfo(
+    public val name: String,
+    public val type: RotType,
+    public val mutable: Boolean,
+    public val richType: TypeExpr? = null,
+)
+
+/** A user function signature after checking (annotations resolved, defaults applied). */
+public data class FunctionSignature(
+    public val name: String,
+    public val parameterTypes: List<RotType>,
+    public val returnType: RotType,
+    public val parameterNames: List<String> = emptyList(),
+    public val richParameterTypes: List<TypeExpr> = emptyList(),
+    public val richReturnType: TypeExpr = TypeExpr.ANY,
+    public val defaults: List<Expr?> = emptyList(),
+    public val typeParameters: List<String> = emptyList(),
+    public val isGenerator: Boolean = false,
+) {
+    public val requiredArgs: Int
+        get() =
+            defaults.count { it == null }.let {
+                if (defaults.isEmpty()) parameterTypes.size else it
+            }
+
+    public fun render(): String {
+        val typeParams =
+            if (typeParameters.isEmpty()) {
+                ""
+            } else {
+                "<${typeParameters.joinToString(", ")}>"
+            }
+        val params =
+            parameterNames.indices.joinToString(", ") { index ->
+                val type = richParameterTypes.getOrNull(index)?.render() ?: "Any"
+                val default = if (defaults.getOrNull(index) != null) " = ..." else ""
+                "${parameterNames[index]}: $type$default"
+            }
+        return "fn $name$typeParams($params) -> ${richReturnType.render()}"
+    }
+}
+
+/** Checker output consumed by the bytecode compiler. */
+internal class CheckedProgram(
+    val program: Program,
+    val globals: List<GlobalInfo>,
+    val functions: Map<String, FunctionSignature>,
+    /** Inferred/declared rich type of each local declaration, for runtime store checks. */
+    val declareTypes: Map<Stmt.Declare, TypeExpr>,
+    /** Synthesised hidden functions for lambdas, in creation order. */
+    val lambdaFunctions: List<FunctionDecl>,
+    /** Hidden function name for each lambda expression. */
+    val lambdaNames: Map<Expr.Lambda, String>,
+    /** Capture names (in hidden-parameter order) for each lambda. */
+    val lambdaCaptures: Map<Expr.Lambda, List<String>>,
+    var warnings: List<ScriptError>,
+)
+
+/** Checker result: the checked program, or every diagnostic found (capped). */
+internal sealed interface CheckResult {
+    class Ok(
+        val checked: CheckedProgram,
+    ) : CheckResult
+
+    class Failed(
+        val errors: List<ScriptError>,
+    ) : CheckResult
+}
+
+/** True when [statements] contain a `yield` belonging to this function (not a nested lambda). */
+internal fun containsYield(statements: List<Stmt>): Boolean {
+    for (statement in statements) {
+        val found =
+            when (statement) {
+                is Stmt.Yield -> true
+                is Stmt.If -> containsYield(statement.thenBody) || containsYield(statement.elseBody)
+                is Stmt.While -> containsYield(statement.body)
+                is Stmt.DoWhile -> containsYield(statement.body)
+                is Stmt.For -> containsYield(statement.body)
+                is Stmt.Block -> containsYield(statement.body)
+                is Stmt.TryCatch -> containsYield(statement.body) || containsYield(statement.catchBody)
+                is Stmt.Match -> statement.branches.any { containsYield(it.body) }
+                else -> false
+            }
+        if (found) return true
+    }
+    return false
+}
+
+/** True when a statement list definitely returns/throws on every path. */
+internal fun guaranteesExit(statements: List<Stmt>): Boolean {
+    val last = statements.lastOrNull() ?: return false
+    return when (last) {
+        is Stmt.Return -> true
+        is Stmt.Throw -> true
+        is Stmt.If ->
+            last.elseBody.isNotEmpty() &&
+                guaranteesExit(last.thenBody) &&
+                guaranteesExit(last.elseBody)
+        is Stmt.Block -> guaranteesExit(last.body)
+        is Stmt.TryCatch -> guaranteesExit(last.body) && guaranteesExit(last.catchBody)
+        is Stmt.Match ->
+            last.branches.isNotEmpty() &&
+                last.branches.all { guaranteesExit(it.body) } &&
+                last.branches.any {
+                    it.pattern is Pattern.Wildcard || it.pattern is Pattern.Binding
+                }
+        else -> false
+    }
+}
+
+/**
+ * Static checker for Rotlang.
+ *
+ * Checks: undeclared variables, assignment to immutable `let`/parameters/loop
+ * variables/captures, duplicate declarations, operand types, Bool conditions,
+ * call arity (including defaults and named arguments) and argument types for
+ * user functions (with generic inference), host functions and builtins,
+ * return-type compatibility and inference, guaranteed return for annotated
+ * non-Unit functions, `break`/`continue`/`return`/`yield` placement, unknown
+ * type names, constant default values, match pattern compatibility, and
+ * index/field assignment targets. `Any` defers the corresponding check to
+ * the VM. Warnings (unused locals/parameters, shadowing, unreachable code,
+ * constant conditions, non-exhaustive match) are reported separately and do
+ * not fail compilation.
+ */
+internal class Checker(
+    private val program: Program,
+    private val host: HostRegistry,
+) {
+    private class Symbol(
+        val type: TypeExpr,
+        val mutable: Boolean,
+        val span: SourceSpan,
+        val kind: String,
+    ) {
+        var used: Boolean = false
+    }
+
+    private class Scope(
+        val symbols: MutableMap<String, Symbol> = mutableMapOf(),
+    )
+
+    private val errors: MutableList<ScriptError> = mutableListOf()
+    private val warnings: MutableList<ScriptError> = mutableListOf()
+    private val globals: MutableList<GlobalInfo> = mutableListOf()
+    private val functionSignatures: MutableMap<String, FunctionSignature> = mutableMapOf()
+    private var loopDepth: Int = 0
+    private var currentReturnType: TypeExpr? = null
+    private var currentFunctionName: String = ""
+    private var currentTypeParameters: Set<String> = emptySet()
+    private var inGenerator: Boolean = false
+    private var returnTypesSeen: MutableList<TypeExpr> = mutableListOf()
+    private var yieldTypesSeen: MutableList<TypeExpr> = mutableListOf()
+    private val declareTypes: MutableMap<Stmt.Declare, TypeExpr> =
+        java.util.IdentityHashMap()
+    private val lambdaFunctions: MutableList<FunctionDecl> = mutableListOf()
+    private val lambdaNames: MutableMap<Expr.Lambda, String> = java.util.IdentityHashMap()
+    private val lambdaCaptures: MutableMap<Expr.Lambda, List<String>> =
+        java.util.IdentityHashMap()
+    private var lambdaCounter: Int = 0
+
+    fun check(): CheckResult {
+        collectFunctions()
+        collectGlobals()
+        checkInitializer()
+        for (function in program.functions) checkFunction(function)
+        return if (errors.isEmpty()) {
+            CheckResult.Ok(
+                CheckedProgram(
+                    program,
+                    globals.toList(),
+                    functionSignatures.toMap(),
+                    declareTypes,
+                    lambdaFunctions.toList(),
+                    lambdaNames,
+                    lambdaCaptures,
+                    warnings.toList(),
+                ),
+            )
+        } else {
+            CheckResult.Failed(errors.take(MAX_ERRORS))
+        }
+    }
+
+    private fun error(
+        message: String,
+        span: SourceSpan,
+    ) {
+        if (errors.size < MAX_ERRORS) {
+            errors += ScriptError(ErrorKind.CHECK, message, span)
+        }
+    }
+
+    private fun warn(
+        message: String,
+        span: SourceSpan,
+    ) {
+        if (warnings.size < MAX_ERRORS && !message.startsWith("Unused variable '\$")) {
+            warnings += ScriptError(ErrorKind.CHECK, message, span)
+        }
+    }
+
+    // -- collection -----------------------------------------------------------
+
+    private fun validateType(
+        type: TypeExpr,
+        span: SourceSpan,
+        typeParameters: Set<String>,
+    ) {
+        when (type) {
+            is TypeExpr.Named -> {
+                if (type.name !in KNOWN_TYPE_NAMES && type.name !in typeParameters) {
+                    error(
+                        "Unknown type '${type.name}' (known: Int, Float, Bool, String, Unit, " +
+                            "List, Map, Null, Function, Any" +
+                            if (typeParameters.isEmpty()) {
+                                ")"
+                            } else {
+                                "; type parameters: ${typeParameters.joinToString(", ")})"
+                            },
+                        span,
+                    )
+                }
+            }
+            is TypeExpr.Generic -> {
+                if (type.name != "List" && type.name != "Map") {
+                    error("Type '${type.name}' does not take type arguments", span)
+                }
+                val expected = if (type.name == "List") 1 else 2
+                if (type.arguments.size != expected) {
+                    error(
+                        "Type '${type.name}' expects $expected type argument(s), got ${type.arguments.size}",
+                        span,
+                    )
+                }
+                if (type.name == "Map" &&
+                    type.arguments.firstOrNull() != TypeExpr.STRING &&
+                    type.arguments.firstOrNull() != TypeExpr.ANY
+                ) {
+                    error("Map keys must be String, got ${type.arguments.firstOrNull()?.render()}", span)
+                }
+                type.arguments.forEach { validateType(it, span, typeParameters) }
+            }
+            is TypeExpr.Nullable -> validateType(type.inner, span, typeParameters)
+            is TypeExpr.Union -> type.members.forEach { validateType(it, span, typeParameters) }
+            is TypeExpr.FunctionType -> {
+                type.parameters.forEach { validateType(it, span, typeParameters) }
+                validateType(type.returnType, span, typeParameters)
+            }
+            is TypeExpr.Variable -> {
+                if (type.name !in typeParameters) {
+                    error(
+                        "Type variable '${type.name}' is not declared " +
+                            "(declare it as fn name<${type.name}>(...))",
+                        span,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun isConstantExpr(expr: Expr): Boolean =
+        when (expr) {
+            is Expr.Literal -> true
+            is Expr.ListLiteral -> expr.elements.all { isConstantExpr(it) }
+            is Expr.MapLiteral ->
+                expr.entries.all {
+                    (it.keyExpr == null || isConstantExpr(it.keyExpr)) && isConstantExpr(it.value)
+                }
+            is Expr.Unary -> isConstantExpr(expr.operand)
+            is Expr.Binary ->
+                expr.op != BinaryOp.AND &&
+                    expr.op != BinaryOp.OR &&
+                    isConstantExpr(expr.left) &&
+                    isConstantExpr(expr.right)
+            is Expr.Range -> isConstantExpr(expr.start) && isConstantExpr(expr.end)
+            else -> false
+        }
+
+    private fun collectFunctions() {
+        for (function in program.functions) {
+            if (function.name in functionSignatures) {
+                error("Duplicate function '${function.name}'", function.span)
+                continue
+            }
+            val typeParameters = function.typeParameters.toSet()
+            if (typeParameters.size != function.typeParameters.size) {
+                error("Duplicate type parameter in function '${function.name}'", function.span)
+            }
+            val seen = mutableSetOf<String>()
+            for (parameter in function.parameters) {
+                if (!seen.add(parameter.name)) {
+                    error(
+                        "Duplicate parameter '${parameter.name}' in function '${function.name}'",
+                        parameter.span,
+                    )
+                }
+                parameter.richType?.let { validateType(it, parameter.span, typeParameters) }
+                parameter.defaultValue?.let { default ->
+                    if (!isConstantExpr(default)) {
+                        error(
+                            "Default value for parameter '${parameter.name}' must be a constant expression",
+                            parameter.span,
+                        )
+                    }
+                }
+            }
+            function.richReturnType?.let { validateType(it, function.span, typeParameters) }
+            val generator = containsYield(function.body)
+            if (generator && function.richReturnType != null) {
+                val declared = function.richReturnType
+                val ok =
+                    declared == TypeExpr.ANY ||
+                        (declared is TypeExpr.Generic && declared.name == "List") ||
+                        declared == TypeExpr.Named("List")
+                if (!ok) {
+                    error(
+                        "Generator function '${function.name}' must declare a List return type, " +
+                            "got ${declared.render()}",
+                        function.span,
+                    )
+                }
+            }
+            functionSignatures[function.name] =
+                FunctionSignature(
+                    name = function.name,
+                    parameterTypes =
+                        function.parameters.map {
+                            (it.richType ?: TypeExpr.ANY).erased()
+                        },
+                    returnType =
+                        when {
+                            generator -> RotType.LIST
+                            function.richReturnType != null -> function.richReturnType.erased()
+                            else -> RotType.ANY
+                        },
+                    parameterNames = function.parameters.map { it.name },
+                    richParameterTypes = function.parameters.map { it.richType ?: TypeExpr.ANY },
+                    richReturnType =
+                        when {
+                            generator -> function.richReturnType ?: TypeExpr.listOf(TypeExpr.ANY)
+                            function.richReturnType != null -> function.richReturnType
+                            else -> TypeExpr.ANY
+                        },
+                    defaults = function.parameters.map { it.defaultValue },
+                    typeParameters = function.typeParameters,
+                    isGenerator = generator,
+                )
+        }
+    }
+
+    private fun collectGlobals() {
+        for (statement in program.body) {
+            if (statement is Stmt.Declare) {
+                statement.richType?.let { validateType(it, statement.span, emptySet()) }
+                if (globals.any { it.name == statement.name }) {
+                    error("Duplicate global '${statement.name}'", statement.span)
+                } else if (statement.name in functionSignatures) {
+                    error(
+                        "Global '${statement.name}' collides with a function of the same name",
+                        statement.span,
+                    )
+                } else {
+                    globals +=
+                        GlobalInfo(
+                            statement.name,
+                            (statement.richType ?: TypeExpr.ANY).erased(),
+                            statement.mutable,
+                            statement.richType,
+                        )
+                }
+            }
+        }
+    }
+
+    private fun globalScope(): Scope {
+        val scope = Scope()
+        for (global in globals) {
+            scope.symbols[global.name] =
+                Symbol(
+                    global.richType ?: TypeExpr.ANY,
+                    global.mutable,
+                    SourceSpan(1, 1, 0, 0),
+                    "global",
+                )
+        }
+        return scope
+    }
+
+    // -- scopes ---------------------------------------------------------------
+
+    private fun lookup(
+        name: String,
+        scopes: List<Scope>,
+    ): Symbol? {
+        for (scope in scopes.asReversed()) {
+            scope.symbols[name]?.let { return it }
+        }
+        return null
+    }
+
+    private fun closeScope(scope: Scope) {
+        for ((name, symbol) in scope.symbols) {
+            if (!symbol.used && !name.startsWith("$") && !name.startsWith("_")) {
+                when (symbol.kind) {
+                    "local" -> warn("Unused variable '$name'", symbol.span)
+                    "parameter" -> warn("Unused parameter '$name'", symbol.span)
+                }
+            }
+        }
+    }
+
+    private fun checkBlock(
+        statements: List<Stmt>,
+        scopes: List<Scope>,
+    ) {
+        val inner = Scope()
+        val all = scopes + inner
+        var unreachableWarned = false
+        var exited = false
+        for (statement in statements) {
+            if (exited && !unreachableWarned) {
+                warn("Unreachable code after return/break/continue/throw", statement.span)
+                unreachableWarned = true
+            }
+            checkStatement(statement, all)
+            if (statement is Stmt.Return ||
+                statement is Stmt.Break ||
+                statement is Stmt.Continue ||
+                statement is Stmt.Throw
+            ) {
+                exited = true
+            }
+        }
+        closeScope(inner)
+    }
+
+    // -- initializer and functions ---------------------------------------------
+
+    private fun checkInitializer() {
+        val scope = Scope()
+        currentReturnType = null
+        currentFunctionName = "<init>"
+        inGenerator = false
+        for (statement in program.body) {
+            if (statement is Stmt.Declare) {
+                val initType = checkExpr(statement.initializer, listOf(scope))
+                val declared = statement.richType ?: initType
+                if (!isAssignableRich(initType, declared)) {
+                    error(
+                        "Global '${statement.name}' declared as ${declared.render()} " +
+                            "but initialized with ${initType.render()}",
+                        statement.span,
+                    )
+                }
+                declareTypes[statement] = declared
+                val index = globals.indexOfFirst { it.name == statement.name }
+                if (index >= 0) {
+                    globals[index] =
+                        GlobalInfo(
+                            statement.name,
+                            declared.erased(),
+                            statement.mutable,
+                            declared,
+                        )
+                }
+                if (statement.name !in scope.symbols) {
+                    scope.symbols[statement.name] =
+                        Symbol(declared, statement.mutable, statement.span, "global")
+                }
+            } else {
+                checkStatement(statement, listOf(scope))
+            }
+        }
+    }
+
+    private fun checkFunction(function: FunctionDecl) {
+        val signature = functionSignatures[function.name] ?: return
+        val params = Scope()
+        function.parameters.forEachIndexed { index, parameter ->
+            params.symbols[parameter.name] =
+                Symbol(
+                    signature.richParameterTypes[index],
+                    mutable = false,
+                    parameter.span,
+                    "parameter",
+                )
+        }
+        val savedReturn = currentReturnType
+        val savedName = currentFunctionName
+        val savedTypeParams = currentTypeParameters
+        val savedGenerator = inGenerator
+        val savedReturns = returnTypesSeen
+        val savedYields = yieldTypesSeen
+        val savedLoop = loopDepth
+        currentReturnType = function.richReturnType
+        currentFunctionName = function.name
+        currentTypeParameters = function.typeParameters.toSet()
+        inGenerator = signature.isGenerator
+        returnTypesSeen = mutableListOf()
+        yieldTypesSeen = mutableListOf()
+        loopDepth = 0
+        checkBlock(function.body, listOf(globalScope(), params))
+        closeScope(params)
+        val declaredReturn = function.richReturnType
+        if (!signature.isGenerator &&
+            declaredReturn != null &&
+            declaredReturn != TypeExpr.UNIT &&
+            declaredReturn != TypeExpr.ANY &&
+            !guaranteesExit(function.body)
+        ) {
+            error(
+                "Function '${function.name}' declares return ${declaredReturn.render()} " +
+                    "but may finish without returning a value",
+                function.span,
+            )
+        }
+        // Finalise inferred return type for unannotated functions and the
+        // element type for generators.
+        val inferred =
+            when {
+                signature.isGenerator -> {
+                    val element =
+                        yieldTypesSeen.fold<TypeExpr, TypeExpr?>(null) { acc, type ->
+                            if (acc == null) type else TypeExpr.join(acc, type)
+                        } ?: TypeExpr.ANY
+                    function.richReturnType ?: TypeExpr.listOf(element)
+                }
+                declaredReturn != null -> declaredReturn
+                returnTypesSeen.isEmpty() -> TypeExpr.UNIT
+                else -> {
+                    var joined = returnTypesSeen.reduce { a, b -> TypeExpr.join(a, b) }
+                    if (!guaranteesExit(function.body)) {
+                        joined = TypeExpr.unionOf(listOf(joined, TypeExpr.UNIT))
+                    }
+                    joined
+                }
+            }
+        functionSignatures[function.name] =
+            signature.copy(
+                returnType = inferred.erased(),
+                richReturnType = inferred,
+            )
+        currentReturnType = savedReturn
+        currentFunctionName = savedName
+        currentTypeParameters = savedTypeParams
+        inGenerator = savedGenerator
+        returnTypesSeen = savedReturns
+        yieldTypesSeen = savedYields
+        loopDepth = savedLoop
+    }
+
+    // -- statements -------------------------------------------------------------
+
+    private fun checkCondition(
+        condition: Expr,
+        scopes: List<Scope>,
+        construct: String,
+    ) {
+        val type = checkExpr(condition, scopes)
+        if (type != TypeExpr.BOOL && type != TypeExpr.ANY) {
+            error("'$construct' condition must be Bool, got ${type.render()}", condition.span)
+        }
+        if (condition is Expr.Literal && condition.value is RotValue.BoolValue) {
+            warn("Constant '$construct' condition", condition.span)
+        }
+    }
+
+    /** Type narrowings implied by [condition] being true (or false when [positive] is false). */
+    private fun narrowings(
+        condition: Expr,
+        positive: Boolean,
+    ): Map<String, TypeExpr> =
+        when (condition) {
+            is Expr.IsType -> {
+                val variable = condition.target as? Expr.Variable
+                if (variable != null && positive) {
+                    mapOf(variable.name to condition.type)
+                } else {
+                    emptyMap()
+                }
+            }
+            is Expr.Binary ->
+                when {
+                    condition.op == BinaryOp.EQ || condition.op == BinaryOp.NE -> {
+                        val isNullCheck =
+                            (condition.right as? Expr.Literal)?.value == RotValue.NullValue ||
+                                (condition.left as? Expr.Literal)?.value == RotValue.NullValue
+                        val variable =
+                            (condition.left as? Expr.Variable)
+                                ?: (condition.right as? Expr.Variable)
+                        if (isNullCheck && variable != null) {
+                            val meansNull = (condition.op == BinaryOp.EQ) == positive
+                            if (meansNull) {
+                                mapOf(variable.name to TypeExpr.NULL)
+                            } else {
+                                // Non-null: marker handled by caller via removeNullable.
+                                mapOf(variable.name to NON_NULL_MARKER)
+                            }
+                        } else {
+                            emptyMap()
+                        }
+                    }
+                    condition.op == BinaryOp.AND && positive ->
+                        narrowings(condition.left, true) + narrowings(condition.right, true)
+                    condition.op == BinaryOp.OR && !positive ->
+                        narrowings(condition.left, false) + narrowings(condition.right, false)
+                    else -> emptyMap()
+                }
+            is Expr.Unary ->
+                if (condition.op == UnaryOp.NOT) {
+                    narrowings(condition.operand, !positive)
+                } else {
+                    emptyMap()
+                }
+            else -> emptyMap()
+        }
+
+    private fun narrowedScopes(
+        scopes: List<Scope>,
+        condition: Expr,
+        positive: Boolean,
+    ): List<Scope> {
+        val narrow = narrowings(condition, positive)
+        if (narrow.isEmpty()) return scopes
+        val scope = Scope()
+        for ((name, type) in narrow) {
+            val existing = lookup(name, scopes) ?: continue
+            val narrowed =
+                if (type == NON_NULL_MARKER) {
+                    when (val current = existing.type) {
+                        is TypeExpr.Nullable -> current.inner
+                        else -> current
+                    }
+                } else {
+                    type
+                }
+            scope.symbols[name] = Symbol(narrowed, existing.mutable, existing.span, existing.kind)
+            scope.symbols[name]?.used = true
+            existing.used = true
+        }
+        return if (scope.symbols.isEmpty()) scopes else scopes + scope
+    }
+
+    private fun checkStatement(
+        statement: Stmt,
+        scopes: List<Scope>,
+    ) {
+        when (statement) {
+            is Stmt.Declare -> {
+                val initType = checkExpr(statement.initializer, scopes)
+                val declared = statement.richType ?: initType
+                statement.richType?.let { validateType(it, statement.span, currentTypeParameters) }
+                if (!isAssignableRich(initType, declared)) {
+                    error(
+                        "Variable '${statement.name}' declared as ${declared.render()} " +
+                            "but initialized with ${initType.render()}",
+                        statement.span,
+                    )
+                }
+                declareTypes[statement] = declared
+                val scope = scopes.last()
+                if (statement.name in scope.symbols) {
+                    error("Duplicate declaration of '${statement.name}' in this scope", statement.span)
+                } else {
+                    if (scopes.dropLast(1).any { statement.name in it.symbols } &&
+                        !statement.name.startsWith("$")
+                    ) {
+                        warn(
+                            "Declaration of '${statement.name}' shadows an outer variable",
+                            statement.span,
+                        )
+                    }
+                    scope.symbols[statement.name] =
+                        Symbol(declared, statement.mutable, statement.span, "local")
+                }
+            }
+            is Stmt.Assign -> {
+                val symbol = lookup(statement.name, scopes)
+                val valueType = checkExpr(statement.value, scopes)
+                when {
+                    symbol == null ->
+                        error("Assignment to undeclared variable '${statement.name}'", statement.span)
+                    !symbol.mutable ->
+                        error(
+                            "Cannot assign to immutable '${statement.name}' " +
+                                "(declared with let, a parameter, or a captured value)",
+                            statement.span,
+                        )
+                    !isAssignableRich(valueType, symbol.type) ->
+                        error(
+                            "Cannot assign ${valueType.render()} to '${statement.name}' of type " +
+                                symbol.type.render(),
+                            statement.span,
+                        )
+                    else -> symbol.used = true
+                }
+            }
+            is Stmt.AssignIndex -> {
+                val symbol = lookup(statement.name, scopes)
+                val indexType = checkExpr(statement.index, scopes)
+                val valueType = checkExpr(statement.value, scopes)
+                if (symbol == null) {
+                    error("Assignment to undeclared variable '${statement.name}'", statement.span)
+                } else {
+                    symbol.used = true
+                    if (!symbol.mutable) {
+                        error(
+                            "Cannot update '${statement.name}[...]' because '${statement.name}' " +
+                                "is immutable (declare it with var)",
+                            statement.span,
+                        )
+                    }
+                    val container = symbol.type
+                    when {
+                        container is TypeExpr.Generic && container.name == "List" -> {
+                            if (indexType != TypeExpr.INT && indexType != TypeExpr.ANY) {
+                                error("List index must be Int, got ${indexType.render()}", statement.index.span)
+                            }
+                            val element = container.arguments.firstOrNull() ?: TypeExpr.ANY
+                            if (!isAssignableRich(valueType, element)) {
+                                error(
+                                    "Cannot store ${valueType.render()} in ${container.render()}",
+                                    statement.span,
+                                )
+                            }
+                        }
+                        container is TypeExpr.Generic && container.name == "Map" -> {
+                            if (indexType != TypeExpr.STRING && indexType != TypeExpr.ANY) {
+                                error("Map key must be String, got ${indexType.render()}", statement.index.span)
+                            }
+                            val element = container.arguments.getOrNull(1) ?: TypeExpr.ANY
+                            if (!isAssignableRich(valueType, element)) {
+                                error(
+                                    "Cannot store ${valueType.render()} in ${container.render()}",
+                                    statement.span,
+                                )
+                            }
+                        }
+                        container == TypeExpr.ANY -> Unit
+                        else ->
+                            error(
+                                "Index assignment needs a List or Map, got ${container.render()}",
+                                statement.span,
+                            )
+                    }
+                }
+            }
+            is Stmt.AssignField -> {
+                val symbol = lookup(statement.name, scopes)
+                val valueType = checkExpr(statement.value, scopes)
+                if (symbol == null) {
+                    error("Assignment to undeclared variable '${statement.name}'", statement.span)
+                } else {
+                    symbol.used = true
+                    if (!symbol.mutable) {
+                        error(
+                            "Cannot update '${statement.name}.${statement.field}' because " +
+                                "'${statement.name}' is immutable (declare it with var)",
+                            statement.span,
+                        )
+                    }
+                    val container = symbol.type
+                    if (container is TypeExpr.Generic && container.name == "Map") {
+                        val element = container.arguments.getOrNull(1) ?: TypeExpr.ANY
+                        if (!isAssignableRich(valueType, element)) {
+                            error(
+                                "Cannot store ${valueType.render()} in ${container.render()}",
+                                statement.span,
+                            )
+                        }
+                    } else if (container != TypeExpr.ANY && container != TypeExpr.Named("Map")) {
+                        error(
+                            "Field assignment needs a Map, got ${container.render()}",
+                            statement.span,
+                        )
+                    }
+                }
+            }
+            is Stmt.Expression -> {
+                checkExpr(statement.expr, scopes)
+                if (statement.expr is Expr.Literal ||
+                    statement.expr is Expr.Variable ||
+                    statement.expr is Expr.Binary ||
+                    statement.expr is Expr.Unary
+                ) {
+                    warn("Expression statement has no effect", statement.span)
+                }
+            }
+            is Stmt.If -> {
+                checkCondition(statement.condition, scopes, "if")
+                checkBlock(statement.thenBody, narrowedScopes(scopes, statement.condition, true))
+                if (statement.elseBody.isNotEmpty()) {
+                    checkBlock(statement.elseBody, narrowedScopes(scopes, statement.condition, false))
+                }
+            }
+            is Stmt.While -> {
+                checkCondition(statement.condition, scopes, "while")
+                loopDepth++
+                checkBlock(statement.body, narrowedScopes(scopes, statement.condition, true))
+                loopDepth--
+            }
+            is Stmt.DoWhile -> {
+                loopDepth++
+                checkBlock(statement.body, scopes)
+                loopDepth--
+                checkCondition(statement.condition, scopes, "while")
+            }
+            is Stmt.For -> {
+                val iterableType = checkExpr(statement.iterable, scopes)
+                val elementType =
+                    when {
+                        statement.iterable is Expr.Range -> TypeExpr.INT
+                        iterableType is TypeExpr.Generic && iterableType.name == "List" ->
+                            iterableType.arguments.firstOrNull() ?: TypeExpr.ANY
+                        iterableType is TypeExpr.Generic && iterableType.name == "Map" -> TypeExpr.STRING
+                        iterableType == TypeExpr.STRING -> TypeExpr.STRING
+                        iterableType == TypeExpr.ANY ||
+                            iterableType == TypeExpr.Named("List") ||
+                            iterableType == TypeExpr.Named("Map") -> TypeExpr.ANY
+                        else -> {
+                            error(
+                                "'for' can only iterate a List, Map, String or range, got " +
+                                    iterableType.render(),
+                                statement.iterable.span,
+                            )
+                            TypeExpr.ANY
+                        }
+                    }
+                loopDepth++
+                val loopScope = Scope()
+                loopScope.symbols[statement.name] =
+                    Symbol(elementType, mutable = false, statement.span, "loop")
+                checkBlock(statement.body, scopes + loopScope)
+                loopDepth--
+            }
+            is Stmt.Return -> {
+                val expected = currentReturnType
+                if (currentFunctionName == "<init>" && expected == null) {
+                    error("'return' is only allowed inside a function", statement.span)
+                    statement.value?.let { checkExpr(it, scopes) }
+                } else if (statement.value == null) {
+                    if (expected != null && expected != TypeExpr.UNIT && expected != TypeExpr.ANY) {
+                        error(
+                            "Function '$currentFunctionName' must return ${expected.render()}, " +
+                                "but this 'return' has no value",
+                            statement.span,
+                        )
+                    }
+                    returnTypesSeen += TypeExpr.UNIT
+                } else {
+                    val actual = checkExpr(statement.value, scopes)
+                    returnTypesSeen += actual
+                    if (inGenerator) {
+                        error(
+                            "Generator function '$currentFunctionName' cannot return a value; " +
+                                "use 'yield'",
+                            statement.span,
+                        )
+                    } else if (expected != null && !isAssignableRich(actual, expected)) {
+                        error(
+                            "Function '$currentFunctionName' declares return ${expected.render()} " +
+                                "but returns ${actual.render()}",
+                            statement.span,
+                        )
+                    }
+                }
+            }
+            is Stmt.Break -> if (loopDepth == 0) error("'break' outside of a loop", statement.span)
+            is Stmt.Continue -> if (loopDepth == 0) error("'continue' outside of a loop", statement.span)
+            is Stmt.Block -> checkBlock(statement.body, scopes)
+            is Stmt.TryCatch -> {
+                checkBlock(statement.body, scopes)
+                val catchScope = Scope()
+                if (statement.catchName != null) {
+                    catchScope.symbols[statement.catchName] =
+                        Symbol(TypeExpr.ANY, mutable = false, statement.span, "catch")
+                }
+                checkBlock(statement.catchBody, scopes + catchScope)
+            }
+            is Stmt.Throw -> checkExpr(statement.value, scopes)
+            is Stmt.Yield -> {
+                val type = checkExpr(statement.value, scopes)
+                if (currentFunctionName == "<init>") {
+                    error("'yield' is only allowed inside a function", statement.span)
+                } else if (!inGenerator) {
+                    // containsYield should have marked the function; a lambda
+                    // boundary resets it, so this is a genuine misuse.
+                    error("'yield' is only allowed directly inside a generator function", statement.span)
+                }
+                yieldTypesSeen += type
+            }
+            is Stmt.Match -> checkMatch(statement.subject, statement.branches, scopes, statement.span)
+        }
+    }
+
+    private fun patternBinding(
+        pattern: Pattern,
+        subjectType: TypeExpr,
+        span: SourceSpan,
+    ): Pair<String, TypeExpr>? =
+        when (pattern) {
+            is Pattern.Binding -> pattern.name to (pattern.type ?: subjectType)
+            else -> null
+        }
+
+    private fun checkPattern(
+        pattern: Pattern,
+        subjectType: TypeExpr,
+    ) {
+        when (pattern) {
+            is Pattern.Literal -> {
+                val literalType = literalType(pattern.value)
+                if (subjectType != TypeExpr.ANY &&
+                    literalType != TypeExpr.ANY &&
+                    !isAssignableRich(literalType, subjectType) &&
+                    !isAssignableRich(subjectType, literalType)
+                ) {
+                    warn(
+                        "Match pattern ${pattern.value} of type ${literalType.render()} can never " +
+                            "match a ${subjectType.render()}",
+                        pattern.span,
+                    )
+                }
+            }
+            is Pattern.Range -> {
+                if (subjectType != TypeExpr.INT && subjectType != TypeExpr.ANY) {
+                    warn(
+                        "Range pattern can never match a ${subjectType.render()}",
+                        pattern.span,
+                    )
+                }
+            }
+            is Pattern.Binding ->
+                pattern.type?.let {
+                    validateType(it, pattern.span, currentTypeParameters)
+                }
+            is Pattern.TypePattern -> validateType(pattern.type, pattern.span, currentTypeParameters)
+            is Pattern.Or -> pattern.alternatives.forEach { checkPattern(it, subjectType) }
+            is Pattern.Wildcard -> Unit
+        }
+    }
+
+    private fun isCatchAll(pattern: Pattern): Boolean = pattern is Pattern.Wildcard || (pattern is Pattern.Binding && pattern.type == null)
+
+    private fun checkMatch(
+        subject: Expr,
+        branches: List<Expr.MatchBranch>,
+        scopes: List<Scope>,
+        span: SourceSpan,
+    ): TypeExpr {
+        val subjectType = checkExpr(subject, scopes)
+        var result: TypeExpr? = null
+        var exhaustive = false
+        for (branch in branches) {
+            checkPattern(branch.pattern, subjectType)
+            if (isCatchAll(branch.pattern) && branch.guard == null) exhaustive = true
+            val branchScope = Scope()
+            patternBinding(branch.pattern, subjectType, branch.span)?.let { (name, type) ->
+                branchScope.symbols[name] = Symbol(type, mutable = false, branch.span, "match")
+            }
+            val branchScopes = scopes + branchScope
+            branch.guard?.let { guard ->
+                val guardType = checkExpr(guard, branchScopes)
+                if (guardType != TypeExpr.BOOL && guardType != TypeExpr.ANY) {
+                    error("Match guard must be Bool, got ${guardType.render()}", guard.span)
+                }
+            }
+            if (branch.value != null) {
+                val valueType = checkExpr(branch.value, branchScopes)
+                result = if (result == null) valueType else TypeExpr.join(result, valueType)
+            }
+            if (branch.body.isNotEmpty()) {
+                checkBlock(branch.body, branchScopes)
+            }
+        }
+        if (!exhaustive) {
+            // Bool subjects with both literals are exhaustive without a catch-all.
+            val literals =
+                branches
+                    .mapNotNull {
+                        (it.pattern as? Pattern.Literal)?.value as? RotValue.BoolValue
+                    }.map { it.value }
+                    .toSet()
+            if (!(subjectType == TypeExpr.BOOL && literals == setOf(true, false))) {
+                warn(
+                    "Match may not be exhaustive; add a '_' branch (a non-matching subject throws)",
+                    span,
+                )
+            }
+        }
+        return result ?: TypeExpr.UNIT
+    }
+
+    private fun literalType(value: RotValue): TypeExpr =
+        when (value) {
+            is RotValue.IntValue -> TypeExpr.INT
+            is RotValue.FloatValue -> TypeExpr.FLOAT
+            is RotValue.BoolValue -> TypeExpr.BOOL
+            is RotValue.StringValue -> TypeExpr.STRING
+            is RotValue.ListValue -> TypeExpr.listOf(TypeExpr.ANY)
+            is RotValue.MapValue -> TypeExpr.mapOf(TypeExpr.ANY)
+            RotValue.NullValue -> TypeExpr.NULL
+            RotValue.UnitValue -> TypeExpr.UNIT
+            is RotValue.FunctionValue -> TypeExpr.Named("Function")
+        }
+
+    // -- expressions -------------------------------------------------------------
+
+    private fun checkExpr(
+        expr: Expr,
+        scopes: List<Scope>,
+    ): TypeExpr =
+        when (expr) {
+            is Expr.Literal -> literalType(expr.value)
+            is Expr.Variable -> checkVariable(expr, scopes)
+            is Expr.ListLiteral -> {
+                var element: TypeExpr? = null
+                for (item in expr.elements) {
+                    val itemType =
+                        if (item is Expr.Spread) {
+                            val spreadType = checkExpr(item.expr, scopes)
+                            when {
+                                spreadType is TypeExpr.Generic && spreadType.name == "List" ->
+                                    spreadType.arguments.firstOrNull() ?: TypeExpr.ANY
+                                spreadType == TypeExpr.ANY || spreadType == TypeExpr.Named("List") ->
+                                    TypeExpr.ANY
+                                else -> {
+                                    error(
+                                        "Spread element must be a List, got ${spreadType.render()}",
+                                        item.span,
+                                    )
+                                    TypeExpr.ANY
+                                }
+                            }
+                        } else {
+                            checkExpr(item, scopes)
+                        }
+                    element = if (element == null) itemType else TypeExpr.join(element, itemType)
+                }
+                TypeExpr.listOf(element ?: TypeExpr.ANY)
+            }
+            is Expr.Spread -> {
+                error("Spread '...' is only allowed inside a list or map literal", expr.span)
+                checkExpr(expr.expr, scopes)
+            }
+            is Expr.MapLiteral -> {
+                var valueType: TypeExpr? = null
+                for (entry in expr.entries) {
+                    entry.keyExpr?.let { keyExpr ->
+                        val keyType = checkExpr(keyExpr, scopes)
+                        if (keyType != TypeExpr.STRING && keyType != TypeExpr.ANY) {
+                            error("Map key must be String, got ${keyType.render()}", keyExpr.span)
+                        }
+                    }
+                    val entryType =
+                        if (entry.value is Expr.Spread) {
+                            val spreadType = checkExpr(entry.value.expr, scopes)
+                            when {
+                                spreadType is TypeExpr.Generic && spreadType.name == "Map" ->
+                                    spreadType.arguments.getOrNull(1) ?: TypeExpr.ANY
+                                spreadType == TypeExpr.ANY || spreadType == TypeExpr.Named("Map") ->
+                                    TypeExpr.ANY
+                                else -> {
+                                    error(
+                                        "Spread entry must be a Map, got ${spreadType.render()}",
+                                        entry.span,
+                                    )
+                                    TypeExpr.ANY
+                                }
+                            }
+                        } else {
+                            checkExpr(entry.value, scopes)
+                        }
+                    valueType =
+                        when {
+                            valueType == null -> entryType
+                            valueType == entryType -> valueType
+                            // Record-like heterogeneous maps are Map<String, Any> so
+                            // field access stays usable; homogeneous maps keep the
+                            // precise value type.
+                            else -> TypeExpr.ANY
+                        }
+                }
+                TypeExpr.mapOf(valueType ?: TypeExpr.ANY)
+            }
+            is Expr.Range -> {
+                val start = checkExpr(expr.start, scopes)
+                val end = checkExpr(expr.end, scopes)
+                if ((start != TypeExpr.INT && start != TypeExpr.ANY) ||
+                    (end != TypeExpr.INT && end != TypeExpr.ANY)
+                ) {
+                    error(
+                        "Range bounds must be Int, got ${start.render()}..${end.render()}",
+                        expr.span,
+                    )
+                }
+                TypeExpr.listOf(TypeExpr.INT)
+            }
+            is Expr.Unary -> {
+                val operand = checkExpr(expr.operand, scopes)
+                when (expr.op) {
+                    UnaryOp.NEG -> {
+                        if (operand != TypeExpr.ANY && operand != TypeExpr.INT && operand != TypeExpr.FLOAT) {
+                            error("Unary '-' expects a number, got ${operand.render()}", expr.span)
+                        }
+                        operand
+                    }
+                    UnaryOp.NOT -> {
+                        if (operand != TypeExpr.BOOL && operand != TypeExpr.ANY) {
+                            error("'!' expects Bool, got ${operand.render()}", expr.span)
+                        }
+                        TypeExpr.BOOL
+                    }
+                    UnaryOp.BIT_NOT -> {
+                        if (operand != TypeExpr.INT && operand != TypeExpr.ANY) {
+                            error("'~' expects Int, got ${operand.render()}", expr.span)
+                        }
+                        TypeExpr.INT
+                    }
+                }
+            }
+            is Expr.Binary -> checkBinary(expr, scopes)
+            is Expr.Call -> checkCall(expr, scopes)
+            is Expr.CallValue -> {
+                val calleeType = checkExpr(expr.callee, scopes)
+                val argumentTypes = expr.arguments.map { checkExpr(it, scopes) }
+                when (calleeType) {
+                    is TypeExpr.FunctionType -> {
+                        if (argumentTypes.size != calleeType.parameters.size) {
+                            error(
+                                "Function value expects ${calleeType.parameters.size} argument(s), " +
+                                    "got ${argumentTypes.size}",
+                                expr.span,
+                            )
+                        } else {
+                            calleeType.parameters.zip(argumentTypes).forEachIndexed { index, (expected, actual) ->
+                                if (!isAssignableRich(actual, expected)) {
+                                    error(
+                                        "Argument ${index + 1} expects ${expected.render()}, " +
+                                            "got ${actual.render()}",
+                                        expr.span,
+                                    )
+                                }
+                            }
+                        }
+                        calleeType.returnType
+                    }
+                    TypeExpr.ANY, TypeExpr.Named("Function") -> TypeExpr.ANY
+                    else -> {
+                        error("Value of type ${calleeType.render()} is not callable", expr.span)
+                        TypeExpr.ANY
+                    }
+                }
+            }
+            is Expr.Index -> {
+                val target = checkExpr(expr.target, scopes)
+                val index = checkExpr(expr.index, scopes)
+                indexResultType(target, index, expr.span, expr.index.span)
+            }
+            is Expr.SafeIndex -> {
+                val target = checkExpr(expr.target, scopes)
+                val index = checkExpr(expr.index, scopes)
+                val inner = if (target is TypeExpr.Nullable) target.inner else target
+                TypeExpr.nullable(indexResultType(inner, index, expr.span, expr.index.span))
+            }
+            is Expr.Field -> fieldResultType(checkExpr(expr.target, scopes), expr.name, expr.span)
+            is Expr.SafeField -> {
+                val target = checkExpr(expr.target, scopes)
+                val inner = if (target is TypeExpr.Nullable) target.inner else target
+                if (inner == TypeExpr.NULL || inner == TypeExpr.ANY) {
+                    TypeExpr.ANY
+                } else {
+                    TypeExpr.nullable(fieldResultType(inner, expr.name, expr.span))
+                }
+            }
+            is Expr.Ternary -> {
+                checkCondition(expr.condition, scopes, "ternary")
+                val thenType = checkExpr(expr.thenExpr, narrowedScopes(scopes, expr.condition, true))
+                val elseType = checkExpr(expr.elseExpr, narrowedScopes(scopes, expr.condition, false))
+                TypeExpr.join(thenType, elseType)
+            }
+            is Expr.Elvis -> {
+                val left = checkExpr(expr.left, scopes)
+                val right = checkExpr(expr.right, scopes)
+                val nonNull = if (left is TypeExpr.Nullable) left.inner else left
+                if (left == TypeExpr.NULL) right else TypeExpr.join(nonNull, right)
+            }
+            is Expr.IsType -> {
+                checkExpr(expr.target, scopes)
+                validateType(expr.type, expr.span, currentTypeParameters)
+                TypeExpr.BOOL
+            }
+            is Expr.Lambda -> checkLambda(expr, scopes)
+            is Expr.Match -> checkMatch(expr.subject, expr.branches, scopes, expr.span)
+        }
+
+    private fun indexResultType(
+        target: TypeExpr,
+        index: TypeExpr,
+        span: SourceSpan,
+        indexSpan: SourceSpan,
+    ): TypeExpr =
+        when {
+            target is TypeExpr.Generic && target.name == "List" -> {
+                if (index != TypeExpr.INT && index != TypeExpr.ANY) {
+                    error("List index must be Int, got ${index.render()}", indexSpan)
+                }
+                target.arguments.firstOrNull() ?: TypeExpr.ANY
+            }
+            target is TypeExpr.Generic && target.name == "Map" -> {
+                if (index != TypeExpr.STRING && index != TypeExpr.ANY) {
+                    error("Map key must be String, got ${index.render()}", indexSpan)
+                }
+                target.arguments.getOrNull(1) ?: TypeExpr.ANY
+            }
+            target == TypeExpr.STRING -> {
+                if (index != TypeExpr.INT && index != TypeExpr.ANY) {
+                    error("String index must be Int, got ${index.render()}", indexSpan)
+                }
+                TypeExpr.STRING
+            }
+            target == TypeExpr.ANY ||
+                target == TypeExpr.Named("List") ||
+                target == TypeExpr.Named("Map") -> TypeExpr.ANY
+            else -> {
+                error("Indexing expects a List, Map or String, got ${target.render()}", span)
+                TypeExpr.ANY
+            }
+        }
+
+    private fun fieldResultType(
+        target: TypeExpr,
+        name: String,
+        span: SourceSpan,
+    ): TypeExpr {
+        val isContainer =
+            target == TypeExpr.STRING ||
+                (target is TypeExpr.Generic && (target.name == "List" || target.name == "Map")) ||
+                target == TypeExpr.Named("List") ||
+                target == TypeExpr.Named("Map")
+        return when (name) {
+            "length", "size" -> {
+                if (!isContainer && target != TypeExpr.ANY) {
+                    error(
+                        "Field '$name' needs a String, List or Map, got ${target.render()}",
+                        span,
+                    )
+                }
+                TypeExpr.INT
+            }
+            "isEmpty" -> {
+                if (!isContainer && target != TypeExpr.ANY) {
+                    error(
+                        "Field 'isEmpty' needs a String, List or Map, got ${target.render()}",
+                        span,
+                    )
+                }
+                TypeExpr.BOOL
+            }
+            else ->
+                when {
+                    target is TypeExpr.Generic && target.name == "Map" ->
+                        target.arguments.getOrNull(1) ?: TypeExpr.ANY
+                    target == TypeExpr.ANY || target == TypeExpr.Named("Map") -> TypeExpr.ANY
+                    else -> {
+                        error(
+                            "Unknown field '$name' on ${target.render()} " +
+                                "(supported: length, size, isEmpty; maps allow any key)",
+                            span,
+                        )
+                        TypeExpr.ANY
+                    }
+                }
+        }
+    }
+
+    private fun checkVariable(
+        expr: Expr.Variable,
+        scopes: List<Scope>,
+    ): TypeExpr {
+        val symbol = lookup(expr.name, scopes)
+        if (symbol != null) {
+            symbol.used = true
+            return symbol.type
+        }
+        functionSignatures[expr.name]?.let { signature ->
+            return TypeExpr.FunctionType(signature.richParameterTypes, signature.richReturnType)
+        }
+        host.signature(expr.name)?.let { signature ->
+            return TypeExpr.FunctionType(
+                signature.parameters.map { hostType(it.typeName) },
+                hostType(signature.returnTypeName),
+            )
+        }
+        Builtins.signature(expr.name)?.let { signature ->
+            return TypeExpr.FunctionType(signature.parameterTypes, signature.returnType)
+        }
+        error("Undeclared variable '${expr.name}'", expr.span)
+        return TypeExpr.ANY
+    }
+
+    private fun hostType(typeName: String): TypeExpr = TypeExpr.parse(typeName) ?: TypeExpr.ANY
+
+    private fun checkBinary(
+        expr: Expr.Binary,
+        scopes: List<Scope>,
+    ): TypeExpr {
+        val left = checkExpr(expr.left, scopes)
+        val right = checkExpr(expr.right, scopes)
+
+        fun numeric(): TypeExpr? =
+            when {
+                left == TypeExpr.FLOAT || right == TypeExpr.FLOAT -> {
+                    if ((left == TypeExpr.FLOAT || left == TypeExpr.INT || left == TypeExpr.ANY) &&
+                        (right == TypeExpr.FLOAT || right == TypeExpr.INT || right == TypeExpr.ANY)
+                    ) {
+                        TypeExpr.FLOAT
+                    } else {
+                        null
+                    }
+                }
+                left == TypeExpr.INT && right == TypeExpr.INT -> TypeExpr.INT
+                left == TypeExpr.ANY || right == TypeExpr.ANY -> TypeExpr.ANY
+                else -> null
+            }
+        return when (expr.op) {
+            BinaryOp.AND, BinaryOp.OR -> {
+                if ((left != TypeExpr.BOOL && left != TypeExpr.ANY) ||
+                    (right != TypeExpr.BOOL && right != TypeExpr.ANY)
+                ) {
+                    error(
+                        "Logical operator expects Bool operands, got ${left.render()} and ${right.render()}",
+                        expr.span,
+                    )
+                }
+                TypeExpr.BOOL
+            }
+            BinaryOp.ADD ->
+                when {
+                    left == TypeExpr.STRING || right == TypeExpr.STRING -> TypeExpr.STRING
+                    left is TypeExpr.Generic &&
+                        left.name == "List" &&
+                        right is TypeExpr.Generic &&
+                        right.name == "List" ->
+                        TypeExpr.listOf(
+                            TypeExpr.join(
+                                left.arguments.firstOrNull() ?: TypeExpr.ANY,
+                                right.arguments.firstOrNull() ?: TypeExpr.ANY,
+                            ),
+                        )
+                    left is TypeExpr.Generic &&
+                        left.name == "Map" &&
+                        right is TypeExpr.Generic &&
+                        right.name == "Map" ->
+                        TypeExpr.mapOf(
+                            TypeExpr.join(
+                                left.arguments.getOrNull(1) ?: TypeExpr.ANY,
+                                right.arguments.getOrNull(1) ?: TypeExpr.ANY,
+                            ),
+                        )
+                    else ->
+                        numeric() ?: run {
+                            error(
+                                "Operator '+' cannot combine ${left.render()} and ${right.render()}",
+                                expr.span,
+                            )
+                            TypeExpr.ANY
+                        }
+                }
+            BinaryOp.SUB, BinaryOp.MUL, BinaryOp.DIV, BinaryOp.MOD, BinaryOp.POW ->
+                numeric() ?: run {
+                    error(
+                        "Arithmetic operator cannot combine ${left.render()} and ${right.render()}",
+                        expr.span,
+                    )
+                    TypeExpr.ANY
+                }
+            BinaryOp.BIT_AND, BinaryOp.BIT_OR, BinaryOp.BIT_XOR, BinaryOp.SHL, BinaryOp.SHR -> {
+                if ((left != TypeExpr.INT && left != TypeExpr.ANY) ||
+                    (right != TypeExpr.INT && right != TypeExpr.ANY)
+                ) {
+                    error(
+                        "Bitwise operator expects Int operands, got ${left.render()} and ${right.render()}",
+                        expr.span,
+                    )
+                }
+                TypeExpr.INT
+            }
+            BinaryOp.IN -> {
+                val ok =
+                    right == TypeExpr.ANY ||
+                        right == TypeExpr.STRING ||
+                        (right is TypeExpr.Generic && (right.name == "List" || right.name == "Map")) ||
+                        right == TypeExpr.Named("List") ||
+                        right == TypeExpr.Named("Map")
+                if (!ok) {
+                    error(
+                        "Right side of 'in' must be a List, Map or String, got ${right.render()}",
+                        expr.span,
+                    )
+                }
+                TypeExpr.BOOL
+            }
+            BinaryOp.EQ, BinaryOp.NE -> {
+                val comparable =
+                    left == right ||
+                        left == TypeExpr.ANY ||
+                        right == TypeExpr.ANY ||
+                        (isNumeric(left) && isNumeric(right)) ||
+                        left == TypeExpr.NULL ||
+                        right == TypeExpr.NULL ||
+                        left is TypeExpr.Nullable ||
+                        right is TypeExpr.Nullable ||
+                        left is TypeExpr.Union ||
+                        right is TypeExpr.Union
+                if (!comparable) {
+                    error(
+                        "Cannot compare ${left.render()} with ${right.render()} for equality",
+                        expr.span,
+                    )
+                }
+                TypeExpr.BOOL
+            }
+            BinaryOp.LT, BinaryOp.LE, BinaryOp.GT, BinaryOp.GE -> {
+                val comparable =
+                    (isNumeric(left) && isNumeric(right)) ||
+                        (left == TypeExpr.STRING && right == TypeExpr.STRING) ||
+                        left == TypeExpr.ANY ||
+                        right == TypeExpr.ANY
+                if (!comparable) {
+                    error(
+                        "Cannot order ${left.render()} against ${right.render()}",
+                        expr.span,
+                    )
+                }
+                TypeExpr.BOOL
+            }
+        }
+    }
+
+    private fun isNumeric(type: TypeExpr): Boolean = type == TypeExpr.INT || type == TypeExpr.FLOAT
+
+    // -- calls -------------------------------------------------------------------
+
+    /**
+     * Resolves call arguments against parameter names/defaults. Returns the
+     * argument expression for each parameter (null = use the default), or
+     * null after reporting an error.
+     */
+    private fun resolveArguments(
+        name: String,
+        parameterNames: List<String>,
+        defaults: List<Expr?>,
+        arguments: List<Expr>,
+        argumentNames: List<String?>,
+        span: SourceSpan,
+    ): List<Expr?>? {
+        val resolved = arrayOfNulls<Expr>(parameterNames.size)
+        var positional = 0
+        var seenNamed = false
+        var ok = true
+        arguments.forEachIndexed { index, argument ->
+            val argName = argumentNames.getOrNull(index)
+            if (argName == null) {
+                if (seenNamed) {
+                    error("Positional argument after named argument in call to '$name'", span)
+                    ok = false
+                }
+                if (positional >= parameterNames.size) {
+                    error(
+                        "Function '$name' expects ${parameterNames.size} argument(s), " +
+                            "got ${arguments.size}",
+                        span,
+                    )
+                    ok = false
+                } else {
+                    resolved[positional] = argument
+                    positional++
+                }
+            } else {
+                seenNamed = true
+                val paramIndex = parameterNames.indexOf(argName)
+                if (paramIndex < 0) {
+                    error("Function '$name' has no parameter named '$argName'", span)
+                    ok = false
+                } else if (resolved[paramIndex] != null) {
+                    error("Argument '$argName' given twice in call to '$name'", span)
+                    ok = false
+                } else {
+                    resolved[paramIndex] = argument
+                }
+            }
+        }
+        for (index in parameterNames.indices) {
+            if (resolved[index] == null && defaults.getOrNull(index) == null) {
+                error(
+                    "Function '$name' is missing argument '${parameterNames[index]}' " +
+                        "(expects ${parameterNames.size} argument(s), got ${arguments.size})",
+                    span,
+                )
+                ok = false
+            }
+        }
+        return if (ok) resolved.toList() else null
+    }
+
+    private fun checkCall(
+        expr: Expr.Call,
+        scopes: List<Scope>,
+    ): TypeExpr {
+        val symbol = lookup(expr.name, scopes)
+        if (symbol != null) {
+            symbol.used = true
+            val argumentTypes = expr.arguments.map { checkExpr(it, scopes) }
+            return when (val type = symbol.type) {
+                is TypeExpr.FunctionType -> {
+                    if (argumentTypes.size != type.parameters.size) {
+                        error(
+                            "'${expr.name}' expects ${type.parameters.size} argument(s), " +
+                                "got ${argumentTypes.size}",
+                            expr.span,
+                        )
+                    } else {
+                        type.parameters.zip(argumentTypes).forEachIndexed { index, (expected, actual) ->
+                            if (!isAssignableRich(actual, expected)) {
+                                error(
+                                    "Argument ${index + 1} of '${expr.name}' expects " +
+                                        "${expected.render()}, got ${actual.render()}",
+                                    expr.span,
+                                )
+                            }
+                        }
+                    }
+                    type.returnType
+                }
+                TypeExpr.ANY, TypeExpr.Named("Function") -> TypeExpr.ANY
+                else -> {
+                    error(
+                        "'${expr.name}' is a ${type.render()} variable, not a callable function",
+                        expr.span,
+                    )
+                    TypeExpr.ANY
+                }
+            }
+        }
+        functionSignatures[expr.name]?.let { signature ->
+            val resolved =
+                resolveArguments(
+                    expr.name,
+                    signature.parameterNames,
+                    signature.defaults,
+                    expr.arguments,
+                    expr.argumentNames,
+                    expr.span,
+                )
+            val argumentTypes = expr.arguments.map { checkExpr(it, scopes) }
+            if (resolved == null) return signature.richReturnType
+            // Type-check in parameter order; defaults are constant and were
+            // validated at declaration time against the parameter type here.
+            val bindings = mutableMapOf<String, TypeExpr>()
+            val typeByExpr = java.util.IdentityHashMap<Expr, TypeExpr>()
+            expr.arguments.forEachIndexed { index, argument ->
+                typeByExpr[argument] = argumentTypes[index]
+            }
+            signature.richParameterTypes.forEachIndexed { index, paramType ->
+                val argument = resolved[index]
+                val actual =
+                    if (argument != null) {
+                        typeByExpr[argument] ?: TypeExpr.ANY
+                    } else {
+                        signature.defaults.getOrNull(index)?.let { checkExpr(it, scopes) }
+                            ?: TypeExpr.ANY
+                    }
+                unifyType(paramType, actual, bindings)
+            }
+            signature.richParameterTypes.forEachIndexed { index, paramType ->
+                val argument = resolved[index]
+                val actual =
+                    if (argument != null) {
+                        typeByExpr[argument] ?: TypeExpr.ANY
+                    } else {
+                        null
+                    }
+                val expected = paramType.substitute(bindings)
+                if (actual != null && !isAssignableRich(actual, expected)) {
+                    error(
+                        "Argument ${index + 1} of '${expr.name}' expects ${expected.render()}, " +
+                            "got ${actual.render()}",
+                        expr.span,
+                    )
+                }
+            }
+            return signature.richReturnType.substitute(bindings)
+        }
+        host.signature(expr.name)?.let { signature ->
+            if (expr.argumentNames.any { it != null }) {
+                val names = signature.parameters.map { it.name }
+                resolveArguments(
+                    expr.name,
+                    names,
+                    List(names.size) { null },
+                    expr.arguments,
+                    expr.argumentNames,
+                    expr.span,
+                )
+            } else if (expr.arguments.size != signature.parameters.size) {
+                error(
+                    "Function '${expr.name}' expects ${signature.parameters.size} argument(s), " +
+                        "got ${expr.arguments.size}",
+                    expr.span,
+                )
+            }
+            val argumentTypes = expr.arguments.map { checkExpr(it, scopes) }
+            if (expr.argumentNames.all { it == null }) {
+                signature.parameters.zip(argumentTypes).forEachIndexed { index, (parameter, actual) ->
+                    val expected = hostType(parameter.typeName)
+                    if (!isAssignableRich(actual, expected)) {
+                        error(
+                            "Argument ${index + 1} of '${expr.name}' expects ${expected.render()}, " +
+                                "got ${actual.render()}",
+                            expr.span,
+                        )
+                    }
+                }
+            }
+            return hostType(signature.returnTypeName)
+        }
+        Builtins.signature(expr.name)?.let { signature ->
+            if (expr.argumentNames.any { it != null }) {
+                error("Builtin '${expr.name}' does not take named arguments", expr.span)
+            }
+            if (expr.arguments.size < signature.minArgs ||
+                expr.arguments.size > signature.maxArgs
+            ) {
+                val expected =
+                    if (signature.minArgs == signature.maxArgs) {
+                        "${signature.maxArgs}"
+                    } else {
+                        "${signature.minArgs}..${signature.maxArgs}"
+                    }
+                error(
+                    "Function '${expr.name}' expects $expected argument(s), got ${expr.arguments.size}",
+                    expr.span,
+                )
+            }
+            val argumentTypes = expr.arguments.map { checkExpr(it, scopes) }
+            val bindings = mutableMapOf<String, TypeExpr>()
+            signature.parameterTypes.zip(argumentTypes).forEach { (param, actual) ->
+                unifyType(param, actual, bindings)
+            }
+            signature.parameterTypes.zip(argumentTypes).forEachIndexed { index, (param, actual) ->
+                val expected = param.substitute(bindings)
+                // Generic parameters that stayed unbound accept anything.
+                if (expected !is TypeExpr.Variable && !isAssignableRich(actual, expected)) {
+                    error(
+                        "Argument ${index + 1} of '${expr.name}' expects ${expected.render()}, " +
+                            "got ${actual.render()}",
+                        expr.span,
+                    )
+                }
+            }
+            Builtins.argumentError(signature, argumentTypes)?.let { problem ->
+                error("Builtin '${expr.name}' $problem", expr.span)
+            }
+            return Builtins.resultType(signature, argumentTypes)
+        }
+        expr.arguments.forEach { checkExpr(it, scopes) }
+        error(
+            "Unknown function '${expr.name}' (not a user function, host function or builtin)",
+            expr.span,
+        )
+        return TypeExpr.ANY
+    }
+
+    // -- lambdas -------------------------------------------------------------------
+
+    /** Names referenced by [statements] that are not bound inside them. */
+    private fun freeVariables(
+        statements: List<Stmt>,
+        bound: Set<String>,
+    ): Set<String> {
+        val free = mutableSetOf<String>()
+
+        fun exprFree(
+            expr: Expr,
+            boundHere: Set<String>,
+        ) {
+            when (expr) {
+                is Expr.Variable -> if (expr.name !in boundHere) free += expr.name
+                is Expr.Call -> {
+                    if (expr.name !in boundHere) free += expr.name
+                    expr.arguments.forEach { exprFree(it, boundHere) }
+                }
+                is Expr.CallValue -> {
+                    exprFree(expr.callee, boundHere)
+                    expr.arguments.forEach { exprFree(it, boundHere) }
+                }
+                is Expr.ListLiteral -> expr.elements.forEach { exprFree(it, boundHere) }
+                is Expr.Spread -> exprFree(expr.expr, boundHere)
+                is Expr.MapLiteral ->
+                    expr.entries.forEach { entry ->
+                        entry.keyExpr?.let { exprFree(it, boundHere) }
+                        exprFree(entry.value, boundHere)
+                    }
+                is Expr.Range -> {
+                    exprFree(expr.start, boundHere)
+                    exprFree(expr.end, boundHere)
+                }
+                is Expr.Unary -> exprFree(expr.operand, boundHere)
+                is Expr.Binary -> {
+                    exprFree(expr.left, boundHere)
+                    exprFree(expr.right, boundHere)
+                }
+                is Expr.Index -> {
+                    exprFree(expr.target, boundHere)
+                    exprFree(expr.index, boundHere)
+                }
+                is Expr.SafeIndex -> {
+                    exprFree(expr.target, boundHere)
+                    exprFree(expr.index, boundHere)
+                }
+                is Expr.Field -> exprFree(expr.target, boundHere)
+                is Expr.SafeField -> exprFree(expr.target, boundHere)
+                is Expr.Ternary -> {
+                    exprFree(expr.condition, boundHere)
+                    exprFree(expr.thenExpr, boundHere)
+                    exprFree(expr.elseExpr, boundHere)
+                }
+                is Expr.Elvis -> {
+                    exprFree(expr.left, boundHere)
+                    exprFree(expr.right, boundHere)
+                }
+                is Expr.IsType -> exprFree(expr.target, boundHere)
+                is Expr.Lambda -> {
+                    val innerBound = boundHere + expr.parameters.map { it.name }
+                    free += freeVariables(expr.body, innerBound)
+                }
+                is Expr.Match -> {
+                    exprFree(expr.subject, boundHere)
+                    for (branch in expr.branches) {
+                        val branchBound =
+                            boundHere +
+                                listOfNotNull((branch.pattern as? Pattern.Binding)?.name)
+                        branch.guard?.let { exprFree(it, branchBound) }
+                        branch.value?.let { exprFree(it, branchBound) }
+                        free += freeVariables(branch.body, branchBound)
+                    }
+                }
+                is Expr.Literal -> Unit
+            }
+        }
+
+        fun stmtFree(
+            statement: Stmt,
+            boundHere: Set<String>,
+        ): Set<String> {
+            var boundAfter = boundHere
+            when (statement) {
+                is Stmt.Declare -> {
+                    exprFree(statement.initializer, boundHere)
+                    boundAfter = boundHere + statement.name
+                }
+                is Stmt.Assign -> {
+                    if (statement.name !in boundHere) free += statement.name
+                    exprFree(statement.value, boundHere)
+                }
+                is Stmt.AssignIndex -> {
+                    if (statement.name !in boundHere) free += statement.name
+                    exprFree(statement.index, boundHere)
+                    exprFree(statement.value, boundHere)
+                }
+                is Stmt.AssignField -> {
+                    if (statement.name !in boundHere) free += statement.name
+                    exprFree(statement.value, boundHere)
+                }
+                is Stmt.Expression -> exprFree(statement.expr, boundHere)
+                is Stmt.If -> {
+                    exprFree(statement.condition, boundHere)
+                    free += freeVariables(statement.thenBody, boundHere)
+                    free += freeVariables(statement.elseBody, boundHere)
+                }
+                is Stmt.While -> {
+                    exprFree(statement.condition, boundHere)
+                    free += freeVariables(statement.body, boundHere)
+                }
+                is Stmt.DoWhile -> {
+                    free += freeVariables(statement.body, boundHere)
+                    exprFree(statement.condition, boundHere)
+                }
+                is Stmt.For -> {
+                    exprFree(statement.iterable, boundHere)
+                    free += freeVariables(statement.body, boundHere + statement.name)
+                }
+                is Stmt.Return -> statement.value?.let { exprFree(it, boundHere) }
+                is Stmt.Block -> free += freeVariables(statement.body, boundHere)
+                is Stmt.TryCatch -> {
+                    free += freeVariables(statement.body, boundHere)
+                    free +=
+                        freeVariables(
+                            statement.catchBody,
+                            boundHere + listOfNotNull(statement.catchName),
+                        )
+                }
+                is Stmt.Throw -> exprFree(statement.value, boundHere)
+                is Stmt.Yield -> exprFree(statement.value, boundHere)
+                is Stmt.Match -> {
+                    exprFree(statement.subject, boundHere)
+                    for (branch in statement.branches) {
+                        val branchBound =
+                            boundHere +
+                                listOfNotNull((branch.pattern as? Pattern.Binding)?.name)
+                        branch.guard?.let { exprFree(it, branchBound) }
+                        free += freeVariables(branch.body, branchBound)
+                    }
+                }
+                is Stmt.Break, is Stmt.Continue -> Unit
+            }
+            return boundAfter
+        }
+        var currentBound = bound
+        for (statement in statements) {
+            currentBound = stmtFree(statement, currentBound)
+        }
+        return free
+    }
+
+    private fun checkLambda(
+        expr: Expr.Lambda,
+        scopes: List<Scope>,
+    ): TypeExpr {
+        val paramNames = expr.parameters.map { it.name }
+        val seen = mutableSetOf<String>()
+        for (parameter in expr.parameters) {
+            if (!seen.add(parameter.name)) {
+                error("Duplicate parameter '${parameter.name}' in lambda", parameter.span)
+            }
+            parameter.richType?.let { validateType(it, parameter.span, currentTypeParameters) }
+            parameter.defaultValue?.let {
+                error("Lambda parameters cannot have default values", parameter.span)
+            }
+        }
+        expr.richReturnType?.let { validateType(it, expr.span, currentTypeParameters) }
+        // Captures: free variables that resolve to enclosing locals (not
+        // globals, functions, host functions or builtins).
+        val globalNames = globals.map { it.name }.toSet()
+        val free = freeVariables(expr.body, paramNames.toSet())
+        val captures =
+            free
+                .filter { name ->
+                    name !in globalNames &&
+                        name !in functionSignatures &&
+                        lookup(name, scopes) != null
+                }.sorted()
+        val name = "\$lambda${lambdaCounter++}"
+        lambdaNames[expr] = name
+        lambdaCaptures[expr] = captures
+        val captureParams =
+            captures.map { capture ->
+                val symbol = lookup(capture, scopes)
+                symbol?.used = true
+                Parameter(capture, symbol?.type?.erased(), expr.span, richType = symbol?.type)
+            }
+        val hidden =
+            FunctionDecl(
+                name = name,
+                parameters = captureParams + expr.parameters,
+                returnTypeAnnotation = expr.returnTypeAnnotation,
+                body = expr.body,
+                span = expr.span,
+                richReturnType = expr.richReturnType,
+            )
+        lambdaFunctions += hidden
+        val generator = containsYield(expr.body)
+        functionSignatures[name] =
+            FunctionSignature(
+                name = name,
+                parameterTypes = hidden.parameters.map { (it.richType ?: TypeExpr.ANY).erased() },
+                returnType =
+                    if (generator) {
+                        RotType.LIST
+                    } else {
+                        (expr.richReturnType ?: TypeExpr.ANY).erased()
+                    },
+                parameterNames = hidden.parameters.map { it.name },
+                richParameterTypes = hidden.parameters.map { it.richType ?: TypeExpr.ANY },
+                richReturnType =
+                    if (generator) {
+                        TypeExpr.listOf(TypeExpr.ANY)
+                    } else {
+                        expr.richReturnType ?: TypeExpr.ANY
+                    },
+                defaults = hidden.parameters.map { null },
+                isGenerator = generator,
+            )
+        // Check the body with captures as immutable parameters.
+        val paramScope = Scope()
+        for (parameter in hidden.parameters) {
+            paramScope.symbols[parameter.name] =
+                Symbol(
+                    parameter.richType ?: TypeExpr.ANY,
+                    // Captures are per-closure cells: assignable inside the
+                    // lambda, persistent across its calls, invisible outside.
+                    mutable = parameter.name in captures,
+                    parameter.span,
+                    if (parameter.name in captures) "capture" else "parameter",
+                )
+        }
+        val savedReturn = currentReturnType
+        val savedName = currentFunctionName
+        val savedGenerator = inGenerator
+        val savedReturns = returnTypesSeen
+        val savedYields = yieldTypesSeen
+        val savedLoop = loopDepth
+        currentReturnType = expr.richReturnType
+        currentFunctionName = name
+        inGenerator = generator
+        returnTypesSeen = mutableListOf()
+        yieldTypesSeen = mutableListOf()
+        loopDepth = 0
+        checkBlock(expr.body, listOf(globalScope(), paramScope))
+        closeScope(paramScope)
+        val inferredReturn =
+            when {
+                generator -> {
+                    val element =
+                        yieldTypesSeen.fold<TypeExpr, TypeExpr?>(null) { acc, type ->
+                            if (acc == null) type else TypeExpr.join(acc, type)
+                        } ?: TypeExpr.ANY
+                    TypeExpr.listOf(element)
+                }
+                expr.richReturnType != null -> expr.richReturnType
+                returnTypesSeen.isEmpty() -> TypeExpr.UNIT
+                else -> {
+                    var joined = returnTypesSeen.reduce { a, b -> TypeExpr.join(a, b) }
+                    if (!guaranteesExit(expr.body)) {
+                        joined = TypeExpr.unionOf(listOf(joined, TypeExpr.UNIT))
+                    }
+                    joined
+                }
+            }
+        functionSignatures[name] =
+            functionSignatures.getValue(name).copy(
+                returnType = inferredReturn.erased(),
+                richReturnType = inferredReturn,
+            )
+        currentReturnType = savedReturn
+        currentFunctionName = savedName
+        inGenerator = savedGenerator
+        returnTypesSeen = savedReturns
+        yieldTypesSeen = savedYields
+        loopDepth = savedLoop
+        return TypeExpr.FunctionType(
+            expr.parameters.map { it.richType ?: TypeExpr.ANY },
+            inferredReturn,
+        )
+    }
+
+    private companion object {
+        const val MAX_ERRORS: Int = 50
+        val KNOWN_TYPE_NAMES: Set<String> =
+            setOf(
+                "Int",
+                "Float",
+                "Bool",
+                "String",
+                "Unit",
+                "List",
+                "Map",
+                "Null",
+                "Function",
+                "Any",
+            )
+        val NON_NULL_MARKER: TypeExpr = TypeExpr.Named("\$NonNull")
+    }
+}

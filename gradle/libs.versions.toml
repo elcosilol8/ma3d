@@ -1,0 +1,53 @@
+# Ma3d version catalog: every external library, plugin and tool version used
+# (or prepared) by the build is written here, even when the tool currently
+# runs as a user-level binary instead of a Gradle dependency. Emanuel's rule:
+# if we use a library, it gets listed here.
+#
+# Runtime policy: production modules depend on the Kotlin standard library
+# only; everything else below is test, build or quality tooling. Adding a
+# production dependency needs an ADR and an entry in this file first.
+#
+# External (non-Gradle) tools, recorded for reproducibility:
+#   bloodmotion 0.5.0  - preview/Reels video rendering, user-level binary
+#   impeccable         - design skill used for editor/preview assets
+#   fast-compose       - reference only, not a build dependency
+#   mise               - toolchain manager, see ../mise.toml (prepared,
+#                        not used by Muse in the current VM)
+
+[versions]
+# Language and build
+kotlin = "2.0.21"
+gradle = "8.14.3"
+java = "21"
+# Tests
+junit = "5.13.4"
+junit-platform = "1.13.4"
+# Quality binaries (user-level today, see tools/quality.sh; the detekt
+# Gradle plugin shares the detekt version, ktlint's plugin version differs
+# from the ktlint core version and is deliberately not guessed here)
+ktlint = "1.5.0"
+detekt = "1.23.8"
+
+[libraries]
+kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
+kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test-junit5", version.ref = "kotlin" }
+kotlin-gradle-plugin = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher", version.ref = "junit-platform" }
+# Prepared: detekt as a resolvable artifact if CI provisions it via Gradle
+# instead of a binary. Not depended on by any module yet.
+detekt-cli = { module = "io.gitlab.arturbosch.detekt:detekt-cli", version.ref = "detekt" }
+detekt-formatting = { module = "io.gitlab.arturbosch.detekt:detekt-formatting", version.ref = "detekt" }
+
+[bundles]
+test = ["kotlin-test", "junit-jupiter"]
+
+[plugins]
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+# Prepared for the KMP/Android lane (MA3D-703, ADR-0004). Declared here so
+# the versions are pinned in one place; no module applies them yet.
+kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+# Prepared: quality as a Gradle plugin once CI provisions the tools.
+# Today tools/quality.sh runs the pinned binaries directly.
+detekt = { id = "io.gitlab.arturbosch.detekt", version.ref = "detekt" }

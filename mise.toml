@@ -1,0 +1,50 @@
+# Ma3d toolchain, prepared for mise (https://mise.en.dev).
+#
+# Emanuel asked for this file to exist and be ready; Muse does not use mise
+# in the current VM (tools/*.sh bootstrap a pinned user-level toolchain).
+# On a machine with mise installed:
+#
+#   mise trust     # mise asks before trusting a config that can run tasks
+#   mise install   # installs the tools below
+#   mise run ci    # same stages as tools/ci-local.sh
+#
+# Keep these pins in sync with the sources of truth:
+#   java   -> build-logic convention plugin (jvmToolchain 21, Temurin)
+#   gradle -> gradle/wrapper/gradle-wrapper.properties (wrapper wins in CI)
+#   python -> tools/*.py (style check, line count, delivery)
+# Library and plugin versions live in gradle/libs.versions.toml, not here.
+# ktlint/detekt are user-level binaries for now (see tools/quality.sh);
+# their pinned versions are recorded in the version catalog.
+
+[tools]
+java = "temurin-21"
+gradle = "8.14.3"
+python = "3.12"
+
+[env]
+# mise sets JAVA_HOME automatically for the selected JDK in tasks and
+# activated shells; nothing else is required by the build scripts.
+
+[tasks.build]
+description = "Style check + assemble every module"
+run = "./tools/build.sh"
+
+[tasks.test]
+description = "Unit + contract tests"
+run = "./tools/test.sh"
+
+[tasks.quality]
+description = "ktlint + detekt quality gate (skips if binaries are absent)"
+run = "./tools/quality.sh"
+
+[tasks.sample]
+description = "Headless deterministic sample, prints state hash"
+run = "./tools/run-sample.sh --seed 42 --ticks 600"
+
+[tasks.lines]
+description = "Line-count report against the section 0.1 envelope"
+run = "python3 tools/count-lines.py"
+
+[tasks.ci]
+description = "CI stages 1-3 locally + sample determinism + line count"
+run = "./tools/ci-local.sh"

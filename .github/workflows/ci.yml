@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    name: "Quality: style + ktlint + detekt"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Style check
+        run: python3 tools/style-check.py
+      - name: Install ktlint + detekt (pinned, checksums from Maven Central)
+        run: |
+          mkdir -p ~/.local/bin
+          curl -fsSL -o ~/.local/bin/ktlint.jar https://repo1.maven.org/maven2/com/pinterest/ktlint/ktlint-cli/1.5.0/ktlint-cli-1.5.0-all.jar
+          curl -fsSL -o ~/.local/bin/detekt.jar https://repo1.maven.org/maven2/io/gitlab/arturbosch/detekt/detekt-cli/1.23.8/detekt-cli-1.23.8-all.jar
+          echo "a27854622198800f50971a049dcdba38f2105d47e7e7258786c7d28045c5735d  $HOME/.local/bin/ktlint.jar" | sha256sum -c -
+          echo "3afe89a11120303c73c9bdda3d8fe558dd9070a6937d27819ddc04b275381245  $HOME/.local/bin/detekt.jar" | sha256sum -c -
+          printf '#!/bin/sh\nexec java -jar ~/.local/bin/ktlint.jar "$@"\n' > ~/.local/bin/ktlint
+          printf '#!/bin/sh\nexec java -jar ~/.local/bin/detekt.jar "$@"\n' > ~/.local/bin/detekt
+          chmod +x ~/.local/bin/ktlint ~/.local/bin/detekt
+      - name: Quality gate
+        run: ./tools/quality.sh
+
+  build-test:
+    name: "Build + test (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - name: Assemble all modules
+        shell: bash
+        run: ./tools/build.sh
+      - name: Run tests
+        shell: bash
+        run: ./tools/test.sh
+      - name: Deterministic sample (two runs, same hash)
+        shell: bash
+        run: |
+          OUT1="$(./tools/run-sample.sh --seed 42 --ticks 600 | grep '^stateHash=')"
+          OUT2="$(./tools/run-sample.sh --seed 42 --ticks 600 | grep '^stateHash=')"
+          echo "$OUT1"; echo "$OUT2"; test "$OUT1" = "$OUT2"
+      - name: Line-count report
+        shell: bash
+        run: python3 tools/count-lines.py | tee line-count.txt
+      - name: Upload line count
+        uses: actions/upload-artifact@v4
+        with:
+          name: line-count-${{ matrix.os }}
+          path: line-count.txt
+
+  captures:
+    name: "Captures: slice frames + video"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - name: Render vertical slice frames
+        run: ./gradlew :samples:vertical-slice:run --args="$PWD/captures/frames" --console=plain
+      - name: Frames to video
+        run: |
+          ls captures/frames
+          if ls captures/frames/*.png >/dev/null 2>&1; then
+            ffmpeg -y -framerate 10 -pattern_type glob -i 'captures/frames/*.png' \
+              -c:v libx264 -pix_fmt yuv420p captures/slice.mp4 || true
+          fi
+          ls -la captures captures/frames || true
+      - name: Upload captures
+        uses: actions/upload-artifact@v4
+        with:
+          name: captures
+          path: captures/
+
+  android:
+    name: "Android: assemble + emulator test"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Assemble debug APK
+        working-directory: android-app
+        run: ../gradlew assembleDebug --console=plain
+      - name: Emulator instrumented test + screenshot
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          working-directory: android-app
+          script: |
+            ../gradlew connectedDebugAndroidTest --console=plain
+            adb shell screencap -p /sdcard/ma3d-android.png
+            adb pull /sdcard/ma3d-android.png ../captures-android.png || true
+      - name: Upload Android artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: |
+            android-app/app/build/outputs/apk/debug/*.apk
+            captures-android.png
+          if-no-files-found: ignore

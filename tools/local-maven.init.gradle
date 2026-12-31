@@ -1,0 +1,29 @@
+// Adds the prefetched local Maven repository ahead of the remote
+// repositories. Used only when that directory exists (see
+// tools/prefetch-deps.py); normal networked builds do not need this file.
+beforeSettings { settings ->
+    def candidates = []
+    def envPath = System.getenv("MA3D_LOCAL_MAVEN")
+    if (envPath) {
+        candidates.add(new File(envPath))
+    }
+    def dir = settings.rootDir
+    for (int i = 0; i < 4 && dir != null; i++) {
+        candidates.add(new File(dir, "local-maven"))
+        candidates.add(new File(dir, "../local-maven"))
+        dir = dir.parentFile
+    }
+    def localMaven = candidates.find { it.isDirectory() }
+    if (localMaven != null) {
+        settings.pluginManagement {
+            repositories {
+                maven { url = localMaven.toURI() }
+            }
+        }
+        settings.dependencyResolutionManagement {
+            repositories {
+                maven { url = localMaven.toURI() }
+            }
+        }
+    }
+}
