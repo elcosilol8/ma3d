@@ -73,7 +73,7 @@ tasks.register<JavaExec>("captureOffscreen") {
     group = "verification"
     description = "Render the demo PBR scene offscreen (GL FBO) and write a PNG capture."
     classpath = sourceSets["main"].runtimeClasspath
-    mainClass.set("dev.ma3d.gpulwjgl.CaptureMainKt")
+    mainClass.set("dev.ma3d.gpulwjgl.BackendFactoryKt")
     if (isMac) {
         jvmArgs("-XstartOnFirstThread")
     }
