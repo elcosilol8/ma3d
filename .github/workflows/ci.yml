@@ -161,11 +161,17 @@ jobs:
         run: xvfb-run -a ./gradlew :gpu-lwjgl:test --console=plain
       - name: Render offscreen capture
         run: xvfb-run -a ./gradlew :gpu-lwjgl:captureOffscreen --args="captures/gpu-lwjgl-demo.png" --console=plain
+      - name: Vulkan swapchain present + offscreen capture (lavapipe)
+        run: xvfb-run -a ./gradlew :gpu-lwjgl:captureVulkan --args="captures/gpu-lwjgl-vulkan.png 960 720 --present 30" --console=plain
       - name: Upload GPU capture
         uses: actions/upload-artifact@v4
         with:
           name: gpu-lwjgl-capture
-          path: captures/
+          # JavaExec working dir is the subproject, so captures land in
+          # gpu-lwjgl/captures/ (wave 3 uploaded root captures/ and got
+          # no artifact).
+          path: gpu-lwjgl/captures/
+          if-no-files-found: error
 
   editor-captures:
     name: "Editor GUI captures (${{ matrix.os }})"
@@ -192,3 +198,18 @@ jobs:
         with:
           name: editor-captures-${{ matrix.os }}
           path: editor-gui/build/captures/
+
+  kmp-targets:
+    name: "KMP: js + wasmJs + linuxX64 (kmp-core)"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - name: Compile + test js and wasmJs (Node)
+        run: ./gradlew -Pma3d.kmp.extraTargets=true :kmp-core:jsNodeTest :kmp-core:wasmJsNodeTest --console=plain
+      - name: Compile + test linuxX64 native
+        run: ./gradlew -Pma3d.kmp.extraTargets=true -Pma3d.kmp.nativeTargets=true :kmp-core:linuxX64Test --console=plain
