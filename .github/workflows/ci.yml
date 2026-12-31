@@ -84,6 +84,8 @@ jobs:
           cache: gradle
       - name: Render vertical slice frames
         run: ./gradlew :samples:vertical-slice:run --args="$PWD/captures/frames" --console=plain
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Frames to video
         run: |
           ls captures/frames
