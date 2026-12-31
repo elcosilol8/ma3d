@@ -239,6 +239,8 @@ private fun PanelContent(
         EditorPanel.Material -> MaterialPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.Project -> ProjectPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.Profiler -> ProfilerPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.Assets -> AssetsPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.FrameProfiler -> FrameProfilerPanel(state, Modifier.fillMaxSize(), showHeader)
     }
 }
 
@@ -347,7 +349,8 @@ private fun AboutOverlay(state: EditorGuiState) {
             text =
                 "This editor is a Compose Multiplatform desktop frontend over the headless " +
                     "editor models (docking, inspector, material graph, timeline, undoable commands). " +
-                    "The viewport is a software-projected wireframe placeholder until the GPU renderer lands.",
+                    "The viewport embeds rendered frames through a frame-source bridge; " +
+                    "the GPU renderer connects through the same interface.",
             style = EditorTextStyles.secondary,
         )
         Spacer(Modifier.height(12.dp))
