@@ -230,7 +230,7 @@ private fun ConsoleCommandLine(state: EditorGuiState) {
         ) {
             if (draft.isEmpty()) {
                 BasicText(
-                    text = "Editor command (try 'help')",
+                    text = "Editor command — help · ↑ history · Tab complete",
                     style = EditorTextStyles.secondary,
                     maxLines = 1,
                 )
@@ -242,14 +242,38 @@ private fun ConsoleCommandLine(state: EditorGuiState) {
                     Modifier
                         .fillMaxWidth()
                         .onPreviewKeyEvent { event ->
-                            if (event.type == KeyEventType.KeyDown && event.key == Key.Enter) {
-                                if (draft.isNotBlank()) {
-                                    state.executeConsoleCommand(draft)
-                                    draft = ""
-                                }
-                                true
-                            } else {
+                            if (event.type != KeyEventType.KeyDown) {
                                 false
+                            } else {
+                                when (event.key) {
+                                    Key.Enter -> {
+                                        if (draft.isNotBlank()) {
+                                            state.executeConsoleCommand(draft)
+                                            draft = ""
+                                        }
+                                        true
+                                    }
+                                    Key.DirectionUp -> {
+                                        state.consoleHistory.previous(draft)?.let { draft = it }
+                                        true
+                                    }
+                                    Key.DirectionDown -> {
+                                        state.consoleHistory.next()?.let { draft = it }
+                                        true
+                                    }
+                                    Key.Tab -> {
+                                        val completion = state.completeConsole(draft)
+                                        draft = completion.completedLine
+                                        if (completion.candidates.size > 1) {
+                                            state.console.info(
+                                                completion.candidates.joinToString("  "),
+                                            )
+                                            state.refresh()
+                                        }
+                                        true
+                                    }
+                                    else -> false
+                                }
                             }
                         },
                 singleLine = true,
