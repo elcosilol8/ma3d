@@ -4,6 +4,7 @@ import dev.ma3d.rotlang.vm.Expr
 import dev.ma3d.rotlang.vm.Pattern
 import dev.ma3d.rotlang.vm.Program
 import dev.ma3d.rotlang.vm.Stmt
+import dev.ma3d.rotlang.vm.SuspendIntrinsics
 import dev.ma3d.rotlang.vm.TypeExpr
 
 /**
@@ -198,6 +199,7 @@ internal object AotAnalysis {
         }
 
     /** Whole-program subset validation; codegen adds call-site diagnostics. */
+    @Suppress("CyclomaticComplexMethod") // exhaustive AOT subset dispatch over AST node kinds
     public fun validate(program: Program): List<AotDiagnostic> {
         val diagnostics = mutableListOf<AotDiagnostic>()
         for (import in program.imports) {
@@ -220,42 +222,154 @@ internal object AotAnalysis {
             // Generic type parameters are erased, exactly as in the VM.
         }
 
-        fun checkYield(
-            statements: List<Stmt>,
-            where: String,
-        ) {
-            for (statement in statements) {
-                when (statement) {
-                    is Stmt.Yield ->
-                        diagnostics +=
-                            AotDiagnostic(
-                                "generators (yield) in $where are not supported by the AOT prototype yet",
-                                statement.span,
-                            )
-                    is Stmt.If -> {
-                        checkYield(statement.thenBody, where)
-                        checkYield(statement.elseBody, where)
-                    }
-                    is Stmt.While -> checkYield(statement.body, where)
-                    is Stmt.DoWhile -> checkYield(statement.body, where)
-                    is Stmt.For -> checkYield(statement.body, where)
-                    is Stmt.Block -> checkYield(statement.body, where)
-                    is Stmt.TryCatch -> {
-                        checkYield(statement.body, where)
-                        checkYield(statement.catchBody, where)
-                    }
-                    is Stmt.Match ->
-                        statement.branches.forEach { branch -> checkYield(branch.body, where) }
-                    else -> Unit
-                }
-            }
-            for (lambda in lambdasIn(statements)) {
-                checkYield(lambda.body, "a lambda")
+        // Suspend functions/lambdas and coroutine intrinsics need the
+        // deterministic scheduler, which has no Rust counterpart yet:
+        // report them instead of silently miscompiling. Generators
+        // (`yield`) are supported: the VM collects eagerly, and so does
+        // the generated Rust.
+        val functionNames = program.functions.map { it.name }.toSet()
+        for (function in program.functions) {
+            if (function.suspend) {
+                diagnostics +=
+                    AotDiagnostic(
+                        "suspend function '${function.name}' is not supported by the AOT " +
+                            "backend yet (no coroutine scheduler in the Rust runtime); " +
+                            "use the bytecode export for coroutine code",
+                        function.span,
+                    )
             }
         }
-        checkYield(program.body, "the initializer")
+
+        lateinit var checkSuspendStmt: (Stmt) -> Unit
+
+        fun checkSuspendExpr(expr: Expr) {
+            when (expr) {
+                is Expr.Lambda -> {
+                    if (expr.suspend) {
+                        diagnostics +=
+                            AotDiagnostic(
+                                "suspend lambda is not supported by the AOT backend yet " +
+                                    "(no coroutine scheduler in the Rust runtime)",
+                                expr.span,
+                            )
+                    }
+                    expr.body.forEach { checkSuspendStmt(it) }
+                }
+                is Expr.Call -> {
+                    if (SuspendIntrinsics.isIntrinsic(expr.name) &&
+                        expr.name !in functionNames
+                    ) {
+                        diagnostics +=
+                            AotDiagnostic(
+                                "coroutine intrinsic '${expr.name}' is not supported by " +
+                                    "the AOT backend yet (no coroutine scheduler in the " +
+                                    "Rust runtime)",
+                                expr.span,
+                            )
+                    }
+                    expr.arguments.forEach { checkSuspendExpr(it) }
+                }
+                is Expr.CallValue -> {
+                    checkSuspendExpr(expr.callee)
+                    expr.arguments.forEach { checkSuspendExpr(it) }
+                }
+                is Expr.ListLiteral -> expr.elements.forEach { checkSuspendExpr(it) }
+                is Expr.Spread -> checkSuspendExpr(expr.expr)
+                is Expr.MapLiteral ->
+                    expr.entries.forEach { entry ->
+                        entry.keyExpr?.let { checkSuspendExpr(it) }
+                        checkSuspendExpr(entry.value)
+                    }
+                is Expr.Range -> {
+                    checkSuspendExpr(expr.start)
+                    checkSuspendExpr(expr.end)
+                }
+                is Expr.Unary -> checkSuspendExpr(expr.operand)
+                is Expr.Binary -> {
+                    checkSuspendExpr(expr.left)
+                    checkSuspendExpr(expr.right)
+                }
+                is Expr.Index -> {
+                    checkSuspendExpr(expr.target)
+                    checkSuspendExpr(expr.index)
+                }
+                is Expr.SafeIndex -> {
+                    checkSuspendExpr(expr.target)
+                    checkSuspendExpr(expr.index)
+                }
+                is Expr.Field -> checkSuspendExpr(expr.target)
+                is Expr.SafeField -> checkSuspendExpr(expr.target)
+                is Expr.Ternary -> {
+                    checkSuspendExpr(expr.condition)
+                    checkSuspendExpr(expr.thenExpr)
+                    checkSuspendExpr(expr.elseExpr)
+                }
+                is Expr.Elvis -> {
+                    checkSuspendExpr(expr.left)
+                    checkSuspendExpr(expr.right)
+                }
+                is Expr.IsType -> checkSuspendExpr(expr.target)
+                is Expr.Match -> {
+                    checkSuspendExpr(expr.subject)
+                    for (branch in expr.branches) {
+                        branch.guard?.let { checkSuspendExpr(it) }
+                        branch.value?.let { checkSuspendExpr(it) }
+                        branch.body.forEach { checkSuspendStmt(it) }
+                    }
+                }
+                is Expr.Literal, is Expr.Variable -> Unit
+            }
+        }
+
+        checkSuspendStmt = { statement ->
+            when (statement) {
+                is Stmt.Declare -> checkSuspendExpr(statement.initializer)
+                is Stmt.Assign -> checkSuspendExpr(statement.value)
+                is Stmt.AssignIndex -> {
+                    checkSuspendExpr(statement.index)
+                    checkSuspendExpr(statement.value)
+                }
+                is Stmt.AssignField -> checkSuspendExpr(statement.value)
+                is Stmt.Expression -> checkSuspendExpr(statement.expr)
+                is Stmt.If -> {
+                    checkSuspendExpr(statement.condition)
+                    statement.thenBody.forEach { checkSuspendStmt(it) }
+                    statement.elseBody.forEach { checkSuspendStmt(it) }
+                }
+                is Stmt.While -> {
+                    checkSuspendExpr(statement.condition)
+                    statement.body.forEach { checkSuspendStmt(it) }
+                }
+                is Stmt.DoWhile -> {
+                    statement.body.forEach { checkSuspendStmt(it) }
+                    checkSuspendExpr(statement.condition)
+                }
+                is Stmt.For -> {
+                    checkSuspendExpr(statement.iterable)
+                    statement.body.forEach { checkSuspendStmt(it) }
+                }
+                is Stmt.Return -> statement.value?.let { checkSuspendExpr(it) }
+                is Stmt.Block -> statement.body.forEach { checkSuspendStmt(it) }
+                is Stmt.TryCatch -> {
+                    statement.body.forEach { checkSuspendStmt(it) }
+                    statement.catchBody.forEach { checkSuspendStmt(it) }
+                }
+                is Stmt.Throw -> checkSuspendExpr(statement.value)
+                is Stmt.Yield -> checkSuspendExpr(statement.value)
+                is Stmt.Match -> {
+                    checkSuspendExpr(statement.subject)
+                    for (branch in statement.branches) {
+                        branch.guard?.let { checkSuspendExpr(it) }
+                        branch.value?.let { checkSuspendExpr(it) }
+                        branch.body.forEach { checkSuspendStmt(it) }
+                    }
+                }
+                is Stmt.Break, is Stmt.Continue -> Unit
+            }
+        }
+        program.body.forEach { checkSuspendStmt(it) }
         for (function in program.functions) {
-            checkYield(function.body, "function '${function.name}'")
+            function.body.forEach { checkSuspendStmt(it) }
         }
         return diagnostics
     }

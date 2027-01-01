@@ -10,6 +10,7 @@ import dev.ma3d.rotlang.vm.Program
 import dev.ma3d.rotlang.vm.SourceSpan
 import dev.ma3d.rotlang.vm.Stmt
 import dev.ma3d.rotlang.vm.UnaryOp
+import dev.ma3d.rotlang.vm.containsYield
 
 /**
  * AST -> Rust code generator for the AOT subset documented in [RotlangAot].
@@ -60,6 +61,7 @@ internal class AotCodegen(
 
     private inner class Ctx(
         val boxedNames: Set<String>,
+        val generator: Boolean = false,
     ) {
         val scopes: MutableList<MutableMap<String, Binding>> = mutableListOf(mutableMapOf())
         var counter: Int = 0
@@ -162,14 +164,25 @@ internal class AotCodegen(
     ) {
         val rustName = functionRustNames.getValue(function.name)
         val boxed = AotAnalysis.capturedNames(function.body, globalNames, functions.keys)
-        val ctx = Ctx(boxed)
+        val generator = containsYield(function.body)
+        val ctx = Ctx(boxed, generator)
         out.append("// Rotlang fun ${function.name}(${function.parameters.joinToString(", ") { it.name }})\n")
         out.append("fn $rustName(__caps: &[Cell], __args: &[Value]) -> R {\n")
         emitParameters(out, function.parameters, function.name, isLambda = false, ctx)
+        if (generator) {
+            // VM parity: generators run eagerly and return the yielded list.
+            out.append("    let mut __yielded: Vec<Value> = Vec::new();\n")
+        }
         for (statement in function.body) {
             emitStatement(out, statement, ctx, 1)
         }
-        out.append("    Ok(Value::Unit)\n}\n\n")
+        out.append(
+            if (generator) {
+                "    Ok(rot_list(__yielded))\n}\n\n"
+            } else {
+                "    Ok(Value::Unit)\n}\n\n"
+            },
+        )
     }
 
     private fun emitLambda(
@@ -177,17 +190,27 @@ internal class AotCodegen(
         unit: LambdaUnit,
     ) {
         val boxed = AotAnalysis.capturedNames(unit.lambda.body, globalNames, functions.keys)
-        val ctx = Ctx(boxed)
+        val generator = containsYield(unit.lambda.body)
+        val ctx = Ctx(boxed, generator)
         unit.captures.forEachIndexed { index, name ->
             ctx.declare(name, Binding("", BindingKind.CAPTURE, index))
         }
         out.append("// Rotlang lambda ${unit.displayName} capturing ${unit.captures}\n")
         out.append("fn ${unit.rustName}(__caps: &[Cell], __args: &[Value]) -> R {\n")
         emitParameters(out, unit.lambda.parameters, unit.displayName, isLambda = true, ctx)
+        if (generator) {
+            out.append("    let mut __yielded: Vec<Value> = Vec::new();\n")
+        }
         for (statement in unit.lambda.body) {
             emitStatement(out, statement, ctx, 1)
         }
-        out.append("    Ok(Value::Unit)\n}\n\n")
+        out.append(
+            if (generator) {
+                "    Ok(rot_list(__yielded))\n}\n\n"
+            } else {
+                "    Ok(Value::Unit)\n}\n\n"
+            },
+        )
     }
 
     private fun emitParameters(
@@ -277,7 +300,7 @@ internal class AotCodegen(
     }
 
     // Exhaustive AST dispatch: complexity is the node-type count.
-    @Suppress("CyclomaticComplexMethod")
+    @Suppress("CyclomaticComplexMethod", "LongMethod") // exhaustive statement dispatch
     private fun emitStatement(
         out: StringBuilder,
         statement: Stmt,
@@ -363,7 +386,15 @@ internal class AotCodegen(
                 out.append("$pad    }\n$pad}\n")
             }
             is Stmt.Return -> {
-                val value = statement.value?.let { expr(it, ctx, indent) } ?: "Value::Unit"
+                val value =
+                    when {
+                        // Bare return in a generator ends it with the
+                        // values yielded so far (clone: a try closure
+                        // borrows __yielded, it cannot move out of it).
+                        ctx.generator && statement.value == null ->
+                            "rot_list(__yielded.clone())"
+                        else -> statement.value?.let { expr(it, ctx, indent) } ?: "Value::Unit"
+                    }
                 if (ctx.tryDepth > 0) {
                     out.append("${pad}return Ok(RotFlow::Return($value));\n")
                 } else {
@@ -388,12 +419,16 @@ internal class AotCodegen(
                 out.append("${pad}return Err(Thrown(${expr(statement.value, ctx, indent)}));\n")
             }
             is Stmt.Yield -> {
-                diagnostics +=
-                    AotDiagnostic(
-                        "generators (yield) are not supported by the AOT prototype yet",
-                        statement.span,
-                    )
-                out.append("${pad}let _ = ${expr(statement.value, ctx, indent)};\n")
+                if (ctx.generator) {
+                    out.append("${pad}__yielded.push(${expr(statement.value, ctx, indent)});\n")
+                } else {
+                    diagnostics +=
+                        AotDiagnostic(
+                            "'yield' outside a generator function",
+                            statement.span,
+                        )
+                    out.append("${pad}let _ = ${expr(statement.value, ctx, indent)};\n")
+                }
             }
             is Stmt.Match -> {
                 out.append("$pad${matchExpr(statement.subject, statement.branches, asValue = false, ctx, indent)};\n")
@@ -681,12 +716,7 @@ internal class AotCodegen(
         }
         diagnostics +=
             AotDiagnostic(
-                if (expr.name in UNSUPPORTED_BUILTINS) {
-                    "builtin '${expr.name}' is not supported by the AOT prototype yet " +
-                        "(needs a JSON/regex engine in the Rust runtime)"
-                } else {
-                    "unknown function '${expr.name}' (host functions have no AOT bridge yet)"
-                },
+                "unknown function '${expr.name}' (host functions have no AOT bridge yet)",
                 expr.span,
             )
         expr.arguments.forEach { expr(it, ctx, indent) }
@@ -1022,9 +1052,6 @@ internal class AotCodegen(
     }
 
     private companion object {
-        val UNSUPPORTED_BUILTINS: Set<String> =
-            setOf("jsonParse", "jsonStringify", "regexMatch", "regexFind", "regexReplace")
-
         fun sanitize(name: String): String {
             val cleaned =
                 name
