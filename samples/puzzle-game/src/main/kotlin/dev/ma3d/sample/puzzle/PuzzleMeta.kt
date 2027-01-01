@@ -167,6 +167,24 @@ public object PuzzleAchievements {
             Achievement("paragon", "Paragon", "Beat par on twelve levels") { stats, _ ->
                 stats.parBeats >= 12
             },
+            Achievement("depthwalker", "Depthwalker", "Unlock Emberfall Depths (world 6)") { _, progress ->
+                progress.unlockedLevels > 20
+            },
+            Achievement("roadkeeper", "Roadkeeper", "Unlock Shardhold Road (world 7)") { _, progress ->
+                progress.unlockedLevels > 24
+            },
+            Achievement("dawn-eternal", "Dawn Eternal", "Complete all 32 levels") { stats, _ ->
+                stats.levelsCompleted >= PuzzleCampaign.levelCount()
+            },
+            Achievement("star-banker", "Star Banker", "Hold 60 stars") { _, progress ->
+                progress.totalStars() >= 60
+            },
+            Achievement("flawless-twenty", "Relic Bearer", "Twenty flawless levels") { stats, _ ->
+                stats.flawlessLevels >= 20
+            },
+            Achievement("paragon-plus", "Curse Walker", "Beat par on twenty levels") { stats, _ ->
+                stats.parBeats >= 20
+            },
         )
 
     public fun byId(id: String): Achievement? = ALL.firstOrNull { it.id == id }
