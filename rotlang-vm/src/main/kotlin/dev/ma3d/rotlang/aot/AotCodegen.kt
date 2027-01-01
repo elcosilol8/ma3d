@@ -41,6 +41,9 @@ internal class AotCodegen(
             .mapIndexed { index, declare ->
                 declare.name to "ROT_G_${sanitize(declare.name).uppercase()}_$index"
             }.toMap()
+    private val hostTable: List<dev.ma3d.rotlang.HostSignature> =
+        options.hostFunctions.distinctBy { it.name }.sortedBy { it.name }
+    private val hostIds: Map<String, Int> = hostTable.mapIndexed { index, sig -> sig.name to index }.toMap()
     private val lambdaQueue: MutableList<LambdaUnit> = mutableListOf()
     private var lambdaCounter: Int = 0
 
@@ -127,6 +130,7 @@ internal class AotCodegen(
                 functions = program.functions.map { it.name },
                 globals = globals.map { it.name },
                 warnings = warnings.toList(),
+                hostFunctions = hostTable,
             ),
         )
     }
@@ -539,7 +543,7 @@ internal class AotCodegen(
         }
         diagnostics +=
             AotDiagnostic(
-                "unknown variable '$name' (host values/functions have no AOT bridge yet)",
+                "unknown variable '$name' (host functions are callable, not values, in AOT)",
                 span,
             )
         return "Value::Unit"
@@ -703,6 +707,18 @@ internal class AotCodegen(
             val args = directCallArgs(function, expr, ctx, indent)
             return at("${functionRustNames.getValue(expr.name)}(&[], &[$args])", expr.span)
         }
+        val hostId = hostIds[expr.name]
+        if (hostId != null) {
+            if (expr.argumentNames.any { it != null }) {
+                diagnostics +=
+                    AotDiagnostic(
+                        "named arguments on host calls are not supported by the AOT bridge yet",
+                        expr.span,
+                    )
+            }
+            val args = expr.arguments.joinToString(", ") { expr(it, ctx, indent) }
+            return at("rot_host_call($hostId, &[$args])", expr.span)
+        }
         if (expr.name in AotRuntime.supportedBuiltins) {
             if (expr.argumentNames.any { it != null }) {
                 diagnostics +=
@@ -716,7 +732,7 @@ internal class AotCodegen(
         }
         diagnostics +=
             AotDiagnostic(
-                "unknown function '${expr.name}' (host functions have no AOT bridge yet)",
+                "unknown function '${expr.name}' (declare it in AotOptions.hostFunctions to use the host bridge)",
                 expr.span,
             )
         expr.arguments.forEach { expr(it, ctx, indent) }
@@ -1024,7 +1040,7 @@ internal class AotCodegen(
         } else if (options.entry == AotEntry.INITIALIZER_AND_MAIN) {
             warnings += "No `main()` function: the generated binary runs only the initializer."
         }
-        out.append(AotFfi.ffiSource(hasMain))
+        out.append(AotFfi.ffiSource(hasMain, hostTable.map { it.name }))
         when (options.entry) {
             AotEntry.LIBRARY -> Unit
             AotEntry.INITIALIZER_ONLY, AotEntry.INITIALIZER_AND_MAIN -> {
