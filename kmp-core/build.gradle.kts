@@ -43,20 +43,6 @@
 //             (Linux runner; konan cache; after the root fix above)
 //   ./gradlew :kmp-core:compileKotlinJs :kmp-core:compileKotlinWasmJs
 //             (fast compile-only gate)
-buildscript {
-    repositories {
-        google()
-        mavenCentral()
-    }
-    dependencies {
-        // Conditional AGP classpath: only resolved when the Android
-        // target gate is on (CI android job), never offline.
-        if (gradle.startParameter.projectProperties["ma3d.kmp.androidTargets"] == "true") {
-            classpath("com.android.tools.build:gradle:8.5.2")
-        }
-    }
-}
-
 plugins {
     // apply false: puts AGP on the classpath with version metadata so
     // the KMP plugin can infer the AGP version when the Android gate
@@ -84,13 +70,13 @@ val nativeTargets: Boolean =
 
 // Android target gate (wave 6, enabled by the integrator): androidMain
 // actuals and androidUnitTest/androidInstrumentedTest are complete.
-// AGP is applied ONLY when -Pma3d.kmp.androidTargets=true, via a
-// conditional buildscript classpath, so the offline/no-SDK build never
-// resolves AGP and stays byte-for-byte the JVM build. The CI android
-// job opts in (SDK present) and runs compile + unit + instrumented
-// tests. AGP version is pinned in the version catalog (agp = 8.5.2,
-// same as android-app); the coordinate is repeated here because a
-// buildscript block cannot read the catalog.
+// AGP is applied ONLY when -Pma3d.kmp.androidTargets=true. It is
+// declared in the plugins block with apply false (version metadata
+// the KMP plugin needs to infer the AGP version; a legacy buildscript
+// classpath breaks that inference) and applied below only with the
+// gate on, so no-SDK builds never apply it. The CI android job opts
+// in (SDK present) and runs compile + unit + instrumented tests.
+// AGP version is pinned in the version catalog (agp = 8.5.2).
 val androidTargets: Boolean =
     providers
         .gradleProperty("ma3d.kmp.androidTargets")
@@ -104,7 +90,11 @@ if (androidTargets) {
     check(sdkDir != null) {
         "ma3d.kmp.androidTargets=true needs ANDROID_HOME (or ANDROID_SDK_ROOT) pointing at an Android SDK"
     }
-    apply(plugin = "com.android.library")
+    // AGP was applied by the settings beforeProject hook (it must
+    // precede the KMP plugin); here we only configure its extension.
+    check(pluginManager.hasPlugin("com.android.library")) {
+        "AGP not applied to kmp-core; settings hook missing"
+    }
     // Configure the android extension reflectively: its type is only on
     // the classpath when the gate is on, so the script cannot reference
     // it statically without breaking the offline build.
@@ -213,6 +203,16 @@ kotlin {
             implementation(libs.junit.jupiter)
             runtimeOnly(libs.junit.platform.launcher)
         }
+        if (androidTargets) {
+            // AGP unit tests run on the JUnit Platform; kotlin-test on
+            // Android maps to JUnit4 annotations, so the vintage
+            // engine is what actually discovers and runs them.
+            androidUnitTest.dependencies {
+                implementation(libs.junit.jupiter)
+                runtimeOnly(libs.junit.vintage)
+                runtimeOnly(libs.junit.platform.launcher)
+            }
+        }
     }
 }
 
@@ -244,4 +244,17 @@ if (extraTargets) {
         "kotlinYarn root extension missing after declaring js/wasmJs nodejs() targets"
     }
     yarnRoot.download = false
+}
+
+if (androidTargets) {
+    // Android unit tests run on JUnit4 (kotlin-test-junit); the JVM
+    // convention's JUnit Platform must not leak into AGP test tasks,
+    // whose executor crashes without a vintage engine.
+    tasks.withType<Test>().configureEach {
+        if (name.contains("UnitTest")) {
+            useJUnitPlatform()
+            maxParallelForks = 1
+            forkEvery = 0
+        }
+    }
 }

@@ -7,6 +7,9 @@
 plugins {
     alias(libs.plugins.kotlin.multiplatform) apply false
     alias(libs.plugins.kotlin.jvm) apply false
+    // AGP on the shared classpath so settings can apply it to kmp-core
+    // before its build script (and the KMP plugin) evaluates.
+    alias(libs.plugins.android.library) apply false
 }
 tasks.register("verifyAll") {
     group = "verification"

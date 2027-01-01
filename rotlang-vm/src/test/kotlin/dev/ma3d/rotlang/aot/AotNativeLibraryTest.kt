@@ -118,12 +118,12 @@ class AotNativeLibraryTest {
             """.trimIndent()
         val generated =
             when (
-                    val result =
-                        RotlangAot.generate(
-                            source,
-                            AotOptions(hostFunctions = MockHosts().registry().signatures()),
-                        )
-                ) {
+                val result =
+                    RotlangAot.generate(
+                        source,
+                        AotOptions(hostFunctions = MockHosts().registry().signatures()),
+                    )
+            ) {
                 is AotResult.Ok -> result.output
                 is AotResult.Failed -> fail("AOT generation failed: ${result.diagnostics}")
             }
