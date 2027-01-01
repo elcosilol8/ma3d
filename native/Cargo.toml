@@ -1,0 +1,70 @@
+# Ma3d native core workspace (ADR-0044).
+#
+# The hard, hot part of the engine in Rust; Kotlin orchestrates above it
+# (Studio, toolchain, Gradle plugin, LSP, editor, JNI loading) and Rotlang
+# stays the only game-authoring path, reaching this core through the same
+# host-function bridge the AOT export already uses.
+#
+# Zero external crates: std only, exactly like the AOT generated code.
+# That keeps cross-compilation (desktop + Android aarch64/x86_64),
+# licensing (Apache-2.0, no transitive notices) and the deterministic
+# behaviour of every system under our control. If a future system truly
+# needs a crate, it must be listed in native/README.md for the Gradle
+# version catalog and justified in an ADR amendment first.
+[workspace]
+resolver = "2"
+members = [
+    "crates/ma3d-core-ecs",
+    "crates/ma3d-physics",
+    "crates/ma3d-jobs",
+    "crates/ma3d-audio-dsp",
+    "crates/ma3d-codecs",
+    "crates/ma3d-net",
+    "crates/ma3d-render-core",
+    "crates/ma3d-native",
+    "crates/ma3d-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.76"
+authors = ["Ma3d contributors"]
+homepage = "https://github.com/elcosilol8/ma3d"
+repository = "https://github.com/elcosilol8/ma3d"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = { level = "warn", priority = -1 }
+# Deterministic simulation code casts between integer widths and float
+# precisions deliberately and documents why; pedantic cast lints would
+# drown the signal. Everything else pedantic stays on.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# DSP/crypto code follows the textbook variable names (RBJ cookbook,
+# FIPS 180-4) so it can be audited against the spec line by line.
+similar_names = "allow"
+many_single_char_names = "allow"
+# Exact float comparison is deliberate: deterministic code checks for
+# exact identity values (gain 1.0, zero velocity), not approximations.
+float_cmp = "allow"
+
+[profile.release]
+# Panics are bugs, never control flow, and must unwind so the FFI shim can
+# catch them at the boundary (catch_unwind) instead of aborting the JVM.
+panic = "unwind"
+lto = "thin"
+codegen-units = 1
+# No target-cpu=native anywhere: shipped binaries must run on the whole
+# platform matrix and float results must not depend on the build machine.
