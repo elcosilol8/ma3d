@@ -255,7 +255,7 @@ public class EmberfallWave6Test {
     }
 
     @Test
-    public fun saveV3RoundTripsWave6State() {
+    public fun saveV5RoundTripsWave6State() {
         val game = startedGame()
         assertTrue(game.setGlobal("talentPoints", RotValue.IntValue(2L)))
         assertTrue(game.setGlobal("tEmberEdge", RotValue.IntValue(3L)))
@@ -264,10 +264,10 @@ public class EmberfallWave6Test {
         assertTrue(game.setGlobal("achievementsUnlocked", RotValue.IntValue(4L)))
         assertTrue(game.setGlobal("bountiesDone", RotValue.IntValue(3L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":3"), save)
+        assertTrue(save.contains("\"version\":5"), save)
         val restored = EmberfallRotHost(seed = 99L)
         assertTrue(restored.loadGame(save))
-        assertEquals(3L, restored.migratedFromVersion())
+        assertEquals(5L, restored.migratedFromVersion())
         assertEquals(2L, restored.talentPoints())
         assertEquals(3L, restored.talentRank(1))
         assertEquals(2L, restored.elixir(1))
