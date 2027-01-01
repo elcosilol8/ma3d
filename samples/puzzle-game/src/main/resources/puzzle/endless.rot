@@ -8,9 +8,12 @@
 // draw list. Same split as Emberfall, 2D pipeline, one gameplay path.
 //
 // Controls: arrows / A,D move, SPACE/W/UP jump (double jump with the
-// feather), F or J shoot stars, P/ESC pause, ENTER confirm, L language,
-// M mute. Touch a star to bank it; clear the room's stars and reach the
-// door to descend. Every fifth room the Star Warden guards the door.
+// feather), F or J shoot stars, SHIFT dash, B star shop, P/ESC pause,
+// ENTER confirm, L language, M mute, C codex from the menu. Touch a
+// star to bank it; clear the room's stars and reach the door to
+// descend. Every fifth room the Star Warden guards the door. Wave 7
+// added room mutators, a key + star cache, portals, saw hazards, three
+// new foes (dasher/splitter/sniper), star coins and meta upgrades.
 //
 // Determinism: all randomness comes from named seeded streams, physics
 // is a fixed-step manual integrator in script, and the objective marker
@@ -44,6 +47,9 @@ enum class Foe(val hp: Float, val speed: Float, val score: Int,
     FLYER(22.0, 130.0, 90, "flyer", 30.0),
     SPITTER(38.0, 62.0, 120, "spitter", 36.0),
     BRUTE(110.0, 52.0, 260, "brute", 54.0),
+    DASHER(42.0, 105.0, 150, "dasher", 34.0),
+    SPLITTER(58.0, 70.0, 170, "splitter", 44.0),
+    SNIPER(36.0, 48.0, 190, "sniper", 34.0),
     WARDEN(520.0, 74.0, 1500, "star-warden", 84.0);
 
     fun isBoss(): Bool = this == Foe.WARDEN
@@ -154,6 +160,40 @@ var language = 0
 var reducedFlash = 0
 var masterVolumeSetting = 0.8
 var migratedFromVersion = 0
+
+
+// Wave-7 state: dash, room mutators, key + star cache, portals, saw
+// hazards, star coins and meta upgrades bought in the shop scene (B).
+// Same rules as above: `var` globals are the save/rollback surface.
+var dashCd = 0.0
+var dashTime = 0.0
+var dashesUsed = 0
+var roomMutator = 0
+var mutatorRooms = 0
+var keyHeld = 0
+var keysTaken = 0
+var cachesOpened = 0
+var portalsUsed = 0
+var portalCd = 0.0
+var sawHits = 0
+var coins = 0
+var coinsEarned = 0
+var upDamage = 0
+var upSpeed = 0
+var upHealth = 0
+var upMagnet = 0
+var upDash = 0
+var upCoinGreed = 0
+var upgradesBought = 0
+var splittersSlain = 0
+var dashersSlain = 0
+var snipersSlain = 0
+var achDasher = 0
+var achPortal = 0
+var achCache = 0
+var achShopper = 0
+var achMutator = 0
+var achSplitter = 0
 
 fun tr(english: String, spanish: String): String =
     if (language == 1) { spanish } else { english }
@@ -350,6 +390,8 @@ fun buildRoom() {
         banner(tr("Room ", "Sala ") + toString(room) + " — " + roomThemeName())
         playMusic("endless-theme", 0.5)
     }
+    buildWave7RoomFeatures()
+    announceCursedRoom()
     emitEvent("room", room)
 }
 
@@ -370,9 +412,12 @@ fun spawnStar(x: Float, y: Float) {
 fun kindForRoom(): Foe {
     val roll = rngFloat("spawn")
     return when {
-        room >= 6 && roll < 0.12 -> Foe.BRUTE
-        room >= 3 && roll < 0.30 -> Foe.SPITTER
-        room >= 2 && roll < 0.55 -> Foe.FLYER
+        room >= 7 && roll < 0.08 -> Foe.SNIPER
+        room >= 5 && roll < 0.18 -> Foe.SPLITTER
+        room >= 4 && roll < 0.28 -> Foe.DASHER
+        room >= 6 && roll < 0.38 -> Foe.BRUTE
+        room >= 3 && roll < 0.52 -> Foe.SPITTER
+        room >= 2 && roll < 0.72 -> Foe.FLYER
         else -> Foe.WALKER
     }
 }
@@ -392,6 +437,10 @@ fun spawnFoe(foe: Foe, at: Vec2): Int {
     setEntityData(id, "shootCd", rngRange(1.2, 2.6, "ai"))
     setEntityData(id, "phase", rngRange(0.0, 6.28, "ai"))
     setEntityData(id, "bossPhase", 1)
+    setEntityData(id, "dashCd", rngRange(1.0, 2.0, "ai"))
+    setEntityData(id, "dashTime", 0.0)
+    setEntityData(id, "telegraph", 0.0)
+    applyEndlessElite(id, foe)
     if (foe.isBoss()) { bossId = id }
     return id
 }
@@ -402,6 +451,9 @@ fun spawnFoeByName(kind: String, x: Float, y: Float): Int {
         "FLYER" -> Foe.FLYER
         "SPITTER" -> Foe.SPITTER
         "BRUTE" -> Foe.BRUTE
+        "DASHER" -> Foe.DASHER
+        "SPLITTER" -> Foe.SPLITTER
+        "SNIPER" -> Foe.SNIPER
         "WARDEN" -> Foe.WARDEN
         else -> Foe.WALKER
     }
@@ -429,7 +481,7 @@ fun updatePlayer(dt: Float) {
     if (keyDown("left") || keyDown("a")) { move -= 1.0 }
     if (keyDown("right") || keyDown("d")) { move += 1.0 }
     if (move != 0.0) { facing = move }
-    val targetVelX = move * moveSpeed
+    val targetVelX = move * moveSpeed * (1.0 + upSpeed * 0.07 + relicSpeed * 0.06)
     val accel = if (grounded == 1) { 2600.0 } else { 1700.0 }
     if (velX < targetVelX) {
         velX = min(targetVelX, velX + accel * dt)
@@ -437,12 +489,26 @@ fun updatePlayer(dt: Float) {
         velX = max(targetVelX, velX - accel * dt)
     }
 
+    if (keyPressed("shift") && dashCd <= 0.0) {
+        dashCd = dashCooldownNow()
+        dashTime = 0.22
+        dashesUsed += 1
+        velX = facing * moveSpeed * 2.6
+        invulnTimer = max(invulnTimer, 0.28)
+        burst(playerId.pos(), 12, "frost-particle", 150.0)
+        playSound("dash", 0.75, 1.2)
+        emitEvent("dash", dashesUsed)
+        if (dashesUsed >= 25) {
+            achDasher = unlockAchievement(achDasher,
+                tr("Dash Dancer", "Bailarin del dash"))
+        }
+    }
     if (keyPressed("space") || keyPressed("w") || keyPressed("up")) {
         jumpBufferTimer = 0.12
     }
     if (jumpBufferTimer > 0.0) {
         if (grounded == 1 || coyoteTimer > 0.0) {
-            velY = -jumpVelocity
+            velY = -jumpVelocityNow()
             grounded = 0
             coyoteTimer = 0.0
             jumpBufferTimer = 0.0
@@ -453,7 +519,7 @@ fun updatePlayer(dt: Float) {
             // Feather double jump: a charge per jump, refilled by pickups.
             jumpsLeft = 0
             featherCharges -= 1
-            velY = -jumpVelocity * 0.88
+            velY = -jumpVelocityNow() * 0.88
             jumpBufferTimer = 0.0
             playSound("double-jump", 0.7, 1.25)
             burst(playerId.pos(), 12, "feather-particle", 120.0)
@@ -465,7 +531,7 @@ fun updatePlayer(dt: Float) {
         velY = -240.0
     }
 
-    velY = min(980.0, velY + gravity * dt)
+    velY = min(980.0, velY + gravityNow() * dt)
     var x = entityX(playerId) + velX * dt
     var y = entityY(playerId) + velY * dt
     x = clamp(x, 30.0, viewWidth - 30.0)
@@ -512,7 +578,7 @@ fun shootStar() {
     setSprite(id, tuning.sprite)
     setEntityData(id, "vx", facing * tuning.speed)
     setEntityData(id, "vy", -40.0)
-    setEntityData(id, "damage", tuning.damage)
+    setEntityData(id, "damage", tuning.damage + upDamage * 4.0 + relicDamage * 5.0)
     setEntityData(id, "life", 1.1)
     shotsFired += 1
     playSound("star-shoot", 0.55, rngRange(0.95, 1.12, "audio"))
@@ -529,7 +595,7 @@ fun hurtPlayer(amount: Float) {
         emitEvent("shield-block", shieldCharges)
         return
     }
-    health -= amount
+    health -= amount * damageTakenMultiplier()
     setHealth(playerId, max(0.0, health))
     invulnTimer = invulnerableSeconds
     hurtFlash = 0.32
@@ -576,7 +642,7 @@ fun updateFoes(dt: Float) {
     for (id in queryEntities("enemy")) {
         if (!entityAlive(id)) { continue }
         val kind = id.dataText("kind")
-        val speed = id.dataFloat("speed", 80.0)
+        val speed = id.dataFloat("speed", 80.0) * foeSpeedMultiplier()
         val toPlayer = playerId.pos() - id.pos()
         val distance = toPlayer.magnitude()
         var vx = 0.0
@@ -629,8 +695,73 @@ fun updateFoes(dt: Float) {
                     if (phase >= 2) { foeShoot(id) }
                 }
             }
+            "DASHER" -> {
+                // Telegraph (shake in place), then lunge horizontally.
+                val dashTimeLeft = id.dataFloat("dashTime", 0.0)
+                val telegraph = id.dataFloat("telegraph", 0.0)
+                if (dashTimeLeft > 0.0) {
+                    setEntityData(id, "dashTime", dashTimeLeft - dt)
+                    vx = id.dataFloat("dir", 1.0) * speed * 4.4
+                    vy = 0.0
+                } else if (telegraph > 0.0) {
+                    setEntityData(id, "telegraph", telegraph - dt)
+                    vx = sin(timeSeconds() * 42.0) * 22.0
+                    vy = 0.0
+                    if (telegraph - dt <= 0.0) {
+                        setEntityData(id, "dashTime", 0.34)
+                        setEntityData(id, "dir",
+                            if (toPlayer.x > 0.0) { 1.0 } else { -1.0 })
+                        playSound("dasher-lunge", 0.7, 1.1)
+                    }
+                } else {
+                    val cd = max(0.0, id.dataFloat("dashCd", 0.0) - dt)
+                    setEntityData(id, "dashCd", cd)
+                    val dirX = if (toPlayer.x > 0.0) { 1.0 } else { -1.0 }
+                    vx = dirX * speed * 0.55
+                    vy = gravity * 0.14
+                    if (cd <= 0.0 && distance < 420.0 &&
+                        abs(toPlayer.y) < 110.0) {
+                        setEntityData(id, "telegraph", 0.55)
+                        setEntityData(id, "dashCd", 2.3)
+                        floatText(id.pos(), "!", Palette.danger)
+                        playSound("dasher-telegraph", 0.6, 1.3)
+                    }
+                }
+            }
+            "SNIPER" -> {
+                // Holds position, telegraphs long, fires one fast bolt.
+                val telegraph = id.dataFloat("telegraph", 0.0)
+                vx = 0.0
+                vy = gravity * 0.10
+                if (telegraph > 0.0) {
+                    setEntityData(id, "telegraph", telegraph - dt)
+                    if (telegraph - dt <= 0.0) {
+                        val length = max(1.0, toPlayer.magnitude())
+                        val shot = spawnEntity("spit", entityX(id),
+                            entityY(id), 11.0, 11.0)
+                        setSprite(shot, "sniper-bolt")
+                        setEntityData(shot, "vx", toPlayer.x / length * 560.0)
+                        setEntityData(shot, "vy", toPlayer.y / length * 560.0)
+                        setEntityData(shot, "damage", 18.0)
+                        setEntityData(shot, "life", 2.0)
+                        playSound("sniper-shot", 0.8, 0.9)
+                        emitEvent("sniper-shot", 1)
+                    }
+                } else {
+                    val cd = max(0.0, id.dataFloat("shootCd", 0.0) - dt)
+                    setEntityData(id, "shootCd", cd)
+                    if (cd <= 0.0 && distance < 720.0) {
+                        setEntityData(id, "telegraph", 0.95)
+                        setEntityData(id, "shootCd", 3.1)
+                        floatText(id.pos(), tr("AIM", "APUNTA"),
+                            Palette.danger)
+                        playSound("sniper-aim", 0.55, 1.4)
+                    }
+                }
+            }
             else -> {
-                // Walkers and brutes patrol; they turn at platform edges
+                // Walkers, brutes and splitters patrol; they turn at
+                // platform edges
                 // and chase when the hero shares their level.
                 var dir = id.dataFloat("dir", 1.0)
                 if (distance < 340.0 && abs(toPlayer.y) < 90.0) {
@@ -652,6 +783,9 @@ fun updateFoes(dt: Float) {
                 "BRUTE" -> 22.0
                 "WARDEN" -> 26.0
                 "FLYER" -> 12.0
+                "DASHER" -> 17.0
+                "SPLITTER" -> 14.0
+                "SNIPER" -> 10.0
                 else -> 15.0
             }
             hurtPlayer(damage)
@@ -687,6 +821,7 @@ fun damageFoe(id: Int, amount: Float) {
 
 fun killFoe(id: Int) {
     val kind = id.dataText("kind")
+    val wasElite = id.dataInt("elite", 0)
     val at = id.pos()
     val baseScore = id.dataInt("score", 50)
     despawnEntity(id)
@@ -694,7 +829,7 @@ fun killFoe(id: Int) {
     combo += 1
     comboTimer = comboWindowSeconds
     if (combo > bestCombo) { bestCombo = combo }
-    val gained = baseScore + combo * 8
+    val gained = (baseScore + combo * (8 + relicCombo * 6)) * scoreMultiplier()
     score += gained
     floatText(at, "+" + toString(gained), Palette.accent)
     burst(at, 18, "star-particle", 180.0)
@@ -717,6 +852,9 @@ fun killFoe(id: Int) {
     } else if (rngChance(0.3, "loot")) {
         spawnStar(at.x, at.y - 16.0)
     }
+    if (wasElite == 1) { onEliteKilled(at) }
+    if (kind == "WARDEN") { startRelicDraft() }
+    onWave7FoeKilled(kind, at)
     checkAchievements()
 }
 
@@ -846,7 +984,7 @@ fun updatePickups(dt: Float) {
     for (id in queryEntities("star")) {
         setEntityData(id, "bob", id.dataFloat("bob", 0.0) + dt * 3.4)
         val distance = entityDistance(id, playerId)
-        if (magnetTimer > 0.0 && distance < magnetRadius && distance > 6.0) {
+        if (magnetActive() && distance < magnetRadiusNow() && distance > 6.0) {
             val toPlayer = playerId.pos() - id.pos()
             val length = max(1.0, toPlayer.magnitude())
             setPosition(id, entityX(id) + toPlayer.x / length * 300.0 * dt,
@@ -860,7 +998,8 @@ fun updatePickups(dt: Float) {
             combo += 1
             comboTimer = comboWindowSeconds
             if (combo > bestCombo) { bestCombo = combo }
-            score += 40 + combo * 5
+            score += (40 + combo * 5) * scoreMultiplier()
+            earnCoins(1, at)
             floatText(at, tr("STAR ", "ESTRELLA ") + toString(starsInRoom) +
                 "/" + toString(starsNeeded), Palette.star)
             burst(at, 12, "star-particle", 140.0)
@@ -979,8 +1118,11 @@ fun nextRoom() {
         }
     }
     score += max(0, 600 - int(roomTimer) * 4)
+    earnCoins(10 + room, playerId.pos())
+    onRoomClearedGhost()
     room += 1
     if (room > bestRoom) { bestRoom = room }
+    recordDailyRoom()
     health = min(maxHealth, health + 18.0)
     playSound("room-clear", 0.9, 1.1)
     playArpeggio(1.2)
@@ -1028,7 +1170,7 @@ fun checkAchievements() {
 // --- Save / load (v2; v1 saves migrate with defaults) ------------------------
 
 fun saveGame(): String {
-    saveSetVersion(2)
+    saveSetVersion(4)
     saveSet("bestScore", bestScore)
     saveSet("bestRoom", bestRoom)
     saveSet("starsBanked", starsBanked)
@@ -1047,6 +1189,35 @@ fun saveGame(): String {
     saveSet("language", language)
     saveSet("reducedFlash", reducedFlash)
     saveSet("masterVolume", masterVolumeSetting)
+    // Wave-7 meta (v3): coins, upgrades, new achievements/counters.
+    saveSet("coins", coins)
+    saveSet("coinsEarned", coinsEarned)
+    saveSet("upDamage", upDamage)
+    saveSet("upSpeed", upSpeed)
+    saveSet("upHealth", upHealth)
+    saveSet("upMagnet", upMagnet)
+    saveSet("upDash", upDash)
+    saveSet("upCoinGreed", upCoinGreed)
+    saveSet("upgradesBought", upgradesBought)
+    saveSet("cachesOpened", cachesOpened)
+    saveSet("portalsUsed", portalsUsed)
+    saveSet("dashesUsed", dashesUsed)
+    saveSet("achDasher", achDasher)
+    saveSet("achPortal", achPortal)
+    saveSet("achCache", achCache)
+    saveSet("achShopper", achShopper)
+    saveSet("achMutator", achMutator)
+    saveSet("achSplitter", achSplitter)
+    // Wave-7 relics/elites meta (v4).
+    saveSet("draftsTaken", draftsTaken)
+    saveSet("elitesSlain", elitesSlain)
+    saveSet("cursedRooms", cursedRooms)
+    saveSet("starfallsSeen", starfallsSeen)
+    saveSet("achRelic", achRelic)
+    saveSet("achElite", achElite)
+    saveSet("achCursed", achCursed)
+    saveSet("dailyBestRoom", dailyBestRoom)
+    saveSet("dailyRuns", dailyRuns)
     persistSet("bestScore", bestScore)
     persistSet("bestRoom", bestRoom)
     return saveExport()
@@ -1054,8 +1225,8 @@ fun saveGame(): String {
 
 fun loadGame(text: String): Bool {
     if (!saveImport(text)) { return false }
-    migratedFromVersion = if (saveHas("achievementsUnlocked")) { 2 } else { 1 }
-    if (migratedFromVersion < 2) {
+    migratedFromVersion = if (saveHas("draftsTaken")) { 4 } else if (saveHas("coins")) { 3 } else if (saveHas("achievementsUnlocked")) { 2 } else { 1 }
+    if (migratedFromVersion < 4) {
         emitEvent("save-migrated", migratedFromVersion)
     }
     bestScore = int(saveGet("bestScore", 0))
@@ -1076,6 +1247,34 @@ fun loadGame(text: String): Bool {
     language = int(saveGet("language", 0))
     reducedFlash = int(saveGet("reducedFlash", 0))
     masterVolumeSetting = float(saveGet("masterVolume", 0.8))
+    coins = int(saveGet("coins", 0))
+    coinsEarned = int(saveGet("coinsEarned", 0))
+    upDamage = int(saveGet("upDamage", 0))
+    upSpeed = int(saveGet("upSpeed", 0))
+    upHealth = int(saveGet("upHealth", 0))
+    upMagnet = int(saveGet("upMagnet", 0))
+    upDash = int(saveGet("upDash", 0))
+    upCoinGreed = int(saveGet("upCoinGreed", 0))
+    upgradesBought = int(saveGet("upgradesBought", 0))
+    cachesOpened = int(saveGet("cachesOpened", 0))
+    portalsUsed = int(saveGet("portalsUsed", 0))
+    dashesUsed = int(saveGet("dashesUsed", 0))
+    achDasher = int(saveGet("achDasher", 0))
+    achPortal = int(saveGet("achPortal", 0))
+    achCache = int(saveGet("achCache", 0))
+    achShopper = int(saveGet("achShopper", 0))
+    achMutator = int(saveGet("achMutator", 0))
+    achSplitter = int(saveGet("achSplitter", 0))
+    draftsTaken = int(saveGet("draftsTaken", 0))
+    elitesSlain = int(saveGet("elitesSlain", 0))
+    cursedRooms = int(saveGet("cursedRooms", 0))
+    starfallsSeen = int(saveGet("starfallsSeen", 0))
+    achRelic = int(saveGet("achRelic", 0))
+    achElite = int(saveGet("achElite", 0))
+    achCursed = int(saveGet("achCursed", 0))
+    dailyBestRoom = int(saveGet("dailyBestRoom", 0))
+    dailyRuns = int(saveGet("dailyRuns", 0))
+    maxHealth = 100.0 + upHealth * 20.0
     setMasterVolume(masterVolumeSetting)
     emitEvent("loaded", bestRoom)
     return true
@@ -1091,8 +1290,15 @@ fun startGame() {
     health = maxHealth
     featherCharges = 0
     shieldCharges = 0
+    dashCd = 0.0
+    dashTime = 0.0
+    keyHeld = 0
+    maxHealth = 100.0 + upHealth * 20.0
+    health = maxHealth
     magnetTimer = 0.0
     rapidTimer = 0.0
+    resetRelics()
+    resetGhost()
     gamesPlayed += 1
     buildRoom()
     sceneGo("game")
@@ -1141,6 +1347,7 @@ fun drawEntitiesLayer() {
         drawText(entityX(id) - 7.0, entityY(id) + bob + 6.0, "?", 20.0,
             Palette.text, 9)
     }
+    drawWave7Layer()
     drawEntities(10)
     for (id in queryEntities("enemy")) {
         val fraction = entityHealth(id) / max(1.0, entityMaxHealth(id))
@@ -1219,9 +1426,818 @@ fun drawHud() {
         drawRect(440.0, 640.0, 400.0, 44.0, Palette.panel, 30)
         drawText(470.0, 668.0, toastText, 18.0, Palette.good, 31)
     }
-    drawText(16.0, 706.0, tr("Arrows move · SPACE jump · F stars · P pause",
-        "Flechas mover · ESPACIO saltar · F estrellas · P pausa"),
+    drawWave7Hud()
+    drawRelicDraft()
+    drawDailyHud()
+    drawGhostHud()
+    drawText(16.0, 706.0, tr("Arrows move · SPACE jump · F stars · SHIFT dash · B shop · P pause",
+        "Flechas mover · ESPACIO saltar · F estrellas · SHIFT dash · B tienda · P pausa"),
         15.0, Palette.muted, 21)
+}
+
+
+// ---------------------------------------------------------------------------
+// Wave-7 systems: dash, room mutators, key + star cache, portals, saw
+// hazards, three new foes (dasher, splitter, sniper), star coins and a
+// meta-upgrade shop. All Rotlang, all hooked into the same update paths
+// as the wave-6 systems — no parallel simulation.
+// ---------------------------------------------------------------------------
+
+
+// ---------------------------------------------------------------------------
+// Relics, elites and cursed rooms (wave 7, second half).
+//
+// Killing the Star Warden opens a relic draft: pick 1 of 3 run
+// modifiers with keys 1/2/3. Relics stack for the rest of the run and
+// hook the same damage/speed/score paths as meta upgrades — one
+// simulation, deeper builds. From room 6 some foes are elites
+// (tougher, richer); every seventh non-boss room is cursed: faster
+// foes, double coins. Starfall events rain bonus stars deep down.
+// ---------------------------------------------------------------------------
+
+var draftPending = 0
+var draftsTaken = 0
+var relicDamage = 0
+var relicSpeed = 0
+var relicMagnet = 0
+var relicShield = 0
+var relicCombo = 0
+var relicGreed = 0
+var relicShieldTimer = 0.0
+var elitesSlain = 0
+var cursedRooms = 0
+var starfallTimer = 18.0
+var starfallsSeen = 0
+var achRelic = 0
+var achElite = 0
+var achCursed = 0
+
+fun relicName(index: Int): String = when (index) {
+    0 -> tr("Ember Core (+damage)", "Nucleo de brasa (+dano)")
+    1 -> tr("Wind Boots (+speed)", "Botas de viento (+velocidad)")
+    2 -> tr("Star Lodestone (+magnet)", "Iman estelar (+iman)")
+    3 -> tr("Aegis Seed (shield regen)", "Semilla egida (escudo)")
+    4 -> tr("Combo Crown (+combo score)", "Corona combo (+puntaje)")
+    else -> tr("Greed Sigil (+score)", "Sello de codicia (+puntaje)")
+}
+
+fun relicCount(index: Int): Int = when (index) {
+    0 -> relicDamage
+    1 -> relicSpeed
+    2 -> relicMagnet
+    3 -> relicShield
+    4 -> relicCombo
+    else -> relicGreed
+}
+
+fun totalRelics(): Int =
+    relicDamage + relicSpeed + relicMagnet + relicShield +
+        relicCombo + relicGreed
+
+// The draft offers three distinct relics, rotated deterministically
+// by victories so replays offer the same choice.
+fun draftChoice(slot: Int): Int = (victories * 2 + slot * 2) % 6
+
+fun startRelicDraft() {
+    draftPending = 1
+    banner(tr("Choose a relic — keys 1 / 2 / 3",
+        "Elige una reliquia — teclas 1 / 2 / 3"))
+    playSound("relic-draft", 0.92, 1.1)
+    emitEvent("relic-draft", victories)
+}
+
+fun takeRelic(slot: Int): Bool {
+    if (draftPending == 0) { return false }
+    val index = draftChoice(slot)
+    when (index) {
+        0 -> relicDamage += 1
+        1 -> relicSpeed += 1
+        2 -> relicMagnet += 1
+        3 -> relicShield += 1
+        4 -> relicCombo += 1
+        else -> relicGreed += 1
+    }
+    draftPending = 0
+    draftsTaken += 1
+    banner(relicName(index) + " x" + toString(relicCount(index)))
+    playArpeggio(1.25)
+    emitEvent("relic-taken", index)
+    achRelic = unlockAchievement(achRelic,
+        tr("Relic Bearer", "Portador de reliquias"))
+    return true
+}
+
+fun updateRelicDraftKeys() {
+    if (draftPending == 0) { return }
+    if (keyPressed("1")) { takeRelic(0) }
+    if (keyPressed("2")) { takeRelic(1) }
+    if (keyPressed("3")) { takeRelic(2) }
+}
+
+fun drawRelicDraft() {
+    if (totalRelics() > 0) {
+        drawText(880.0, 70.0,
+            tr("Relics ", "Reliquias ") + toString(totalRelics()),
+            16.0, Palette.accent, 21)
+    }
+    if (draftPending == 0) { return }
+    drawRect(240.0, 210.0, 800.0, 230.0, Palette.panel, 34)
+    drawText(430.0, 262.0, tr("CHOOSE A RELIC", "ELIGE UNA RELIQUIA"),
+        30.0, Palette.accent, 35)
+    for (slot in 0 until 3) {
+        val index = draftChoice(slot)
+        drawText(320.0, 320.0 + slot * 42.0,
+            toString(slot + 1) + "  " + relicName(index) +
+                "  (x" + toString(relicCount(index)) + ")",
+            21.0, Palette.text, 35)
+    }
+}
+
+// Aegis Seed: shield charges regrow. Lodestone: permanent magnet
+// pulses. Both tick here, inside updateWave7's call chain.
+fun updateRelics(dt: Float) {
+    if (relicShield > 0) {
+        relicShieldTimer -= dt
+        if (relicShieldTimer <= 0.0) {
+            relicShieldTimer = max(6.0, 16.0 - relicShield * 3.0)
+            if (shieldCharges < 2) {
+                shieldCharges += 1
+                toast(tr("Aegis Seed: shield +1",
+                    "Semilla egida: escudo +1"))
+                playSound("shield-regen", 0.6, 1.2)
+            }
+        }
+    }
+    if (relicMagnet > 0 && magnetTimer < 1.0) {
+        magnetTimer = 1.0 + relicMagnet * 0.5
+    }
+    updateStarfall(dt)
+}
+
+// Starfall: deep rooms periodically rain bonus stars for a few
+// seconds — a reason to linger, priced in foe pressure.
+fun updateStarfall(dt: Float) {
+    if (room < 8 || doorOpen == 1) { return }
+    starfallTimer -= dt
+    if (starfallTimer > 0.0) { return }
+    starfallTimer = 24.0
+    starfallsSeen += 1
+    banner(tr("STARFALL!", "LLUVIA DE ESTRELLAS!"))
+    playArpeggio(1.35)
+    emitEvent("starfall", starfallsSeen)
+    for (i in 0 until 5) {
+        spawnStar(rngRange(90.0, viewWidth - 90.0, "room"),
+            rngRange(70.0, 160.0, "room"))
+    }
+}
+
+// Elites from room 6: marked, tougher, worth real coins. Rolled on
+// the spawn stream; boss excluded (he is elite enough).
+fun applyEndlessElite(id: Int, foe: Foe) {
+    setEntityData(id, "elite", 0)
+    if (room < 6 || foe.isBoss()) { return }
+    if (!rngChance(0.14, "spawn")) { return }
+    setEntityData(id, "elite", 1)
+    setMaxHealth(id, entityMaxHealth(id) * 2.1, true)
+    setEntityData(id, "score", foe.score * 3)
+    setSprite(id, foe.sprite + "-elite")
+    emitEvent("elite-spawned", room)
+}
+
+fun onEliteKilled(at: Vec2) {
+    elitesSlain += 1
+    earnCoins(14, at)
+    banner(tr("Elite down! +14c", "Elite caido! +14c"))
+    playSound("elite-down", 0.88, 1.05)
+    emitEvent("elite-slain", elitesSlain)
+    if (elitesSlain >= 5) {
+        achElite = unlockAchievement(achElite,
+            tr("Elite Hunter", "Cazador de elites"))
+    }
+}
+
+// Cursed rooms: every seventh room that is not a boss room. Foes are
+// faster (foeSpeedMultiplier reads this), coins double (earnCoins).
+fun isCursedRoom(): Bool = room % 7 == 0 && !isBossRoom()
+
+fun announceCursedRoom() {
+    if (!isCursedRoom()) { return }
+    cursedRooms += 1
+    banner(tr("CURSED ROOM — fast foes, double coins",
+        "SALA MALDITA — enemigos rapidos, monedas dobles"))
+    playSound("curse", 0.9, 0.72)
+    emitEvent("cursed-room", room)
+    achCursed = unlockAchievement(achCursed,
+        tr("Curse Walker", "Caminante maldito"))
+}
+
+fun resetRelics() {
+    draftPending = 0
+    relicDamage = 0
+    relicSpeed = 0
+    relicMagnet = 0
+    relicShield = 0
+    relicCombo = 0
+    relicGreed = 0
+    relicShieldTimer = 0.0
+    starfallTimer = 18.0
+}
+
+
+// --- Daily descent ---------------------------------------------------
+// The shell feeds today's seed through `dailySeed` (a date hash);
+// pressing Y in the menu reseeds every RNG stream and starts the
+// same descent every player gets today. Daily runs score double and
+// track a best daily room in the save. Classic ENTER runs never
+// reseed, so recorded replays keep their stream.
+
+var dailySeed = 20270101
+var dailyMode = 0
+var dailyBestRoom = 0
+var dailyRuns = 0
+
+fun dailySeedFor(year: Int, month: Int, day: Int): Int =
+    year * 372 + month * 31 + day
+
+fun startDaily() {
+    dailyMode = 1
+    dailyRuns += 1
+    rngSeed(dailySeed)
+    banner(tr("Daily descent — seed ", "Descenso diario — semilla ") +
+        toString(dailySeed))
+    playSound("daily-start", 0.9, 1.08)
+    emitEvent("daily-start", dailySeed)
+    startGame()
+}
+
+fun dailyScoreMultiplier(): Int = if (dailyMode == 1) { 2 } else { 1 }
+
+fun recordDailyRoom() {
+    if (dailyMode == 1 && room > dailyBestRoom) {
+        dailyBestRoom = room
+        emitEvent("daily-best", dailyBestRoom)
+    }
+}
+
+fun drawDailyHud() {
+    if (dailyMode == 1) {
+        drawText(880.0, 96.0,
+            tr("DAILY ", "DIARIO ") + toString(dailySeed),
+            15.0, Palette.accent, 21)
+    }
+}
+
+// --- Ghost pace ------------------------------------------------------
+// A rival descender races you room by room at a fixed, learnable
+// pace (one room per 55s). Clearing a room ahead of the ghost pays
+// coins; falling behind just stings. Pure timer math, no RNG, so
+// the ghost is the same opponent in every replay.
+
+var ghostTimer = 0.0
+var ghostRoom = 1
+var ghostBeatenRooms = 0
+
+fun ghostPaceSeconds(): Float = 55.0
+
+fun updateGhost(dt: Float) {
+    ghostTimer += dt
+    val shouldBe = 1 + int(ghostTimer / ghostPaceSeconds())
+    if (shouldBe > ghostRoom) {
+        ghostRoom = shouldBe
+        if (ghostRoom > room) {
+            toast(tr("Ghost pulls ahead — room ", "El fantasma se adelanta — sala ") +
+                toString(ghostRoom))
+            playSound("ghost-ahead", 0.6, 0.85)
+            emitEvent("ghost-ahead", ghostRoom)
+        }
+    }
+}
+
+fun onRoomClearedGhost() {
+    if (room >= ghostRoom) {
+        ghostBeatenRooms += 1
+        earnCoins(6, playerId.pos())
+        toast(tr("Ahead of the ghost +6c", "Delante del fantasma +6c"))
+        emitEvent("ghost-beaten", ghostBeatenRooms)
+    }
+}
+
+fun drawGhostHud() {
+    val ahead = room - ghostRoom
+    val label = if (ahead >= 0) {
+        tr("Ghost: you +", "Fantasma: vos +") + toString(ahead)
+    } else {
+        tr("Ghost: rival +", "Fantasma: rival +") + toString(-ahead)
+    }
+    drawText(880.0, 122.0, label, 15.0,
+        if (ahead >= 0) { Palette.good } else { Palette.danger }, 21)
+}
+
+fun resetGhost() {
+    ghostTimer = 0.0
+    ghostRoom = 1
+}
+
+// --- Room mutators -------------------------------------------------------------
+//
+// From room 3, each room bends one rule. The rotation is a pure function
+// of the room number, so replays, snapshots and the autopilot all agree
+// without spending RNG stream. 1 low gravity, 2 fragile (double damage
+// taken, double score), 3 swift foes, 4 star rain, 5 magnet surge,
+// 6 heavy gravity (shorter jumps, faster falls, bonus score).
+
+fun mutatorForRoom(roomNumber: Int): Int {
+    if (roomNumber < 3) { return 0 }
+    return (roomNumber * 7) % 6 + 1
+}
+
+fun mutatorName(): String = when (roomMutator) {
+    1 -> tr("Low Gravity", "Gravedad baja")
+    2 -> tr("Fragile Star", "Estrella fragil")
+    3 -> tr("Swift Dark", "Oscuridad veloz")
+    4 -> tr("Star Rain", "Lluvia de estrellas")
+    5 -> tr("Magnet Surge", "Oleada iman")
+    6 -> tr("Heavy Sky", "Cielo pesado")
+    else -> tr("Quiet Room", "Sala tranquila")
+}
+
+fun mutatorDescription(): String = when (roomMutator) {
+    1 -> tr("Floaty jumps, gentle falls", "Saltos flotantes, caidas suaves")
+    2 -> tr("Double damage taken, double score",
+        "Doble dano recibido, doble puntaje")
+    3 -> tr("Foes move 35% faster", "Enemigos 35% mas rapidos")
+    4 -> tr("Stars keep falling from the sky",
+        "Las estrellas siguen cayendo del cielo")
+    5 -> tr("Your magnet is always on", "Tu iman siempre esta activo")
+    6 -> tr("Heavy gravity, bonus score", "Gravedad pesada, puntaje extra")
+    else -> tr("No mutator in this room", "Sin mutador en esta sala")
+}
+
+fun gravityNow(): Float = when (roomMutator) {
+    1 -> gravity * 0.55
+    6 -> gravity * 1.45
+    else -> gravity
+}
+
+fun jumpVelocityNow(): Float = when (roomMutator) {
+    1 -> jumpVelocity * 0.92
+    6 -> jumpVelocity * 1.12
+    else -> jumpVelocity
+}
+
+fun foeSpeedMultiplier(): Float {
+    var mult = if (roomMutator == 3) { 1.35 } else { 1.0 }
+    if (isCursedRoom()) { mult = mult * 1.25 }
+    return mult
+}
+
+fun damageTakenMultiplier(): Float = if (roomMutator == 2) { 2.0 } else { 1.0 }
+
+fun scoreMultiplier(): Int = when (roomMutator) {
+    2 -> (2 + relicGreed) * dailyScoreMultiplier()
+    6 -> (2 + relicGreed) * dailyScoreMultiplier()
+    else -> (1 + relicGreed) * dailyScoreMultiplier()
+}
+
+fun magnetRadiusNow(): Float =
+    magnetRadius + upMagnet * 55.0 + if (roomMutator == 5) { 160.0 } else { 0.0 }
+
+fun magnetActive(): Bool = magnetTimer > 0.0 || roomMutator == 5
+
+// --- Meta upgrades (shop scene, key B) -----------------------------------------
+//
+// Star coins drop from kills and stars; the shop sells four permanent-
+// for-the-run upgrades, five ranks each. Prices grow per rank so a
+// deep run keeps choosing instead of buying everything.
+
+fun upgradeName(kind: Int): String = when (kind) {
+    1 -> tr("Star Damage", "Dano estelar")
+    2 -> tr("Swift Boots", "Botas veloces")
+    3 -> tr("Vital Heart", "Corazon vital")
+    4 -> tr("Wide Magnet", "Iman amplio")
+    5 -> tr("Phase Dash", "Dash de fase")
+    else -> tr("Coin Greed", "Codicia de monedas")
+}
+
+fun upgradeDescription(kind: Int): String = when (kind) {
+    1 -> tr("+4 star damage per rank", "+4 de dano por rango")
+    2 -> tr("+7% move speed per rank", "+7% velocidad por rango")
+    3 -> tr("+20 max health and heal 20", "+20 salud maxima y cura 20")
+    4 -> tr("+55 magnet radius per rank", "+55 de radio iman por rango")
+    5 -> tr("-0.14s dash cooldown per rank", "-0.14s de dash por rango")
+    else -> tr("+1 coin per payout per rank", "+1 moneda por pago por rango")
+}
+
+fun upgradeRank(kind: Int): Int = when (kind) {
+    1 -> upDamage
+    2 -> upSpeed
+    3 -> upHealth
+    4 -> upMagnet
+    5 -> upDash
+    else -> upCoinGreed
+}
+
+fun dashCooldownNow(): Float = max(0.45, 1.15 - upDash * 0.14)
+
+fun upgradePrice(kind: Int): Int = 30 + upgradeRank(kind) * 25
+
+fun buyUpgrade(kind: Int): Bool {
+    if (kind < 1 || kind > 6) { return false }
+    if (upgradeRank(kind) >= 5) {
+        toast(upgradeName(kind) + tr(" is mastered", " esta dominado"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    val price = upgradePrice(kind)
+    if (coins < price) {
+        toast(tr("Need ", "Necesitas ") + toString(price) +
+            tr(" star coins", " monedas estrella"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    coins -= price
+    when (kind) {
+        1 -> upDamage += 1
+        2 -> upSpeed += 1
+        3 -> {
+            upHealth += 1
+            maxHealth += 20.0
+            health = min(maxHealth, health + 20.0)
+            setMaxHealth(playerId, maxHealth, false)
+            setHealth(playerId, health)
+        }
+        4 -> upMagnet += 1
+        5 -> upDash += 1
+        else -> upCoinGreed += 1
+    }
+    upgradesBought += 1
+    toast(upgradeName(kind) + tr(" rank ", " rango ") +
+        toString(upgradeRank(kind)))
+    playSound("upgrade", 0.9, 1.1)
+    playArpeggio(1.05)
+    emitEvent("upgrade", kind)
+    if (upgradesBought >= 4) {
+        achShopper = unlockAchievement(achShopper,
+            tr("Star Shopper", "Comprador estelar"))
+    }
+    return true
+}
+
+fun earnCoins(amount: Int, at: Vec2) {
+    val boosted = amount + upCoinGreed
+    val total = if (isCursedRoom()) { boosted * 2 } else { boosted }
+    coins += total
+    coinsEarned += total
+    floatText(at, "+" + toString(total) + "c", Palette.accent)
+}
+
+fun earnCoinsAtPlayer(amount: Int) {
+    earnCoins(amount, playerId.pos())
+}
+
+// --- Key, star cache, portals, saws ---------------------------------------------
+//
+// Every room from the second hides a key on a low platform and a locked
+// star cache up high: optional route, real reward (stars + a power).
+// Portals pair the floor corners from room 2; saws patrol platforms
+// from room 3 and hurt on contact, i-frames permitting.
+
+fun buildWave7RoomFeatures() {
+    roomMutator = mutatorForRoom(room)
+    keyHeld = 0
+    portalCd = 0.0
+    if (roomMutator != 0) {
+        mutatorRooms += 1
+        banner(mutatorName() + " — " + mutatorDescription())
+        emitEvent("mutator", roomMutator)
+        if (mutatorRooms >= 10) {
+            achMutator = unlockAchievement(achMutator,
+                tr("Mutator Walker", "Caminante de mutadores"))
+        }
+    }
+    if (room >= 2) {
+        val key = spawnEntity("key", platformX(0), platformY(0) - 46.0,
+            24.0, 24.0)
+        setSprite(key, "star-key")
+        setEntityData(key, "bob", 0.0)
+        val cache = spawnEntity("cache", platformX(5), platformY(5) - 40.0,
+            40.0, 34.0)
+        setSprite(cache, "star-cache-locked")
+        setEntityData(cache, "opened", 0)
+        // Corners, clear of the player spawn at x=110: at x=90 the
+        // spawn point sat inside the 40px trigger radius, so every
+        // room from the second opened with an instant teleport.
+        val portalA = spawnEntity("portal", 56.0, floorY - 46.0, 44.0, 72.0)
+        setSprite(portalA, "portal-a")
+        setEntityData(portalA, "pairX", viewWidth - 56.0)
+        setEntityData(portalA, "pairY", floorY - 46.0)
+        val portalB = spawnEntity("portal", viewWidth - 56.0, floorY - 46.0,
+            44.0, 72.0)
+        setSprite(portalB, "portal-b")
+        setEntityData(portalB, "pairX", 56.0)
+        setEntityData(portalB, "pairY", floorY - 46.0)
+    }
+    if (room >= 3) {
+        val sawCount = int(min(3, 1 + int(room / 4)))
+        for (i in 0 until sawCount) {
+            val platform = (i * 2 + room) % platformCount()
+            val saw = spawnEntity("saw", platformX(platform),
+                platformY(platform) - 26.0, 36.0, 36.0)
+            setSprite(saw, "saw-blade")
+            setEntityData(saw, "minX", platformX(platform) -
+                platformWidth(platform) / 2.0 + 26.0)
+            setEntityData(saw, "maxX", platformX(platform) +
+                platformWidth(platform) / 2.0 - 26.0)
+            setEntityData(saw, "dir", if (i % 2 == 0) { 1.0 } else { -1.0 })
+            setEntityData(saw, "speed", 85.0 + room * 4.0)
+            setEntityData(saw, "spin", 0.0)
+        }
+    }
+}
+
+var starRainTimer = 0.0
+
+fun updateWave7(dt: Float) {
+    updateGhost(dt)
+    updateRelics(dt)
+    dashCd = max(0.0, dashCd - dt)
+    dashTime = max(0.0, dashTime - dt)
+    portalCd = max(0.0, portalCd - dt)
+    // Star rain: the sky provides, slowly, so the quota is never dry.
+    if (roomMutator == 4 && doorOpen == 0) {
+        starRainTimer -= dt
+        if (starRainTimer <= 0.0) {
+            starRainTimer = 3.4
+            spawnStar(rngRange(90.0, viewWidth - 90.0, "room"), 90.0)
+            playSound("star-rain", 0.4, 1.2)
+        }
+    }
+    for (id in queryEntities("key")) {
+        setEntityData(id, "bob", id.dataFloat("bob", 0.0) + dt * 3.2)
+        if (entityAlive(id) && entityDistance(id, playerId) < 42.0) {
+            despawnEntity(id)
+            keyHeld = 1
+            keysTaken += 1
+            toast(tr("Star key! Find the cache", "Llave estrella! Busca el cofre"))
+            playSound("key", 0.85, 1.25)
+            emitEvent("key", keysTaken)
+        }
+    }
+    for (id in queryEntities("cache")) {
+        if (id.dataInt("opened", 0) == 1) { continue }
+        if (entityDistance(id, playerId) < 56.0) {
+            if (keyHeld == 1) {
+                keyHeld = 0
+                cachesOpened += 1
+                setEntityData(id, "opened", 1)
+                setSprite(id, "star-cache-open")
+                banner(tr("Star cache opened!", "Cofre estrella abierto!"))
+                playArpeggio(1.18)
+                burst(id.pos(), 28, "star-particle", 210.0)
+                spawnStar(entityX(id) - 44.0, entityY(id) - 30.0)
+                spawnStar(entityX(id) + 44.0, entityY(id) - 30.0)
+                dropRandomPower(id.pos())
+                earnCoins(18, id.pos())
+                emitEvent("cache", cachesOpened)
+                if (cachesOpened >= 5) {
+                    achCache = unlockAchievement(achCache,
+                        tr("Cache Hunter", "Cazador de cofres"))
+                }
+            } else {
+                floatText(id.pos(), tr("LOCKED — find the key",
+                    "CERRADO — busca la llave"), Palette.muted)
+            }
+        }
+    }
+    if (portalCd <= 0.0) {
+        for (id in queryEntities("portal")) {
+            if (entityDistance(id, playerId) < 40.0) {
+                setPosition(playerId, id.dataFloat("pairX", 56.0),
+                    id.dataFloat("pairY", floorY - 46.0))
+                portalCd = 1.1
+                portalsUsed += 1
+                burst(playerId.pos(), 18, "frost-particle", 170.0)
+                playSound("portal", 0.85, 1.05)
+                emitEvent("portal", portalsUsed)
+                if (portalsUsed >= 10) {
+                    achPortal = unlockAchievement(achPortal,
+                        tr("Portal Runner", "Corredor de portales"))
+                }
+                break
+            }
+        }
+    }
+    for (id in queryEntities("saw")) {
+        var dir = id.dataFloat("dir", 1.0)
+        var x = entityX(id) + dir * id.dataFloat("speed", 90.0) * dt
+        if (x < id.dataFloat("minX", 60.0)) {
+            x = id.dataFloat("minX", 60.0)
+            dir = 1.0
+        }
+        if (x > id.dataFloat("maxX", viewWidth - 60.0)) {
+            x = id.dataFloat("maxX", viewWidth - 60.0)
+            dir = -1.0
+        }
+        setEntityData(id, "dir", dir)
+        setEntityData(id, "spin", id.dataFloat("spin", 0.0) + dt * 9.0)
+        setPosition(id, x, entityY(id))
+        if (entityDistance(id, playerId) < 40.0 && dashTime <= 0.0) {
+            sawHits += 1
+            hurtPlayer(13.0)
+        }
+    }
+}
+
+// --- New foes: dasher, splitter, sniper ------------------------------------------
+//
+// Dasher telegraphs then lunges horizontally; splitter bursts into two
+// walkers; sniper holds a long telegraph line and fires a fast bolt.
+// Their AI branches live in updateFoes beside the wave-6 kinds; the
+// helpers here keep that function readable.
+
+fun foeCodexLine(kind: String): String = when (kind) {
+    "WALKER" -> tr("Patrols and chases on its level",
+        "Patrulla y persigue en su nivel")
+    "FLYER" -> tr("Sine-chases through the air", "Persigue en el aire")
+    "SPITTER" -> tr("Keeps range and lobs shots", "Mantiene distancia y dispara")
+    "BRUTE" -> tr("Slow, huge, hits like a door", "Lento, enorme, golpea fuerte")
+    "DASHER" -> tr("Telegraphs, then lunges — jump it",
+        "Avisa y embiste — saltalo")
+    "SPLITTER" -> tr("Bursts into two walkers", "Explota en dos caminantes")
+    "SNIPER" -> tr("Long telegraph, fast bolt — break the line",
+        "Aviso largo, rayo rapido — rompe la linea")
+    else -> tr("Guards the door every fifth room",
+        "Custodia la puerta cada cinco salas")
+}
+
+fun onWave7FoeKilled(kind: String, at: Vec2) {
+    when (kind) {
+        "SPLITTER" -> {
+            splittersSlain += 1
+            spawnFoe(Foe.WALKER, at + Vec2(-34.0, -10.0))
+            spawnFoe(Foe.WALKER, at + Vec2(34.0, -10.0))
+            burst(at, 20, "star-particle", 190.0)
+            playSound("splitter-pop", 0.8, 1.0)
+            if (splittersSlain >= 8) {
+                achSplitter = unlockAchievement(achSplitter,
+                    tr("Splitter Smasher", "Aplastador de divisores"))
+            }
+        }
+        "DASHER" -> dashersSlain += 1
+        "SNIPER" -> snipersSlain += 1
+        else -> {
+            // Wave-6 kinds: coins only, handled by the caller.
+        }
+    }
+    earnCoins(2 + int(room / 3), at)
+}
+
+fun drawWave7Layer() {
+    for (id in queryEntities("key")) {
+        val bob = sin(id.dataFloat("bob", 0.0)) * 5.0
+        drawCircle(entityX(id), entityY(id) + bob, 13.0, Palette.accent, 9)
+        drawText(entityX(id) - 6.0, entityY(id) + bob + 6.0, "K", 17.0,
+            Palette.background, 10)
+    }
+    for (id in queryEntities("cache")) {
+        val opened = id.dataInt("opened", 0) == 1
+        drawRect(entityX(id) - 22.0, entityY(id) - 18.0, 44.0, 36.0,
+            if (opened) { "#3a2f57" } else { Palette.accent }, 9)
+        drawText(entityX(id) - 12.0, entityY(id) + 7.0,
+            if (opened) { "OPEN" } else { "LOCK" }, 12.0,
+            Palette.background, 10)
+    }
+    for (id in queryEntities("portal")) {
+        val pulse = 0.75 + 0.25 * sin(timeSeconds() * 4.0)
+        drawCircle(entityX(id), entityY(id), 30.0 * pulse, "#335affd2", 8)
+        drawCircle(entityX(id), entityY(id), 17.0 * pulse, "#665affd2", 9)
+    }
+    for (id in queryEntities("saw")) {
+        drawCircle(entityX(id), entityY(id), 19.0, Palette.danger, 9)
+        drawCircle(entityX(id), entityY(id), 8.0, Palette.text, 10)
+    }
+    if (dashTime > 0.0) {
+        drawCircle(entityX(playerId), entityY(playerId), 30.0,
+            "#336ee7ff", 11)
+    }
+}
+
+fun drawWave7Hud() {
+    drawText(880.0, 76.0,
+        tr("Coins ", "Monedas ") + toString(coins) +
+            tr("  (B shop)", "  (B tienda)"),
+        17.0, Palette.accent, 21)
+    if (roomMutator != 0) {
+        drawText(880.0, 102.0, mutatorName(), 16.0, Palette.danger, 21)
+    }
+    if (keyHeld == 1) {
+        drawText(880.0, 128.0, tr("KEY HELD", "LLAVE EN MANO"), 16.0,
+            Palette.good, 21)
+    }
+    val dashFraction = 1.0 - dashCd / 1.15
+    drawBar(32.0, 132.0, 120.0, 7.0, dashFraction, Palette.player,
+        "#2a2340", 21)
+}
+
+scene shop {
+    enter {
+        playSound("menu-open", 0.6, 1.12)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("b") || keyPressed("enter")) {
+            scenePop()
+            playSound("resume", 0.6, 1.1)
+            return
+        }
+        for (kind in 1 until 7) {
+            if (keyPressed(toString(kind))) { buyUpgrade(kind) }
+        }
+    }
+    draw {
+        drawBackground()
+        drawEntitiesLayer()
+        drawRect(0.0, 0.0, viewWidth, viewHeight, "#aa000000", 40)
+        drawRect(290.0, 110.0, 700.0, 500.0, Palette.panel, 41)
+        drawText(430.0, 176.0, tr("STAR SHOP", "TIENDA ESTELAR"), 40.0,
+            Palette.accent, 42)
+        drawText(430.0, 214.0,
+            tr("Coins: ", "Monedas: ") + toString(coins) +
+                tr("   1-6 buy · ESC/B back", "   1-6 comprar · ESC/B volver"),
+            19.0, Palette.text, 42)
+        for (kind in 1 until 7) {
+            val y = 244.0 + (kind - 1) * 62.0
+            drawText(360.0, y,
+                toString(kind) + ". " + upgradeName(kind) + "  " +
+                    tr("rank ", "rango ") + toString(upgradeRank(kind)) +
+                    "/5",
+                21.0, Palette.text, 42)
+            drawText(360.0, y + 28.0, upgradeDescription(kind), 16.0,
+                Palette.muted, 42)
+            val price = if (upgradeRank(kind) >= 5) {
+                tr("MAX", "MAX")
+            } else {
+                toString(upgradePrice(kind)) + "c"
+            }
+            drawText(880.0, y, price, 21.0, Palette.accent, 42)
+            for (pip in 0 until 5) {
+                val color = if (pip < upgradeRank(kind)) {
+                    Palette.accent
+                } else {
+                    "#3a2f57"
+                }
+                drawCircle(880.0 + pip * 24.0, y + 26.0, 8.0, color, 42)
+            }
+        }
+    }
+}
+
+scene codex {
+    enter {
+        playSound("menu-open", 0.6, 0.98)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("c") || keyPressed("enter")) {
+            scenePop()
+        }
+    }
+    draw {
+        drawBackground()
+        drawRect(190.0, 60.0, 900.0, 610.0, Palette.panel, 10)
+        drawText(470.0, 124.0, tr("CODEX", "CODICE"), 42.0, Palette.accent, 11)
+        for (index in 0 until 8) {
+            val kind = when (index) {
+                0 -> "WALKER"
+                1 -> "FLYER"
+                2 -> "SPITTER"
+                3 -> "BRUTE"
+                4 -> "DASHER"
+                5 -> "SPLITTER"
+                6 -> "SNIPER"
+                else -> "WARDEN"
+            }
+            val y = 176.0 + index * 42.0
+            drawText(280.0, y, kind, 19.0, Palette.text, 11)
+            drawText(470.0, y, foeCodexLine(kind), 17.0, Palette.muted, 11)
+        }
+        drawText(280.0, 536.0,
+            tr("SHIFT dash · B shop · key opens the star cache",
+                "SHIFT dash · B tienda · la llave abre el cofre"),
+            18.0, Palette.good, 11)
+        drawText(280.0, 572.0,
+            tr("Portals pair the corners. Saws patrol platforms.",
+                "Los portales unen las esquinas. Sierras patrullan plataformas."),
+            18.0, Palette.muted, 11)
+        drawText(280.0, 604.0,
+            tr("Warden kills draft a relic (1/2/3). Elites from room 6.",
+                "Matar al Guardian elige reliquia (1/2/3). Elites desde la sala 6."),
+            18.0, Palette.accent, 11)
+        drawText(280.0, 636.0,
+            tr("Cursed 7th rooms: fast foes, double coins. Y = daily.",
+                "Salas malditas cada 7: rapidos, monedas dobles. Y = diario."),
+            18.0, Palette.danger, 11)
+        drawText(280.0, 664.0, tr("ESC/C — back", "ESC/C — volver"), 17.0,
+            Palette.muted, 11)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1237,7 +2253,11 @@ scene menu {
         cameraSet(viewWidth / 2.0, viewHeight / 2.0, 1.0)
     }
     tick {
-        if (keyPressed("enter") || keyPressed("space")) { startGame() }
+        if (keyPressed("enter") || keyPressed("space")) {
+            dailyMode = 0
+            startGame()
+        }
+        if (keyPressed("y")) { startDaily() }
         if (keyPressed("l")) {
             language = if (language == 1) { 0 } else { 1 }
             emitEvent("language", language)
@@ -1249,6 +2269,10 @@ scene menu {
         if (keyPressed("f")) {
             reducedFlash = if (reducedFlash == 1) { 0 } else { 1 }
             emitEvent("reduced-flash", reducedFlash)
+        }
+        if (keyPressed("c")) {
+            scenePush("codex")
+            sceneEnter("codex")
         }
     }
     draw {
@@ -1265,7 +2289,7 @@ scene menu {
                 "Flechas/A,D mover · ESPACIO saltar · F disparar"),
             20.0, Palette.text, 10)
         drawText(400.0, 440.0,
-            tr("L language · F reduced flash · M mute",
+            tr("L language · F reduced flash · M mute · Y daily",
                 "L idioma · F destellos · M silencio"),
             19.0, Palette.muted, 10)
         if (bestRoom > 0) {
@@ -1273,7 +2297,7 @@ scene menu {
                 toString(bestRoom) + "   " + tr("Best score ", "Mejor puntaje ") +
                 toString(bestScore), 21.0, Palette.accent, 10)
         }
-        drawText(430.0, 580.0, toString(achievementsUnlocked) + "/8 " +
+        drawText(430.0, 580.0, toString(achievementsUnlocked) + "/17 " +
             tr("achievements", "logros"), 19.0, Palette.muted, 10)
     }
 }
@@ -1290,7 +2314,14 @@ scene game {
             sceneEnter("pause")
             return
         }
+        if (keyPressed("b")) {
+            scenePush("shop")
+            sceneEnter("shop")
+            return
+        }
+        updateRelicDraftKeys()
         updatePlayer(dt)
+        updateWave7(dt)
         updateFoes(dt)
         updateProjectiles(dt)
         updatePickups(dt)
@@ -1374,7 +2405,7 @@ scene gameover {
 
 // Entry points the Kotlin shell calls.
 fun boot() {
-    saveSetVersion(2)
+    saveSetVersion(4)
     sceneGo("menu")
     sceneEnter("menu")
 }
@@ -1394,5 +2425,17 @@ fun summary(): String {
         " enemies=" + toString(entityCount("enemy")) +
         " hp=" + toString(int(health)) +
         " door=" + toString(doorOpen) +
-        " combo=" + toString(combo)
+        " combo=" + toString(combo) +
+        " mutator=" + toString(roomMutator) +
+        " coins=" + toString(coins) +
+        " key=" + toString(keyHeld) +
+        " caches=" + toString(cachesOpened) +
+        " portals=" + toString(portalsUsed) +
+        " upgrades=" + toString(upgradesBought) +
+        " relics=" + toString(totalRelics()) +
+        " elites=" + toString(elitesSlain) +
+        " cursed=" + toString(isCursedRoom()) +
+        " daily=" + toString(dailyMode) +
+        " ghost=" + toString(ghostRoom) +
+        " ghostBeaten=" + toString(ghostBeatenRooms)
 }
