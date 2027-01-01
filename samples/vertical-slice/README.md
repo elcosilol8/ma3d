@@ -18,3 +18,19 @@ flow at the command/model layer (no GUI), scripted input.
 while keeping the original host contract (`speed`/`tickPickup`/`hud`/
 `emitPickup`). `SliceTutorial` loads the real file and drives it
 headlessly with a deterministic autopilot.
+
+## Wave 7 — boss waves, shop, dash, codex
+
+Chapter 6-8 of the tutorial script: a boss every fourth wave with
+three phases and slime adds, a gold shop during play (1 heal,
+2 potion, 3 swift boots, Q drink), SHIFT dash with cooldown, a
+dasher enemy kind, the quest chain extended to a boss quest,
+achievements, and a codex scene (C) that reads the same tuning data
+the game simulates. Save v3 migrates v2/v1. The original host
+contract is unchanged. Tests: `SliceWave7Test`.
+
+The summary line now reports achievements (`achievements=n/4`)
+alongside bosses and gold, so headless runs show meta-progression
+without opening the codex.
+
+Wave-7 tests: `SliceShieldTest` covers the shield charm.
