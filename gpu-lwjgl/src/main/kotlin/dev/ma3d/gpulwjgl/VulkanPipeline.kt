@@ -645,7 +645,9 @@ public data class VulkanGraphicsPipelineConfig(
     public val dynamicRendering: Boolean = false,
 ) {
     init {
-        require(colorFormats.isNotEmpty()) { "pipeline needs at least one color format" }
+        require(colorFormats.isNotEmpty() || depthFormat != null) {
+            "pipeline needs a color format or a depth format (depth-only)"
+        }
         require(sampleCount in setOf(1, 2, 4, 8, 16, 32, 64)) { "unsupported sample count $sampleCount" }
         if (depthStencil.depthTest) {
             require(depthFormat != null) { "depth test enabled but no depth format declared" }
@@ -973,20 +975,31 @@ public object VulkanPipelines {
         width: Int,
         height: Int,
     ) {
+        setViewportRect(commandBuffer, 0, 0, width, height)
+    }
+
+    /** Viewport+scissor at an offset (shadow atlas cascade rects). */
+    public fun setViewportRect(
+        commandBuffer: VkCommandBuffer,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+    ) {
         require(width > 0 && height > 0) { "viewport extent must be positive" }
         MemoryStack.stackPush().use { stack ->
             val viewport =
                 VkViewport
                     .calloc(1, stack)
-                    .x(0f)
-                    .y(0f)
+                    .x(x.toFloat())
+                    .y(y.toFloat())
                     .width(width.toFloat())
                     .height(height.toFloat())
                     .minDepth(0f)
                     .maxDepth(1f)
             VK10.vkCmdSetViewport(commandBuffer, 0, viewport)
             val scissor = VkRect2D.calloc(1, stack)
-            scissor.offset().x(0).y(0)
+            scissor.offset().x(x).y(y)
             scissor.extent().width(width).height(height)
             VK10.vkCmdSetScissor(commandBuffer, 0, scissor)
         }
@@ -1005,27 +1018,38 @@ public object VulkanPipelines {
         height: Int,
         clearColor: FloatArray,
         clearDepth: Float = 1f,
+        depthStoreOp: Int = VK10.VK_ATTACHMENT_STORE_OP_DONT_CARE,
     ) {
         require(clearColor.size == 4) { "clearColor must be RGBA" }
         MemoryStack.stackPush().use { stack ->
+            // colorView == VK_NULL_HANDLE means depth-only rendering
+            // (shadow cascades): no color attachments at all.
             val colorAttachment =
-                VkRenderingAttachmentInfo
-                    .calloc(1, stack)
-                    .sType(VK13.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO)
-                    .imageView(colorView)
-                    .imageLayout(VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-                    .loadOp(VK10.VK_ATTACHMENT_LOAD_OP_CLEAR)
-                    .storeOp(VK10.VK_ATTACHMENT_STORE_OP_STORE)
-            colorAttachment.clearValue().color().float32(0, clearColor[0])
-            colorAttachment.clearValue().color().float32(1, clearColor[1])
-            colorAttachment.clearValue().color().float32(2, clearColor[2])
-            colorAttachment.clearValue().color().float32(3, clearColor[3])
+                if (colorView == VK10.VK_NULL_HANDLE) {
+                    null
+                } else {
+                    VkRenderingAttachmentInfo
+                        .calloc(1, stack)
+                        .sType(VK13.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO)
+                        .imageView(colorView)
+                        .imageLayout(VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                        .loadOp(VK10.VK_ATTACHMENT_LOAD_OP_CLEAR)
+                        .storeOp(VK10.VK_ATTACHMENT_STORE_OP_STORE)
+                        .also { attachment ->
+                            attachment.clearValue().color().float32(0, clearColor[0])
+                            attachment.clearValue().color().float32(1, clearColor[1])
+                            attachment.clearValue().color().float32(2, clearColor[2])
+                            attachment.clearValue().color().float32(3, clearColor[3])
+                        }
+                }
             val renderingInfo =
                 VkRenderingInfo
                     .calloc(stack)
                     .sType(VK13.VK_STRUCTURE_TYPE_RENDERING_INFO)
                     .layerCount(1)
-                    .pColorAttachments(colorAttachment)
+            if (colorAttachment != null) {
+                renderingInfo.pColorAttachments(colorAttachment)
+            }
             renderingInfo
                 .renderArea()
                 .offset()

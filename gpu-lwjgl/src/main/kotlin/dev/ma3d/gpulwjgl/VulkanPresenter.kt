@@ -6,7 +6,6 @@ import org.lwjgl.glfw.GLFWVulkan
 import org.lwjgl.glfw.GLFWWindowCloseCallback
 import org.lwjgl.system.MemoryStack
 import org.lwjgl.system.MemoryUtil
-import org.lwjgl.vulkan.KHRSwapchain
 import org.lwjgl.vulkan.VK10
 import org.lwjgl.vulkan.VkCommandBuffer
 import org.lwjgl.vulkan.VkInstance
@@ -369,6 +368,20 @@ public class VulkanPresenter private constructor(
     public val dynamicRendering: Boolean
         get() = backend.features.dynamicRendering
 
+    /**
+     * Frame graph compiled for the current swapchain extent. The
+     * dynamic-rendering path records its barriers through
+     * [VulkanFrameGraphExecutor]; the render-pass path lets the render
+     * pass perform attachment transitions (graph still describes the
+     * frame and drives the budget estimate).
+     */
+    public var frameGraph: CompiledGraph? = null
+        private set
+
+    /** Barriers recorded through the graph executor last frame. */
+    public var lastGraphBarriersRecorded: Int = 0
+        private set
+
     private fun buildSwapchainResources() {
         val current = swapchain ?: error("swapchain not created")
         val depth = VulkanImages.createDepthTarget(backend, current.width, current.height, "present-depth")
@@ -413,6 +426,8 @@ public class VulkanPresenter private constructor(
                 )
         }
         renderFinishedSemaphores = current.images.map { backend.createSemaphore() }
+        frameGraph =
+            VulkanFrameGraphExecutor.presenterGraph(current.width, current.height)
     }
 
     private fun destroySwapchainResources() {
@@ -485,19 +500,67 @@ public class VulkanPresenter private constructor(
             frameSlot = activeSlot,
             aspect = currentSwapchain.width.toFloat() / currentSwapchain.height.toFloat(),
             encodeSrgbInShader = !currentSwapchain.negotiated.format.isSrgb,
+            viewportWidth = currentSwapchain.width,
+            viewportHeight = currentSwapchain.height,
+            shadowsEnabled = true,
         )
         backend.beginCommandBuffer(activeFrame.commandBuffer)
         val commandBuffer = activeFrame.commandBuffer
+        recordFramePass(commandBuffer, currentSwapchain, imageIndex, depth, activePipeline, activeSlot)
+        return submitAndPresent(commandBuffer, activeFrame, activeSlot, currentSwapchain, imageIndex)
+    }
+
+    /** Records shadow + opaque passes, via frame graph (dynamic) or render pass. */
+    private fun recordFramePass(
+        commandBuffer: VkCommandBuffer,
+        currentSwapchain: VulkanSwapchain,
+        imageIndex: Int,
+        depth: VulkanImage,
+        activePipeline: VulkanGraphicsPipeline,
+        activeSlot: Int,
+    ) {
+        lastGraphBarriersRecorded = 0
         if (dynamicRendering) {
-            VulkanImage.recordBarrier(
-                backend,
+            // Barriers come from the compiled frame graph: cluster SSBO
+            // upload->fragment hazard, swapchain UNDEFINED->COLOR,
+            // depth UNDEFINED->DEPTH. Depth layout tracking follows the
+            // graph through the binding callback.
+            val executor = VulkanFrameGraphExecutor(frameGraph!!)
+            val (lightHandle, indexHandle) = resources.clusterBufferHandles(activeSlot)
+            val bindings =
+                mapOf(
+                    "swapchain" to
+                        GraphBinding.Image(
+                            currentSwapchain.images[imageIndex],
+                            VK10.VK_IMAGE_ASPECT_COLOR_BIT,
+                        ),
+                    "depth" to
+                        GraphBinding.Image(depth.handle, depth.aspectMask) { layout ->
+                            depth.layout = layout
+                        },
+                    "clusterLights" to
+                        GraphBinding.Buffer(lightHandle, ClusteredPbrConfig.lightBufferBytes),
+                    "clusterIndices" to
+                        GraphBinding.Buffer(indexHandle, ClusteredPbrConfig.indexBufferBytes),
+                    "shadowAtlas" to
+                        GraphBinding.Image(
+                            resources.shadowAtlas.handle,
+                            resources.shadowAtlas.aspectMask,
+                        ) { layout -> resources.shadowAtlas.layout = layout },
+                )
+            lastGraphBarriersRecorded +=
+                executor.recordBarriersBefore(commandBuffer, "shadowCascades", bindings)
+            resources.recordShadowPass(
                 commandBuffer,
-                currentSwapchain.images[imageIndex],
-                VK10.VK_IMAGE_ASPECT_COLOR_BIT,
-                VK10.VK_IMAGE_LAYOUT_UNDEFINED,
-                VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                frameSlot = activeSlot,
+                dynamicRendering = true,
+                initialTransition = false,
+                finalTransition = false,
             )
-            depth.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            lastGraphBarriersRecorded +=
+                executor.recordBarriersBefore(commandBuffer, "clusterUpload", bindings)
+            lastGraphBarriersRecorded +=
+                executor.recordBarriersBefore(commandBuffer, "opaquePbr", bindings)
             VulkanPipelines.beginDynamicRendering(
                 commandBuffer,
                 currentSwapchain.imageViews[imageIndex],
@@ -507,6 +570,11 @@ public class VulkanPresenter private constructor(
                 clearColorArray(),
             )
         } else {
+            resources.recordShadowPass(
+                commandBuffer,
+                frameSlot = activeSlot,
+                dynamicRendering = false,
+            )
             depth.layout = VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
             renderPass!!.begin(
                 commandBuffer,
@@ -521,20 +589,34 @@ public class VulkanPresenter private constructor(
         resources.recordDraws(commandBuffer, activePipeline, activeSlot)
         if (dynamicRendering) {
             VulkanPipelines.endDynamicRendering(commandBuffer)
-            VulkanImage.recordBarrier(
-                backend,
-                commandBuffer,
-                currentSwapchain.images[imageIndex],
-                VK10.VK_IMAGE_ASPECT_COLOR_BIT,
-                VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            )
+            val executor = VulkanFrameGraphExecutor(frameGraph!!)
+            lastGraphBarriersRecorded +=
+                executor.recordBarriersBefore(
+                    commandBuffer,
+                    "present",
+                    mapOf(
+                        "swapchain" to
+                            GraphBinding.Image(
+                                currentSwapchain.images[imageIndex],
+                                VK10.VK_IMAGE_ASPECT_COLOR_BIT,
+                            ),
+                    ),
+                )
             // Depth returns to UNDEFINED for the next frame's clear.
             depth.layout = VK10.VK_IMAGE_LAYOUT_UNDEFINED
         } else {
             renderPass!!.end(commandBuffer)
             depth.layout = VK10.VK_IMAGE_LAYOUT_UNDEFINED
         }
+    }
+
+    private fun submitAndPresent(
+        commandBuffer: VkCommandBuffer,
+        activeFrame: FrameSync,
+        activeSlot: Int,
+        currentSwapchain: VulkanSwapchain,
+        imageIndex: Int,
+    ): PresentOutcome {
         backend.endCommandBuffer(commandBuffer)
         backend.submit(
             commandBuffer = commandBuffer,
