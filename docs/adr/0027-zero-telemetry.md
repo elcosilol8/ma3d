@@ -18,3 +18,7 @@ the game's own code — not an engine feature phoning home.
 - Any existing consent-based telemetry model from early phases is
   removed or reduced to local-only diagnostics; nothing network-bound
   is added to Studio/toolchain/runtime for analytics.
+- Executed in wave 5 (ADR-0042): the `telemetry` module, its
+  settings entry and its Maven description are deleted. Local
+  diagnostics remain: `ma3d doctor`, structured check diagnostics,
+  the LSP `--log-file` and AOT export reports.
