@@ -44,6 +44,8 @@ internal object RotlangCommands {
             "  docs [query]                search the stdlib catalog",
             "  pkg check <rot.toml>        validate a package manifest",
             "  pkg resolve <rot.toml> <registry-dir>  resolve and print a lockfile",
+            "  export <file.rot> [options]  AOT export to a native library (see ma3d help export)",
+            "  lsp [--stdio]       Rotlang language server over stdio (see ma3d help lsp)",
         )
 
     private fun registry(): HostRegistry = HostRegistry().also { RotlangStdlib.registerAll(it) }
@@ -81,6 +83,8 @@ internal object RotlangCommands {
             "examples" -> examples(args.drop(1))
             "docs" -> docs(args.drop(1))
             "pkg" -> pkg(args.drop(1), workingDir)
+            "export" -> ExportCommand.export(args.drop(1), workingDir, json = false)
+            "lsp" -> LspCommand.run(args.drop(1), workingDir, stdin)
             "help", "--help" -> CliResult(0, usage())
             else -> CliResult(2, listOf("unknown rot command: ${args[0]}") + usage())
         }
