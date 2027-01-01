@@ -594,46 +594,62 @@ public object FormatSniff {
         UNKNOWN,
     }
 
-    public fun sniff(bytes: ByteArray): Format {
-        fun startsWith(vararg expected: Int): Boolean {
-            if (bytes.size < expected.size) return false
-            for (i in expected.indices) {
-                if ((bytes[i].toInt() and 0xFF) != expected[i]) return false
-            }
-            return true
+    public fun sniff(bytes: ByteArray): Format = sniffImage(bytes) ?: sniffAudio(bytes) ?: sniffArchiveOrFont(bytes) ?: sniffText(bytes)
+
+    private fun startsWith(
+        bytes: ByteArray,
+        vararg expected: Int,
+    ): Boolean {
+        if (bytes.size < expected.size) return false
+        for (i in expected.indices) {
+            if ((bytes[i].toInt() and 0xFF) != expected[i]) return false
+        }
+        return true
+    }
+
+    private fun asciiAt(
+        bytes: ByteArray,
+        offset: Int,
+        text: String,
+    ): Boolean {
+        if (bytes.size < offset + text.length) return false
+        for (i in text.indices) {
+            if (bytes[offset + i] != text[i].code.toByte()) return false
+        }
+        return true
+    }
+
+    private fun sniffImage(bytes: ByteArray): Format? =
+        when {
+            startsWith(bytes, 0x89, 0x50, 0x4E, 0x47) -> Format.PNG
+            startsWith(bytes, 0xFF, 0xD8, 0xFF) -> Format.JPEG
+            asciiAt(bytes, 0, "GIF8") -> Format.GIF
+            asciiAt(bytes, 0, "BM") -> Format.BMP
+            asciiAt(bytes, 0, "RIFF") && asciiAt(bytes, 8, "WEBP") -> Format.WEBP
+            else -> null
         }
 
-        fun asciiAt(
-            offset: Int,
-            text: String,
-        ): Boolean {
-            if (bytes.size < offset + text.length) return false
-            for (i in text.indices) {
-                if (bytes[offset + i] != text[i].code.toByte()) return false
-            }
-            return true
+    private fun sniffAudio(bytes: ByteArray): Format? =
+        when {
+            asciiAt(bytes, 0, "RIFF") && asciiAt(bytes, 8, "WAVE") -> Format.WAV
+            asciiAt(bytes, 0, "OggS") -> Format.OGG
+            asciiAt(bytes, 0, "ID3") || startsWith(bytes, 0xFF, 0xFB) -> Format.MP3
+            asciiAt(bytes, 0, "fLaC") -> Format.FLAC
+            else -> null
         }
-        return when {
-            startsWith(0x89, 0x50, 0x4E, 0x47) -> Format.PNG
-            startsWith(0xFF, 0xD8, 0xFF) -> Format.JPEG
-            asciiAt(0, "GIF8") -> Format.GIF
-            asciiAt(0, "BM") -> Format.BMP
-            asciiAt(0, "RIFF") && asciiAt(8, "WEBP") -> Format.WEBP
-            asciiAt(0, "RIFF") && asciiAt(8, "WAVE") -> Format.WAV
-            asciiAt(0, "OggS") -> Format.OGG
-            asciiAt(0, "ID3") || startsWith(0xFF, 0xFB) -> Format.MP3
-            asciiAt(0, "fLaC") -> Format.FLAC
-            startsWith(0x50, 0x4B, 0x03, 0x04) -> Format.ZIP
-            startsWith(0x1F, 0x8B) -> Format.GZIP
-            asciiAt(0, "glTF") -> Format.GLB
-            startsWith(0x00, 0x01, 0x00, 0x00) || asciiAt(0, "true") -> Format.TTF
-            asciiAt(0, "OTTO") -> Format.OTF
-            asciiAt(0, "wOFF") -> Format.WOFF
-            asciiAt(0, "wOF2") -> Format.WOFF2
-            asciiAt(0, "%PDF") -> Format.PDF
-            else -> sniffText(bytes)
+
+    private fun sniffArchiveOrFont(bytes: ByteArray): Format? =
+        when {
+            startsWith(bytes, 0x50, 0x4B, 0x03, 0x04) -> Format.ZIP
+            startsWith(bytes, 0x1F, 0x8B) -> Format.GZIP
+            asciiAt(bytes, 0, "glTF") -> Format.GLB
+            startsWith(bytes, 0x00, 0x01, 0x00, 0x00) || asciiAt(bytes, 0, "true") -> Format.TTF
+            asciiAt(bytes, 0, "OTTO") -> Format.OTF
+            asciiAt(bytes, 0, "wOFF") -> Format.WOFF
+            asciiAt(bytes, 0, "wOF2") -> Format.WOFF2
+            asciiAt(bytes, 0, "%PDF") -> Format.PDF
+            else -> null
         }
-    }
 
     private fun sniffText(bytes: ByteArray): Format {
         val sample = bytes.copyOf(minOf(bytes.size, 512))
