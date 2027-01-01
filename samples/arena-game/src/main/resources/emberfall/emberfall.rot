@@ -16,8 +16,17 @@
 //           I interact
 //   P or ESC pause, ENTER start/confirm, M mute, H help from the menu.
 //   T talents, C codex, B bounty board (at the Elder), R/Y/O elixirs,
+//   V gear/factions/journal, N salvage weakest satchel piece,
 //   1-3 shop, 4-6 craft elixirs, 7-9 socket runes, 0 sell a shard
 //   (all trading happens near Elder Maren). S settings from the menu.
+//
+// Wave 7 migrated the legacy Kotlin edition's unique systems into this
+// file — difficulty director + threat model, procedural dungeon wings,
+// item database + satchel, save v4 — and deleted that edition, so this
+// script is the only Emberfall. Factions, night mutators, elite affixes
+// and the party journal (V) came with the migration. Determinism is
+// preserved (same seed + inputs => same hash); hash *values* changed
+// deliberately because the new systems are part of the simulation.
 //
 // Hot reload: `val` tuning below takes the new value on reload while every
 // `var` global (run state) and every host entity is preserved, so a designer
@@ -94,6 +103,7 @@ enum class Foe(val hp: Float, val damage: Float, val speed: Float, val xp: Int,
     HEXER(66.0, 12.0, 88.0, 38, 16, "hexer", 30.0, 6.0),
     BOMBER(40.0, 26.0, 152.0, 24, 8, "bomber", 26.0, 0.0),
     WARDEN(230.0, 18.0, 58.0, 84, 46, "warden", 52.0, 70.0),
+    REVENANT(140.0, 118.0, 44, 66, 38, "revenant", 34.0, 10.0),
     EMBERLORD(1150.0, 32.0, 88.0, 420, 260, "emberlord", 78.0, 48.0);
 
     fun isBoss(): Bool = this == Foe.EMBERLORD
@@ -147,6 +157,7 @@ object Palette {
     val gold: String = "#ffd700"
     val poison: String = "#8aff5a"
     val frost: String = "#aee9ff"
+    val good: String = "#5aff8a"
 }
 
 archetype hero { hp = 150.0; speed = 235.0; sprite = "hero"; size = 30.0 }
@@ -343,6 +354,119 @@ var highContrastHud = 0
 var shakeScale = 1.0
 var migratedFromVersion = 0
 
+
+// Wave-7 systems state: the legacy Kotlin edition's unique systems,
+// migrated into Rotlang (the Kotlin edition is deleted; this file is the
+// only Emberfall). What came over: the difficulty director + threat model
+// (legacy DifficultyDirector), procedural dungeon wings with room roles
+// (legacy EmberfallMap), the item database + inventory (legacy
+// ItemDatabase/Inventory), save migration discipline (legacy
+// EmberfallSave, now v4), and the render/HUD threat readout (legacy
+// EmberfallRender) as a director stress bar. New on top: factions,
+// night mutators, elite affixes and a party journal.
+//
+// Director: stress is an EMA of party performance. It rises while the
+// heroes take damage or fall, decays while they kill cleanly, and drives
+// the night spawn budget plus mercy/pressure events. Phase: 0 calm,
+// 1 build, 2 peak, 3 relax (the legacy director's four-beat cycle).
+var directorStress = 0.35
+var directorPhase = 0
+var directorPhaseTimer = 0.0
+var directorEvents = 0
+var directorMercies = 0
+var directorPressures = 0
+var directorKillsWindow = 0
+var directorHurtWindow = 0.0
+var directorWindowTimer = 0.0
+var lastKillsSeen = 0
+var lastQuestsSeen = 0
+var lastBountiesSeen = 0
+var lastShrineSeen = 0
+
+// Procedural wing: one of six seeded layouts layered over the hand-laid
+// dungeon (extra cover, torches, chests, traps, lava). Doorways and the
+// quest route stay clear by construction, so every wing is reachable —
+// the legacy map generator's reachability invariant, kept.
+var wingIndex = 0
+var wingChests = 0
+var wingTraps = 0
+var wingTorches = 0
+
+// Gear: party inventory of named pieces with rarity + one affix each.
+// Slots: 1 weapon, 2 armor, 3 trinket. Equipped ids are gear-table
+// indexes (0 = empty); the satchel holds up to twelve unequipped pieces
+// as parallel id/affix lists in fixed globals (save/rollback friendly).
+var gearWeapon = 0
+var gearArmor = 0
+var gearTrinket = 0
+var gearWeaponAffix = 0
+var gearArmorAffix = 0
+var gearTrinketAffix = 0
+var satchel1 = 0
+var satchel2 = 0
+var satchel3 = 0
+var satchel4 = 0
+var satchel5 = 0
+var satchel6 = 0
+var satchel7 = 0
+var satchel8 = 0
+var satchel9 = 0
+var satchel10 = 0
+var satchel11 = 0
+var satchel12 = 0
+var satchelAffix1 = 0
+var satchelAffix2 = 0
+var satchelAffix3 = 0
+var satchelAffix4 = 0
+var satchelAffix5 = 0
+var satchelAffix6 = 0
+var satchelAffix7 = 0
+var satchelAffix8 = 0
+var satchelAffix9 = 0
+var satchelAffix10 = 0
+var satchelAffix11 = 0
+var satchelAffix12 = 0
+var gearFound = 0
+var gearEquipped = 0
+var gearSalvaged = 0
+var gearSold = 0
+var bestGearRarity = 0
+
+// Factions: reputation 0..100 with the village (Elder Maren), the Shrine
+// Wardens and the Ash Court. Ranks unlock discounts, blessings and
+// dialogue; the Ash Court only respects kills, which is its own comment.
+var repVillage = 10
+var repWardens = 0
+var repAshCourt = 0
+var factionBlessings = 0
+
+// Night mutators: from night 2, each night rolls one rule that bends
+// foe stats or rewards. 0 none, 1 glass dark, 2 swift dark, 3 ember
+// storm, 4 rich dark, 5 iron dark, 6 hungry dark.
+var mutator = 0
+var mutatorsSeen = 0
+
+// Elite affixes: champion foes from night 2. 1 vampiric, 2 thorned,
+// 3 swift, 4 shielded, 5 volatile. Counters feed achievements/journal.
+var elitesSlain = 0
+var elitesSpawned = 0
+var volatileGuard = 0
+
+// Journal: lore entries unlock as the party does things; the inventory
+// scene (V) shows gear, factions, director and journal in one place.
+var journalUnlocked = 1
+var journalPage = 0
+var inventoryTab = 0
+
+// Wave-7 achievements (meta, like the wave-6 set).
+var achDirectorSurvivor = 0
+var achGearMaster = 0
+var achEliteHunter = 0
+var achFactionFriend = 0
+var achWingWalker = 0
+var achMutatorMaster = 0
+var nightsSurvivedTotal = 0
+
 // ---------------------------------------------------------------------------
 // Small helpers. Entity ids read like objects in gameplay code.
 // ---------------------------------------------------------------------------
@@ -432,11 +556,12 @@ fun damageMultiplier(): Float {
 }
 
 fun swordDamage(): Float =
-    (19.0 + (swordTier - 1) * 6.0 + (heroLevel - 1) * 2.2) * damageMultiplier()
+    (19.0 + (swordTier - 1) * 6.0 + (heroLevel - 1) * 2.2 +
+        gearDamageBonus()) * damageMultiplier()
 
 fun armorPoints(): Float =
     6.0 + (armorTier - 1) * 9.0 + (heroLevel - 1) * 1.5 +
-        tWardSkin * 4.0 + runeStone * 3.0
+        tWardSkin * 4.0 + runeStone * 3.0 + gearArmorBonus()
 
 fun boltDamage(distance: Float): Float {
     val base = (26.0 + (heroLevel - 1) * 3.0 + (swordTier - 1) * 2.0) *
@@ -460,7 +585,7 @@ fun heroSpeedNow(): Float {
     var speed = heroSpeed * (1.0 + tFlowBoots * 0.06)
     if (swiftTimer > 0.0) { speed = speed * 1.2 }
     if (weather == 3) { speed = speed * 1.05 }
-    return speed
+    return speed + gearSpeedBonus()
 }
 
 fun dashCooldownNow(): Float {
@@ -469,7 +594,7 @@ fun dashCooldownNow(): Float {
     return max(0.35, cooldown)
 }
 
-fun critChanceNow(): Float = critChance + tFlowEcho * 0.02
+fun critChanceNow(): Float = critChance + tFlowEcho * 0.02 + gearCritBonus()
 
 fun comboWindowNow(): Float = comboWindowSeconds + tFlowEcho * 0.25
 
@@ -586,6 +711,8 @@ fun buildDungeon() {
     shrineId = spawnEntity("shrine", 640.0, 400.0, 64.0, 64.0)
     setSprite(shrineId, "shrine-dim")
     setTag(shrineId, "shrine")
+    // Wave-7 procedural wing layered over the hand-laid rooms.
+    buildWingFeatures()
 }
 
 fun spawnHero(player: Int, at: Vec2): Int {
@@ -639,10 +766,12 @@ fun spawnPointY(index: Int): Float = when (index % 10) {
 fun foeLevel(): Int = 1 + (night - 1) + int(heroLevel / 3)
 
 fun foeHealth(foe: Foe, level: Int): Float =
-    foe.hp * (1.0 + (level - 1) * 0.22) * difficulty
+    foe.hp * (1.0 + (level - 1) * 0.22) * difficulty *
+        mutatorHealthMultiplier() * actHealthMultiplier()
 
 fun foeDamage(foe: Foe, level: Int): Float =
-    foe.damage * (1.0 + (level - 1) * 0.13) * difficulty
+    foe.damage * (1.0 + (level - 1) * 0.13) * difficulty *
+        mutatorDamageMultiplier() * actDamageMultiplier()
 
 fun spawnFoe(foe: Foe, at: Vec2): Int {
     val level = foeLevel()
@@ -653,7 +782,7 @@ fun spawnFoe(foe: Foe, at: Vec2): Int {
     setEntityData(id, "kind", foe.name)
     setEntityData(id, "level", level)
     setEntityData(id, "damage", foeDamage(foe, level))
-    setEntityData(id, "speed", foe.speed)
+    setEntityData(id, "speed", foe.speed * mutatorSpeedMultiplier())
     setEntityData(id, "armor", foe.armor)
     setEntityData(id, "xp", foe.xp)
     setEntityData(id, "gold", foe.gold)
@@ -676,6 +805,10 @@ fun spawnFoe(foe: Foe, at: Vec2): Int {
     setEntityData(id, "fuse", -1.0)
     setEntityData(id, "hexCd", rngRange(0.6, 1.6, "ai"))
     setEntityData(id, "hexed", 0.0)
+    setEntityData(id, "phaseTimer", 2.2)
+    setEntityData(id, "phased", 0)
+    applyEliteRoll(id, foe)
+    applyAshTouched(id, foe)
     if (foe.isBoss()) { bossId = id }
     return id
 }
@@ -683,6 +816,7 @@ fun spawnFoe(foe: Foe, at: Vec2): Int {
 fun kindForNight(): Foe {
     val roll = rngFloat("spawn")
     return when {
+        act >= 2 && roll < 0.10 -> Foe.REVENANT
         night >= 4 && roll < 0.07 -> Foe.WARDEN
         night >= 3 && roll < 0.15 -> Foe.HEXER
         night >= 3 && roll < 0.27 -> Foe.BRUTE
@@ -705,6 +839,7 @@ fun spawnFoeByName(kind: String, x: Float, y: Float): Int {
         "HEXER" -> Foe.HEXER
         "BOMBER" -> Foe.BOMBER
         "WARDEN" -> Foe.WARDEN
+        "REVENANT" -> Foe.REVENANT
         "EMBERLORD" -> Foe.EMBERLORD
         else -> Foe.HUSK
     }
@@ -723,6 +858,7 @@ fun foeDisplayName(kind: String): String = when (kind) {
     "HEXER" -> tr("Hexer", "Hechicero")
     "BOMBER" -> tr("Bomber", "Bombardero")
     "WARDEN" -> tr("Ember Warden", "Guardian de brasas")
+    "REVENANT" -> tr("Revenant", "Aparecido")
     "EMBERLORD" -> tr("Emberlord", "Senor de las brasas")
     else -> kind
 }
@@ -836,7 +972,7 @@ fun burst(at: Vec2, count: Int, sprite: String, speed: Float) {
 
 fun dropLoot(foeKind: String, at: Vec2) {
     // Shards drive quest 0, so they drop generously until it is turned in.
-    val shardChance = if (questIndex == 0 && questState == 1) { 0.55 } else { 0.16 }
+    val shardChance = if (questIndex == 0 && questState == 1) { 0.55 } else if (mutator == 5) { 0.30 } else { 0.16 }
     if (rngChance(shardChance, "loot")) {
         dropPickup("shard", at, 1)
         return
@@ -919,6 +1055,7 @@ fun elderGreeting(): String = when {
     questIndex == 3 && questState == 0 ->
         "The Emberlord waits beyond the door. End the long night."
     questIndex == 3 -> "He fears the moment you revive each other. Use it."
+    questIndex >= 4 -> factionDialogue()
     else -> "Dawn, at last. The village will remember your names."
 }
 
@@ -958,6 +1095,10 @@ fun turnInQuest() {
 }
 
 fun talkToElder(player: Int) {
+    if (questIndex >= 4 && questState != 2) {
+        talkElderTopic()
+        return
+    }
     say("Elder Maren", elderGreeting())
     playSound("elder-talk", 0.7, rngRange(0.95, 1.05, "audio"))
     if (questState == 2) {
@@ -970,7 +1111,7 @@ fun talkToElder(player: Int) {
 // The Elder's prices breathe: later nights and repeat purchases push
 // them up, so gold keeps its value across a long run.
 fun shopPriceMultiplier(): Float =
-    1.0 + (night - 1) * 0.07 + shopPurchases * 0.015
+    (1.0 + (night - 1) * 0.07 + shopPurchases * 0.015) * factionDiscount()
 
 fun priced(base: Int): Int = int(base * shopPriceMultiplier() + 0.5)
 
@@ -1170,6 +1311,12 @@ fun applyStatus(id: Int, status: String, seconds: Float) {
 
 fun damageFoe(id: Int, rawAmount: Float, sourcePlayer: Int, canCrit: Bool) {
     if (!id.isAlive()) { return }
+    if (id.dataInt("phased", 0) == 1) {
+        floatText(id.pos(), tr("PHASED", "DESVANECIDO"), Palette.frost)
+        burst(id.pos(), 3, "frost-particle", 90.0)
+        playSound("phase-miss", 0.45, 1.3)
+        return
+    }
     var amount = rawAmount
     var crit = 0
     if (canCrit && rngChance(critChanceNow(), "combat")) {
@@ -1206,6 +1353,7 @@ fun damageFoe(id: Int, rawAmount: Float, sourcePlayer: Int, canCrit: Bool) {
     amount = amount * armorMitigation(armor, 60.0)
     val remaining = damageEntity(id, amount)
     damageDealt += amount
+    eliteThorns(id, amount, sourcePlayer, canCrit)
     setEntityData(id, "alerted", 1)
     setEntityData(id, "ai", "chase")
     if (crit == 1) {
@@ -1224,6 +1372,8 @@ fun damageFoe(id: Int, rawAmount: Float, sourcePlayer: Int, canCrit: Bool) {
 }
 
 fun killFoe(id: Int, sourcePlayer: Int) {
+    val eliteAffix = id.dataInt("elite", 0)
+    val ash = id.dataInt("ash", 0)
     val kind = id.dataText("kind")
     val at = id.pos()
     val xp = id.dataInt("xp", 10)
@@ -1231,8 +1381,8 @@ fun killFoe(id: Int, sourcePlayer: Int) {
     val wasBoss = hasTag(id, "boss")
     despawnEntity(id)
     kills += 1
-    gold += foeGold
-    goldEarnedTotal += foeGold
+    gold += foeGold + titleGoldBonus()
+    goldEarnedTotal += foeGold + titleGoldBonus()
     if (kind == "HEXER") { hexersSlain += 1 }
     advanceBounty(1, kind, 1)
     emitEvent("kill", kills)
@@ -1252,6 +1402,8 @@ fun killFoe(id: Int, sourcePlayer: Int) {
     } else {
         dropLoot(kind, at)
     }
+    onFoeKilledWave7(kind, at, eliteAffix, wasBoss)
+    onFoeKilledAct2(kind, at, eliteAffix, wasBoss, ash)
 }
 
 fun hurtHero(player: Int, rawAmount: Float) {
@@ -1282,6 +1434,7 @@ fun hurtHero(player: Int, rawAmount: Float) {
     }
     val remaining = damageEntity(id, amount)
     damageTaken += amount
+    directorOnHeroHurt(amount)
     if (player == 1) {
         invuln1 = 0.45
         hurtFlash1 = 0.3
@@ -1580,8 +1733,12 @@ fun tryInteract(player: Int) {
     if (entityDistance(id, shrineId) <= interactRange + 30.0) {
         if (questIndex == 2 && questState == 1) {
             say("Shrine", "Hold interact together. Two flames, one prayer.")
+        } else if (shrineCleansed == 1 && night >= 2 &&
+            trialState == 0 && trialCooldown <= 0.0) {
+            startShrineTrial()
         } else if (shrineCleansed == 1) {
             healEntity(id, 20.0)
+            wardenBlessing(player)
             floatText(id.pos(), "BLESSED", Palette.shrine)
             playSound("shrine-blessing", 0.8, 1.15)
         } else {
@@ -1963,6 +2120,34 @@ fun updateFoeCombat(id: Int, kind: String, target: Int, targetPlayer: Int,
             }
         }
     }
+    if (kind == "REVENANT") {
+        // Revenants cycle solid/phased every ~2.2s and blink behind
+        // their target when they phase in. Hit them while solid.
+        var phaseTimer = id.dataFloat("phaseTimer", 2.2) - dt
+        if (phaseTimer <= 0.0) {
+            phaseTimer = 2.2
+            val phased = if (id.dataInt("phased", 0) == 1) { 0 } else { 1 }
+            setEntityData(id, "phased", phased)
+            if (phased == 0) {
+                val behind = directionTo(id.pos(), target.pos())
+                setPosition(id,
+                    clampToWorld(target.pos().x + behind.x * 70.0, worldWidth),
+                    clampToWorld(target.pos().y + behind.y * 70.0, worldHeight))
+                burst(id.pos(), 14, "frost-particle", 170.0)
+                playSound("revenant-blink", 0.7, 0.9)
+                floatText(id.pos(), tr("REVENANT!", "APARECIDO!"),
+                    Palette.frost)
+            } else {
+                burst(id.pos(), 10, "ash-particle", 130.0)
+                playSound("revenant-phase", 0.6, 1.2)
+            }
+        }
+        setEntityData(id, "phaseTimer", phaseTimer)
+        if (id.dataInt("phased", 0) == 1) {
+            setFoeVelocityToward(id, target.pos(), 0.55)
+            return
+        }
+    }
     if (kind == "BOMBER") {
         // Bombers sprint at the nearest hero and light their fuse in
         // contact range. The blast hurts everyone, foes included, so a
@@ -2161,7 +2346,8 @@ fun updateBoss(id: Int, target: Int, targetPlayer: Int, distance: Float, dt: Flo
 // ---------------------------------------------------------------------------
 
 fun nightBudget(): Int =
-    int(waveBudget(night * 1.0, 5.0, 2.5, 3.0, 5.0, 22.0))
+    int(waveBudget(night * 1.0, 5.0, 2.5, 3.0, 5.0, 22.0) *
+        directorBudgetMultiplier())
 
 fun updateNights(dt: Float) {
     if (questIndex >= 3) { return }
@@ -2173,6 +2359,7 @@ fun updateNights(dt: Float) {
         spawnQueue += nightBudget()
         phoenixReady = 1
         rollWeather()
+        onNightFallsWave7()
         if (bountyState == 0) { generateBounty() }
         banner("Night " + toString(night) + " falls")
         say("Elder Maren", "They come again. Hold the court, together.")
@@ -2321,7 +2508,10 @@ fun updateContactDamage() {
             if (!heroDowned(player) &&
                 entityDistance(foe, heroId(player)) < enemyContactRange * 0.8) {
                 val hexMult = if (foe.dataFloat("hexed", 0.0) > 0.0) { 1.3 } else { 1.0 }
-                hurtHero(player, foe.dataFloat("damage", 10.0) * 0.35 * hexMult)
+                val dealt = foe.dataFloat("damage", 10.0) * 0.35 * hexMult *
+                    courtDreadMultiplier()
+                hurtHero(player, dealt)
+                eliteOnHeroHurt(foe, dealt)
             }
         }
     }
@@ -2355,7 +2545,7 @@ fun defeat() {
 }
 
 fun saveGame(): String {
-    saveSetVersion(3)
+    saveSetVersion(5)
     saveSet("gold", gold)
     saveSet("shards", shards)
     saveSet("kills", kills)
@@ -2418,6 +2608,73 @@ fun saveGame(): String {
     saveSet("reducedFlash", reducedFlash)
     saveSet("highContrastHud", highContrastHud)
     saveSet("shakeScale", shakeScale)
+    // Wave-7 state (v4): gear, satchel, factions, journal, director
+    // meta and elite/mutator counters. Older saves lack these keys and
+    // load with defaults — the legacy EmberfallSave migration rule.
+    saveSet("gearWeapon", gearWeapon)
+    saveSet("gearArmor", gearArmor)
+    saveSet("gearTrinket", gearTrinket)
+    saveSet("gearWeaponAffix", gearWeaponAffix)
+    saveSet("gearArmorAffix", gearArmorAffix)
+    saveSet("gearTrinketAffix", gearTrinketAffix)
+    saveSet("satchel1", satchel1)
+    saveSet("satchel2", satchel2)
+    saveSet("satchel3", satchel3)
+    saveSet("satchel4", satchel4)
+    saveSet("satchel5", satchel5)
+    saveSet("satchel6", satchel6)
+    saveSet("satchel7", satchel7)
+    saveSet("satchel8", satchel8)
+    saveSet("satchel9", satchel9)
+    saveSet("satchel10", satchel10)
+    saveSet("satchel11", satchel11)
+    saveSet("satchel12", satchel12)
+    saveSet("satchelAffix1", satchelAffix1)
+    saveSet("satchelAffix2", satchelAffix2)
+    saveSet("satchelAffix3", satchelAffix3)
+    saveSet("satchelAffix4", satchelAffix4)
+    saveSet("satchelAffix5", satchelAffix5)
+    saveSet("satchelAffix6", satchelAffix6)
+    saveSet("satchelAffix7", satchelAffix7)
+    saveSet("satchelAffix8", satchelAffix8)
+    saveSet("satchelAffix9", satchelAffix9)
+    saveSet("satchelAffix10", satchelAffix10)
+    saveSet("satchelAffix11", satchelAffix11)
+    saveSet("satchelAffix12", satchelAffix12)
+    saveSet("gearFound", gearFound)
+    saveSet("gearSalvaged", gearSalvaged)
+    saveSet("bestGearRarity", bestGearRarity)
+    saveSet("repVillage", repVillage)
+    saveSet("repWardens", repWardens)
+    saveSet("repAshCourt", repAshCourt)
+    saveSet("factionBlessings", factionBlessings)
+    saveSet("journalUnlocked", journalUnlocked)
+    saveSet("elitesSlain", elitesSlain)
+    saveSet("mutatorsSeen", mutatorsSeen)
+    saveSet("nightsSurvivedTotal", nightsSurvivedTotal)
+    saveSet("achDirectorSurvivor", achDirectorSurvivor)
+    saveSet("achGearMaster", achGearMaster)
+    saveSet("achEliteHunter", achEliteHunter)
+    saveSet("achFactionFriend", achFactionFriend)
+    saveSet("achWingWalker", achWingWalker)
+    saveSet("achMutatorMaster", achMutatorMaster)
+    // Wave-7 Act 2 state (v5): act/NG+, relics, companion, caravan
+    // meta and transmutations. Older saves load as Act 1 parties.
+    saveSet("act", act)
+    saveSet("ngPlus", ngPlus)
+    saveSet("relicsFound", relicsFound)
+    saveSet("relicQuestState", relicQuestState)
+    saveSet("ashTouchedSlain", ashTouchedSlain)
+    saveSet("ultUsed", ultUsed)
+    saveSet("companionLevel", companionLevel)
+    saveSet("companionXp", companionXp)
+    saveSet("caravansHelped", caravansHelped)
+    saveSet("transmutations", transmutations)
+    saveSet("achAct2", achAct2)
+    saveSet("achRelicHunter", achRelicHunter)
+    saveSet("achUltimate", achUltimate)
+    saveSet("achCompanionBond", achCompanionBond)
+    saveSet("achCaravanFriend", achCaravanFriend)
     persistSet("bestNight", bestNight)
     persistSet("victories", victories)
     return saveExport()
@@ -2428,8 +2685,8 @@ fun loadGame(text: String): Bool {
     // Migration: v1 predates co-op tiers, v2 predates talents/crafting/
     // bounties/achievements/settings. Every new key has a default below,
     // so old saves load as a fresh-but-progressed party instead of failing.
-    migratedFromVersion = if (saveHas("tEmberEdge")) { 3 } else if (saveHas("questState")) { 2 } else { 1 }
-    if (migratedFromVersion < 3) {
+    migratedFromVersion = if (saveHas("act")) { 5 } else if (saveHas("gearWeapon")) { 4 } else if (saveHas("tEmberEdge")) { 3 } else if (saveHas("questState")) { 2 } else { 1 }
+    if (migratedFromVersion < 4) {
         emitEvent("save-migrated", migratedFromVersion)
     }
     gold = int(saveGet("gold", 0))
@@ -2492,6 +2749,68 @@ fun loadGame(text: String): Bool {
     reducedFlash = int(saveGet("reducedFlash", 0))
     highContrastHud = int(saveGet("highContrastHud", 0))
     shakeScale = float(saveGet("shakeScale", 1.0))
+    gearWeapon = int(saveGet("gearWeapon", 0))
+    gearArmor = int(saveGet("gearArmor", 0))
+    gearTrinket = int(saveGet("gearTrinket", 0))
+    gearWeaponAffix = int(saveGet("gearWeaponAffix", 0))
+    gearArmorAffix = int(saveGet("gearArmorAffix", 0))
+    gearTrinketAffix = int(saveGet("gearTrinketAffix", 0))
+    satchel1 = int(saveGet("satchel1", 0))
+    satchel2 = int(saveGet("satchel2", 0))
+    satchel3 = int(saveGet("satchel3", 0))
+    satchel4 = int(saveGet("satchel4", 0))
+    satchel5 = int(saveGet("satchel5", 0))
+    satchel6 = int(saveGet("satchel6", 0))
+    satchel7 = int(saveGet("satchel7", 0))
+    satchel8 = int(saveGet("satchel8", 0))
+    satchel9 = int(saveGet("satchel9", 0))
+    satchel10 = int(saveGet("satchel10", 0))
+    satchel11 = int(saveGet("satchel11", 0))
+    satchel12 = int(saveGet("satchel12", 0))
+    satchelAffix1 = int(saveGet("satchelAffix1", 0))
+    satchelAffix2 = int(saveGet("satchelAffix2", 0))
+    satchelAffix3 = int(saveGet("satchelAffix3", 0))
+    satchelAffix4 = int(saveGet("satchelAffix4", 0))
+    satchelAffix5 = int(saveGet("satchelAffix5", 0))
+    satchelAffix6 = int(saveGet("satchelAffix6", 0))
+    satchelAffix7 = int(saveGet("satchelAffix7", 0))
+    satchelAffix8 = int(saveGet("satchelAffix8", 0))
+    satchelAffix9 = int(saveGet("satchelAffix9", 0))
+    satchelAffix10 = int(saveGet("satchelAffix10", 0))
+    satchelAffix11 = int(saveGet("satchelAffix11", 0))
+    satchelAffix12 = int(saveGet("satchelAffix12", 0))
+    gearFound = int(saveGet("gearFound", 0))
+    gearSalvaged = int(saveGet("gearSalvaged", 0))
+    bestGearRarity = int(saveGet("bestGearRarity", 0))
+    repVillage = int(saveGet("repVillage", 10))
+    repWardens = int(saveGet("repWardens", 0))
+    repAshCourt = int(saveGet("repAshCourt", 0))
+    factionBlessings = int(saveGet("factionBlessings", 0))
+    journalUnlocked = int(saveGet("journalUnlocked", 1))
+    elitesSlain = int(saveGet("elitesSlain", 0))
+    mutatorsSeen = int(saveGet("mutatorsSeen", 0))
+    nightsSurvivedTotal = int(saveGet("nightsSurvivedTotal", 0))
+    achDirectorSurvivor = int(saveGet("achDirectorSurvivor", 0))
+    achGearMaster = int(saveGet("achGearMaster", 0))
+    achEliteHunter = int(saveGet("achEliteHunter", 0))
+    achFactionFriend = int(saveGet("achFactionFriend", 0))
+    achWingWalker = int(saveGet("achWingWalker", 0))
+    achMutatorMaster = int(saveGet("achMutatorMaster", 0))
+    act = int(saveGet("act", 1))
+    ngPlus = int(saveGet("ngPlus", 0))
+    relicsFound = int(saveGet("relicsFound", 0))
+    relicQuestState = int(saveGet("relicQuestState", 0))
+    ashTouchedSlain = int(saveGet("ashTouchedSlain", 0))
+    ultUsed = int(saveGet("ultUsed", 0))
+    companionLevel = int(saveGet("companionLevel", 1))
+    companionXp = int(saveGet("companionXp", 0))
+    caravansHelped = int(saveGet("caravansHelped", 0))
+    transmutations = int(saveGet("transmutations", 0))
+    achAct2 = int(saveGet("achAct2", 0))
+    achRelicHunter = int(saveGet("achRelicHunter", 0))
+    achUltimate = int(saveGet("achUltimate", 0))
+    achCompanionBond = int(saveGet("achCompanionBond", 0))
+    achCaravanFriend = int(saveGet("achCaravanFriend", 0))
     shield1 = aegisCapacity()
     shield2 = aegisCapacity()
     setMasterVolume(masterVolumeSetting)
@@ -2575,6 +2894,40 @@ fun resetRunState() {
     bountyTarget = 0
     bountyProgress = 0
     bountyState = 0
+    gearWeapon = 0
+    gearArmor = 0
+    gearTrinket = 0
+    gearWeaponAffix = 0
+    gearArmorAffix = 0
+    gearTrinketAffix = 0
+    satchel1 = 0
+    satchel2 = 0
+    satchel3 = 0
+    satchel4 = 0
+    satchel5 = 0
+    satchel6 = 0
+    satchel7 = 0
+    satchel8 = 0
+    satchel9 = 0
+    satchel10 = 0
+    satchel11 = 0
+    satchel12 = 0
+    satchelAffix1 = 0
+    satchelAffix2 = 0
+    satchelAffix3 = 0
+    satchelAffix4 = 0
+    satchelAffix5 = 0
+    satchelAffix6 = 0
+    satchelAffix7 = 0
+    satchelAffix8 = 0
+    satchelAffix9 = 0
+    satchelAffix10 = 0
+    satchelAffix11 = 0
+    satchelAffix12 = 0
+    directorStress = 0.35
+    directorPhase = 0
+    directorPhaseTimer = 0.0
+    mutator = 0
     weather = 0
     weatherTimer = 0.0
     meteorTimer = 0.0
@@ -2596,6 +2949,7 @@ fun startGame() {
     populateDungeon()
     spawnCompanion()
     generateBounty()
+    startWave7Run()
     sceneGo("game")
     sceneEnter("game")
     say("Elder Maren", "You came. Both of you. The ember remembers.")
@@ -2806,10 +3160,11 @@ fun drawHud() {
     drawRevivePrompt()
     drawBountyTracker()
     drawBuffBar()
+    drawWave7Hud()
     val gear = "Sword tier " + toString(swordTier) + "   Armor tier " +
         toString(armorTier) + "   Kills " + toString(kills)
     drawText(14.0, 782.0, gear, 15.0, Palette.muted, 21)
-    drawText(760.0, 782.0, "P pause  T talents  B bounty  1-9/0 Elder", 15.0,
+    drawText(760.0, 782.0, "P pause  T talents  V gear  B bounty  1-9/0 Elder", 15.0,
         Palette.muted, 21)
 }
 
@@ -2988,7 +3343,18 @@ fun generateBounty() {
     bountyKind = roll
     bountyProgress = 0
     bountyState = 1
-    bountyFoe = when (rngInt(7, "bounty")) {
+    // Act II contracts hunt the deep: revenants and wardens join
+    // the pool (same single bounty-stream draw as Act I).
+    val foePick = rngInt(7, "bounty")
+    bountyFoe = if (act >= 2) when (foePick) {
+        0 -> "REVENANT"
+        1 -> "WARDEN"
+        2 -> "HEXER"
+        3 -> "BRUTE"
+        4 -> "BOMBER"
+        5 -> "STALKER"
+        else -> "REVENANT"
+    } else when (foePick) {
         0 -> "HUSK"
         1 -> "WISP"
         2 -> "STALKER"
@@ -3054,12 +3420,27 @@ fun bountyBoard() {
 // --- Achievements ------------------------------------------------------------
 
 fun partyTitle(): String = when {
+    achievementsUnlocked >= 24 -> tr("Eternal Dawn", "Alba eterna")
+    achievementsUnlocked >= 18 -> tr("Relic Bearers", "Portadores de reliquias")
     achievementsUnlocked >= 12 -> tr("Dawnbringers", "Portadores del alba")
     achievementsUnlocked >= 8 -> tr("Ember Wardens", "Guardianes de brasas")
     achievementsUnlocked >= 5 -> tr("Night Walkers", "Caminantes nocturnos")
     achievementsUnlocked >= 2 -> tr("Shard Seekers", "Buscadores de fragmentos")
     else -> tr("Two Little Flames", "Dos llamitas")
 }
+
+// Titles are not just names: the village pays famous parties better.
+// +1 gold per kill at 8 achievements, +2 at 18 (kill gold only, so
+// shop/bounty math and Act 1 balance stay readable).
+fun titleGoldBonus(): Int = when {
+    achievementsUnlocked >= 18 -> 2
+    achievementsUnlocked >= 8 -> 1
+    else -> 0
+}
+
+fun titleLine(): String =
+    partyTitle() + tr(" · kill gold +", " · oro por muerte +") +
+        toString(titleGoldBonus())
 
 fun unlockAchievement(flag: Int, name: String): Int {
     if (flag == 1) { return 1 }
@@ -3138,7 +3519,18 @@ fun achievementLine(index: Int): String = when (index) {
     11 -> tr("Ashes, Rising — phoenix revive", "Cenizas — resurreccion fenix")
     12 -> tr("Shieldbreaker — break a Warden", "Rompeescudos — rompe un Guardian")
     13 -> tr("Hexbreaker — slay 3 hexers", "Rompehechizos — caza 3 hechiceros")
-    else -> tr("Talent Master — 10 ranks", "Maestro de talentos — 10 rangos")
+    14 -> tr("Talent Master — 10 ranks", "Maestro de talentos — 10 rangos")
+    15 -> tr("Peak Survivor — director events", "Sobreviviente del pico")
+    16 -> tr("Gear Master — relic gear", "Maestro de equipo")
+    17 -> tr("Elite Hunter — slay elites", "Cazador de elites")
+    18 -> tr("Faction Friend — earn a rank", "Amigo de facciones")
+    19 -> tr("Wing Walker — enter a wing", "Caminante de alas")
+    20 -> tr("Mutator Master — survive mutators", "Maestro de mutadores")
+    21 -> tr("Into the Deep — open Act II", "Hacia la profundidad — Acto II")
+    22 -> tr("Relic Hunter — four relics", "Cazador de reliquias — cuatro")
+    23 -> tr("Two Flames, One Nova — ultimate", "Dos llamas, una nova")
+    24 -> tr("Ember Bond — companion Lv5", "Vinculo de brasa — companero Nv5")
+    else -> tr("Lantern Friend — help a caravan", "Amigo de los faroles")
 }
 
 fun achievementDone(index: Int): Bool = when (index) {
@@ -3156,7 +3548,18 @@ fun achievementDone(index: Int): Bool = when (index) {
     11 -> achPhoenix == 1
     12 -> achWardenBreaker == 1
     13 -> achHexBreaker == 1
-    else -> achTalentMaster == 1
+    14 -> achTalentMaster == 1
+    15 -> achDirectorSurvivor == 1
+    16 -> achGearMaster == 1
+    17 -> achEliteHunter == 1
+    18 -> achFactionFriend == 1
+    19 -> achWingWalker == 1
+    20 -> achMutatorMaster == 1
+    21 -> achAct2 == 1
+    22 -> achRelicHunter == 1
+    23 -> achUltimate == 1
+    24 -> achCompanionBond == 1
+    else -> achCaravanFriend == 1
 }
 
 // --- Weather and events -------------------------------------------------------
@@ -3325,6 +3728,44 @@ fun updateGoldSprite(dt: Float) {
     }
 }
 
+// Companion stances (M): Follow hovers at the midpoint and zaps;
+// Guard anchors where it stands and zaps harder/farther (hold a
+// doorway); Fetch doubles the pickup vacuum and never zaps (loot
+// runs). One key, three jobs for the third party member.
+
+var companionStance = 0
+var companionAnchorX = 640.0
+var companionAnchorY = 340.0
+
+fun companionStanceName(): String = when (companionStance) {
+    1 -> tr("Guard", "Guardia")
+    2 -> tr("Fetch", "Busca")
+    else -> tr("Follow", "Sigue")
+}
+
+fun cycleCompanionStance() {
+    companionStance = (companionStance + 1) % 3
+    if (companionStance == 1 && companionId > 0) {
+        companionAnchorX = entityX(companionId)
+        companionAnchorY = entityY(companionId)
+    }
+    banner(tr("Sprite: ", "Espiritu: ") + companionStanceName())
+    playSound("stance", 0.7, 1.0 + companionStance * 0.15)
+    emitEvent("companion-stance", companionStance)
+    unlockJournalEntry(27)
+}
+
+fun companionVacuumRadius(): Float =
+    if (companionStance == 2) { 260.0 } else { 130.0 }
+
+fun companionZapDamage(): Float {
+    val base = 7.0 + heroLevel * 1.6
+    return if (companionStance == 1) { base * 1.8 } else { base }
+}
+
+fun companionZapRange(): Float =
+    if (companionStance == 1) { 460.0 } else { 330.0 }
+
 // --- Companion -----------------------------------------------------------------
 
 fun spawnCompanion() {
@@ -3339,8 +3780,12 @@ fun spawnCompanion() {
 // for modest damage. It cannot die; it is made of the same ember.
 fun updateCompanion(dt: Float) {
     if (companionId <= 0 || !entityAlive(companionId)) { return }
-    val mid = Vec2((entityX(hero1Id) + entityX(hero2Id)) / 2.0,
-        (entityY(hero1Id) + entityY(hero2Id)) / 2.0 - 54.0)
+    val mid = if (companionStance == 1) {
+        Vec2(companionAnchorX, companionAnchorY)
+    } else {
+        Vec2((entityX(hero1Id) + entityX(hero2Id)) / 2.0,
+            (entityY(hero1Id) + entityY(hero2Id)) / 2.0 - 54.0)
+    }
     val toMid = mid - companionId.pos()
     val distance = toMid.magnitude()
     if (distance > 8.0) {
@@ -3354,7 +3799,7 @@ fun updateCompanion(dt: Float) {
     // Pickup vacuum: anything close drifts to the sprite and is banked
     // for hero 1 (party resources are shared anyway).
     for (id in queryEntities("pickup")) {
-        if (entityDistance(companionId, id) < 130.0 &&
+        if (entityDistance(companionId, id) < companionVacuumRadius() &&
             entityDistance(companionId, id) > 30.0) {
             val direction = directionTo(id.pos(), companionId.pos())
             setVelocity(id, direction.x * 200.0, direction.y * 200.0)
@@ -3369,10 +3814,10 @@ fun updateCompanion(dt: Float) {
         }
     }
     companionZapTimer -= dt
-    if (companionZapTimer <= 0.0) {
+    if (companionZapTimer <= 0.0 && companionStance != 2) {
         companionZapTimer = 2.6
         var nearest = -1
-        var nearestDistance = 330.0
+        var nearestDistance = companionZapRange()
         for (foe in queryEntities("enemy")) {
             val foeDistance = entityDistance(companionId, foe)
             if (foeDistance < nearestDistance) {
@@ -3382,7 +3827,7 @@ fun updateCompanion(dt: Float) {
         }
         if (nearest > 0) {
             companionZaps += 1
-            damageFoe(nearest, 7.0 + heroLevel * 1.6, 1, false)
+            damageFoe(nearest, companionZapDamage(), 1, false)
             burst(nearest.pos(), 7, "ember-particle", 130.0)
             playSound("sprite-zap", 0.5, 1.45)
             emitEvent("companion-zap", companionZaps)
@@ -3493,6 +3938,7 @@ fun drawBuffBar() {
 
 // One update entry for every wave-6 system, called from the game scene.
 fun updateWave6Systems(dt: Float) {
+    updateWave7Systems(dt)
     updateBuffsAndShields(dt)
     updateWeather(dt)
     updateEventDirector(dt)
@@ -3503,6 +3949,2273 @@ fun updateWave6Systems(dt: Float) {
         checkAchievements()
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Wave-7 systems: the legacy Kotlin edition, migrated. The director,
+// procedural wings, item database/inventory, factions, night mutators,
+// elite affixes and the party journal all live here now; the Kotlin
+// edition that used to own them is gone, so there is one Emberfall.
+// ---------------------------------------------------------------------------
+
+// --- Difficulty director (legacy DifficultyDirector + threatOf) ------------
+//
+// The legacy game fed a DifficultyDirector with hero performance and let
+// it scale spawn budgets; threatOf(damage, proximity, health) ranked
+// targets. Both ideas live here as script: stress is an exponential
+// moving average over 8-second windows (damage taken and downs push it
+// up, clean kills pull it down), the phase machine cycles
+// calm -> build -> peak -> relax, and the night budget plus mercy /
+// pressure events read the result. Deterministic: no wall clock, only
+// dt and counters the rollback snapshot already carries.
+
+fun directorPhaseName(): String = when (directorPhase) {
+    0 -> tr("Calm", "Calma")
+    1 -> tr("Build", "Tension")
+    2 -> tr("Peak", "Pico")
+    else -> tr("Relax", "Respiro")
+}
+
+// Legacy threatOf, kept with its original weights: a foe that has hurt
+// the party, stands close, and is still healthy is the real threat.
+fun threatOf(damageDealtByFoe: Float, proximity: Float, healthFraction: Float): Float {
+    val proximityTerm = clamp(1.0 - proximity / 520.0, 0.0, 1.0)
+    return damageDealtByFoe * 0.6 + proximityTerm * 34.0 + healthFraction * 18.0
+}
+
+fun directorBudgetMultiplier(): Float {
+    val phaseTerm = when (directorPhase) {
+        0 -> 0.8
+        1 -> 1.0
+        2 -> 1.3
+        else -> 0.55
+    }
+    // A stressed party gets a thinner night; a cruising party gets fed.
+    val stressTerm = 1.25 - directorStress * 0.7
+    return clamp(phaseTerm * stressTerm, 0.45, 1.6)
+}
+
+fun directorOnHeroHurt(amount: Float) {
+    directorHurtWindow += amount
+}
+
+fun directorAdvancePhase() {
+    directorPhase = (directorPhase + 1) % 4
+    directorPhaseTimer = 0.0
+    emitEvent("director-phase", directorPhase)
+    when (directorPhase) {
+        2 -> {
+            // Peak: the dark leans in. A pressure pack, if the party is
+            // cruising; nothing extra if they are already bleeding.
+            if (directorStress < 0.45 && questIndex < 3) {
+                directorPressures += 1
+                directorEvents += 1
+                banner(tr("The dark leans in — hold together!",
+                    "La oscuridad aprieta — mantenganse juntos!"))
+                playSound("director-pressure", 0.85, 0.8)
+                for (i in 0 until 3) {
+                    val index = rngInt(10, "director")
+                    val foe = spawnFoe(kindForNight(),
+                        Vec2(spawnPointX(index), spawnPointY(index)))
+                    setEntityData(foe, "ai", "chase")
+                    setEntityData(foe, "alerted", 1)
+                }
+                emitEvent("director-pressure", directorPressures)
+            }
+        }
+        3 -> {
+            // Relax: the legacy director's mercy beat. A stressed party
+            // gets supplies; a healthy party just gets breathing room.
+            if (directorStress > 0.55) {
+                directorMercies += 1
+                directorEvents += 1
+                banner(tr("A lull — the ember provides",
+                    "Una tregua — la brasa provee"))
+                playSound("director-mercy", 0.8, 1.15)
+                dropPickup("heart", hero1Id.pos() + Vec2(0.0, -56.0), 1)
+                dropPickup("mana", hero2Id.pos() + Vec2(0.0, -56.0), 1)
+                if (potions < 2) { dropPickup("potion", elderId.pos(), 1) }
+                emitEvent("director-mercy", directorMercies)
+            }
+        }
+        else -> {
+            // Calm and build are quiet beats; the HUD bar tells the story.
+        }
+    }
+}
+
+fun updateDirector(dt: Float) {
+    directorPhaseTimer += dt
+    directorWindowTimer += dt
+    // Phase lengths: calm breathes, peak is short and sharp.
+    val phaseLength = when (directorPhase) {
+        0 -> 34.0
+        1 -> 42.0
+        2 -> 26.0
+        else -> 30.0
+    }
+    if (directorPhaseTimer >= phaseLength && questIndex < 3) {
+        directorAdvancePhase()
+    }
+    if (directorWindowTimer >= 8.0) {
+        directorWindowTimer = 0.0
+        val killsNow = kills - lastKillsSeen
+        lastKillsSeen = kills
+        var sample = 0.30
+        sample += clamp(directorHurtWindow / 220.0, 0.0, 0.55)
+        sample -= clamp(killsNow * 0.045, 0.0, 0.30)
+        if (downed1 == 1 || downed2 == 1) { sample += 0.30 }
+        val healthTerm = (hero1Id.healthFraction() + hero2Id.healthFraction()) / 2.0
+        sample += (1.0 - healthTerm) * 0.22
+        directorStress = clamp(directorStress * 0.62 + sample * 0.38, 0.0, 1.0)
+        directorHurtWindow = 0.0
+        directorKillsWindow = killsNow
+        emitEvent("director-stress", int(directorStress * 100.0))
+    }
+}
+
+// The most threatening foe alive, by the legacy threat model. The HUD
+// marks it so co-op focus fire has a shared target language.
+fun mostThreateningFoe(): Int {
+    var best = -1
+    var bestThreat = 0.0
+    for (foe in queryEntities("enemy")) {
+        if (!entityAlive(foe)) { continue }
+        val dealt = foe.dataFloat("damageDealt", 0.0)
+        val proximity = min(entityDistance(foe, hero1Id),
+            entityDistance(foe, hero2Id))
+        val threat = threatOf(dealt, proximity, foe.healthFraction())
+        if (threat > bestThreat) {
+            bestThreat = threat
+            best = foe
+        }
+    }
+    return best
+}
+
+// --- Procedural wings (legacy EmberfallMap) ---------------------------------
+//
+// The legacy generator built seeded rooms with roles (spawn, elder,
+// shrine, boss, treasure, normal) and proved every room reachable. The
+// Rotlang dungeon is hand-laid, so the migration keeps the invariant and
+// the roles but seeds a *wing*: a layout variant layered over the court
+// that never blocks a doorway or the quest route. Six wings, chosen
+// from the seeded "wing" stream at run start, so replays and co-op
+// peers build the same dungeon from the same seed.
+
+fun wingName(): String = when (wingIndex) {
+    0 -> tr("Ashen Gallery", "Galeria de ceniza")
+    1 -> tr("Flooded Crypt", "Cripta inundada")
+    2 -> tr("Ember Foundry", "Fundicion de brasas")
+    3 -> tr("Thorn Cloister", "Claustro de espinas")
+    4 -> tr("Mirror Vault", "Boveda espejo")
+    else -> tr("Warden's Approach", "Camino del guardian")
+}
+
+fun wingRoleName(): String = when (wingIndex) {
+    0 -> tr("treasure wing", "ala del tesoro")
+    1 -> tr("hazard wing", "ala de peligros")
+    2 -> tr("forge wing", "ala de la forja")
+    3 -> tr("trap wing", "ala de trampas")
+    4 -> tr("shrine wing", "ala del santuario")
+    else -> tr("boss wing", "ala del jefe")
+}
+
+fun buildWingFeatures() {
+    wingIndex = rngInt(6, "wing")
+    wingChests = 0
+    wingTraps = 0
+    wingTorches = 0
+    when (wingIndex) {
+        0 -> {
+            // Ashen Gallery: extra treasure in the galleries, light cover.
+            chest(250.0, 90.0, "gold")
+            chest(1030.0, 710.0, "shard")
+            wingChests = 2
+            wall(470.0, 300.0, 36.0, 36.0)
+            wall(810.0, 500.0, 36.0, 36.0)
+            torch(250.0, 200.0)
+            torch(1030.0, 600.0)
+            wingTorches = 2
+        }
+        1 -> {
+            // Flooded Crypt: lava reads as floodwater here; slow lanes.
+            lavaPool(250.0, 400.0, 120.0, 40.0)
+            lavaPool(1030.0, 400.0, 120.0, 40.0)
+            trap(640.0, 400.0, 0.9)
+            wingTraps = 1
+            torch(180.0, 300.0)
+            torch(1100.0, 500.0)
+            wingTorches = 2
+        }
+        2 -> {
+            // Ember Foundry: forge cover in the court, a sword chest.
+            wall(640.0, 250.0, 90.0, 26.0)
+            wall(640.0, 550.0, 90.0, 26.0)
+            chest(640.0, 400.0, "sword")
+            wingChests = 1
+            trap(520.0, 400.0, 0.4)
+            trap(760.0, 400.0, 1.8)
+            wingTraps = 2
+            torch(560.0, 250.0)
+            torch(720.0, 550.0)
+            wingTorches = 2
+        }
+        3 -> {
+            // Thorn Cloister: traps guard every shortcut, armor waits.
+            trap(360.0, 400.0, 0.2)
+            trap(920.0, 250.0, 1.1)
+            trap(920.0, 550.0, 2.0)
+            trap(180.0, 400.0, 1.5)
+            wingTraps = 4
+            chest(110.0, 670.0, "armor")
+            wingChests = 1
+            torch(360.0, 300.0)
+            torch(920.0, 500.0)
+            wingTorches = 2
+        }
+        4 -> {
+            // Mirror Vault: symmetric pillars, shrine offerings.
+            wall(470.0, 250.0, 36.0, 90.0)
+            wall(810.0, 250.0, 36.0, 90.0)
+            wall(470.0, 550.0, 36.0, 90.0)
+            wall(810.0, 550.0, 36.0, 90.0)
+            chest(640.0, 180.0, "potion")
+            chest(640.0, 620.0, "potion")
+            wingChests = 2
+            torch(640.0, 300.0)
+            torch(640.0, 500.0)
+            wingTorches = 2
+        }
+        else -> {
+            // Warden's Approach: the vault is fortified, the court open.
+            wall(1030.0, 250.0, 26.0, 140.0)
+            wall(1030.0, 550.0, 26.0, 140.0)
+            trap(1100.0, 400.0, 0.6)
+            wingTraps = 1
+            chest(1170.0, 400.0, "gold")
+            wingChests = 1
+            torch(1030.0, 400.0)
+            torch(250.0, 400.0)
+            wingTorches = 2
+        }
+    }
+    emitEvent("wing", wingIndex)
+}
+
+// --- Night mutators ----------------------------------------------------------
+//
+// One rule per night from night 2, rolled from the seeded stream. The
+// mutator bends foe stats or rewards through the same foeHealth /
+// foeDamage / dropLoot paths everything else uses — no parallel math.
+
+fun mutatorName(): String = when (mutator) {
+    1 -> tr("Glass Dark", "Oscuridad de cristal")
+    2 -> tr("Swift Dark", "Oscuridad veloz")
+    3 -> tr("Ember Storm", "Tormenta de brasas")
+    4 -> tr("Rich Dark", "Oscuridad rica")
+    5 -> tr("Iron Dark", "Oscuridad de hierro")
+    6 -> tr("Hungry Dark", "Oscuridad hambrienta")
+    else -> tr("Quiet Night", "Noche tranquila")
+}
+
+fun mutatorDescription(): String = when (mutator) {
+    1 -> tr("Foes are fragile but hit far harder",
+        "Enemigos fragiles que golpean mucho mas fuerte")
+    2 -> tr("Everything in the dark moves faster",
+        "Todo en la oscuridad se mueve mas rapido")
+    3 -> tr("Ember rain burns foes and heroes alike",
+        "La lluvia de brasas quema a todos")
+    4 -> tr("The fallen carry twice the gold",
+        "Los caidos llevan el doble de oro")
+    5 -> tr("Foes are armored; shards drop more often",
+        "Enemigos blindados; caen mas fragmentos")
+    6 -> tr("Foes heal when they wound a hero",
+        "Los enemigos se curan al herir a un heroe")
+    else -> tr("No mutator tonight", "Sin mutador esta noche")
+}
+
+fun mutatorHealthMultiplier(): Float = when (mutator) {
+    1 -> 0.58
+    5 -> 1.45
+    else -> 1.0
+}
+
+fun mutatorDamageMultiplier(): Float = when (mutator) {
+    1 -> 1.38
+    6 -> 1.12
+    else -> 1.0
+}
+
+fun mutatorSpeedMultiplier(): Float = if (mutator == 2) { 1.3 } else { 1.0 }
+
+fun rollMutator() {
+    if (night < 2) {
+        mutator = 0
+        return
+    }
+    mutator = rngInt(6, "mutator") + 1
+    mutatorsSeen += 1
+    banner(tr("Night ", "Noche ") + toString(night) + " — " + mutatorName())
+    say("Elder Maren", mutatorDescription())
+    playSound("mutator", 0.85, 0.9)
+    emitEvent("mutator", mutator)
+}
+
+fun onNightFallsWave7() {
+    nightsSurvivedTotal += 1
+    rollMutator()
+    if (nightsSurvivedTotal >= 6) {
+        achMutatorMaster = unlockAchievement(achMutatorMaster,
+            tr("Mutator Master", "Amo de mutadores"))
+    }
+    if (directorPhase == 2) {
+        achDirectorSurvivor = unlockAchievement(achDirectorSurvivor,
+            tr("Peak Survivor", "Sobreviviente del pico"))
+    }
+    unlockJournalForNight()
+}
+
+// Ember Storm is the one mutator with a per-tick body: falling embers
+// scorch random ground. It reuses trap damage numbers so balance stays
+// in one place, and reduced-flash settings shrink the visual only.
+var stormTimer = 0.0
+
+fun updateMutator(dt: Float) {
+    if (mutator != 3 || questIndex >= 3) { return }
+    stormTimer -= dt
+    if (stormTimer > 0.0) { return }
+    stormTimer = 0.9
+    val x = rngRange(80.0, worldWidth - 80.0, "mutator")
+    val y = rngRange(80.0, worldHeight - 80.0, "mutator")
+    burst(Vec2(x, y), 10, "ember-particle", 160.0)
+    playSound("ember-fall", 0.35, rngRange(0.9, 1.2, "audio"))
+    for (player in [1, 2]) {
+        if (!heroDowned(player) &&
+            (heroId(player).pos() - Vec2(x, y)).magnitude() < 64.0) {
+            hurtHero(player, trapDamage * 0.55)
+            applyStatus(heroId(player), "burn", 1.2)
+        }
+    }
+    for (foe in queryEntities("enemy")) {
+        if (entityAlive(foe) && (foe.pos() - Vec2(x, y)).magnitude() < 64.0) {
+            damageFoe(foe, trapDamage * 0.8, 1, false)
+            applyStatus(foe, "burn", burnSeconds)
+        }
+    }
+}
+
+fun gearName(gearId: Int): String = when (gearId) {
+    1 -> tr("Emberbrand", "Hoja de brasa")
+    2 -> tr("Frostbite Edge", "Filo de escarcha")
+    3 -> tr("Maren's Oath", "Juramento de Maren")
+    4 -> tr("Ashreaper", "Segadora de ceniza")
+    5 -> tr("Dawnbreaker", "Rompealbas")
+    6 -> tr("Village Pike", "Pica del pueblo")
+    7 -> tr("Wispwood Bow", "Arco de madera fatuo")
+    8 -> tr("Brute's Maul", "Maza del bruto")
+    9 -> tr("Warded Mail", "Cota protegida")
+    10 -> tr("Ashen Plate", "Placa cenicienta")
+    11 -> tr("Shrine Vestments", "Vestiduras del santuario")
+    12 -> tr("Dawn Aegis", "Egida del alba")
+    13 -> tr("Leather of the Road", "Cuero del camino")
+    14 -> tr("Hexproof Cloak", "Capa antihechizos")
+    15 -> tr("Warden's Shell", "Caparazon del guardian")
+    16 -> tr("Ember Charm", "Amuleto de brasa")
+    17 -> tr("Twin Hearts Locket", "Guardapelo de dos corazones")
+    18 -> tr("Ash Court Signet", "Sello de la corte ceniza")
+    19 -> tr("Starfall Pendant", "Colgante de estrella")
+    20 -> tr("Elder's Beads", "Cuentas de la Anciana")
+    21 -> tr("Phoenix Feather", "Pluma de fenix")
+    22 -> tr("Companion Bell", "Campana companera")
+    23 -> tr("Shard Magnet", "Iman de fragmentos")
+    24 -> tr("Nightglass Lens", "Lente de vidrio nocturno")
+    else -> tr("Empty slot", "Ranura vacia")
+}
+
+fun gearSlotOf(gearId: Int): Int = when (gearId) {
+    1 -> 1
+    2 -> 1
+    3 -> 1
+    4 -> 1
+    5 -> 1
+    6 -> 1
+    7 -> 1
+    8 -> 1
+    9 -> 2
+    10 -> 2
+    11 -> 2
+    12 -> 2
+    13 -> 2
+    14 -> 2
+    15 -> 2
+    16 -> 3
+    17 -> 3
+    18 -> 3
+    19 -> 3
+    20 -> 3
+    21 -> 3
+    22 -> 3
+    23 -> 3
+    24 -> 3
+    else -> 0
+}
+
+fun gearRarityOf(gearId: Int): Int = when (gearId) {
+    1 -> 2
+    2 -> 2
+    3 -> 3
+    4 -> 3
+    5 -> 4
+    6 -> 1
+    7 -> 2
+    8 -> 2
+    9 -> 2
+    10 -> 3
+    11 -> 3
+    12 -> 4
+    13 -> 1
+    14 -> 2
+    15 -> 3
+    16 -> 1
+    17 -> 3
+    18 -> 2
+    19 -> 3
+    20 -> 2
+    21 -> 4
+    22 -> 2
+    23 -> 2
+    24 -> 3
+    else -> 0
+}
+
+fun gearPowerOf(gearId: Int): Float = when (gearId) {
+    1 -> 6.0
+    2 -> 6.0
+    3 -> 11.0
+    4 -> 12.0
+    5 -> 18.0
+    6 -> 3.0
+    7 -> 5.0
+    8 -> 8.0
+    9 -> 7.0
+    10 -> 12.0
+    11 -> 10.0
+    12 -> 17.0
+    13 -> 4.0
+    14 -> 8.0
+    15 -> 14.0
+    16 -> 3.0
+    17 -> 9.0
+    18 -> 6.0
+    19 -> 10.0
+    20 -> 5.0
+    21 -> 15.0
+    22 -> 6.0
+    23 -> 7.0
+    24 -> 11.0
+    else -> 0.0
+}
+
+fun gearFlavor(gearId: Int): String = when (gearId) {
+    1 -> tr("Forged in the first night.", "Forjada en la primera noche.")
+    2 -> tr("Cold enough to slow the dark.", "Frio que frena la oscuridad.")
+    3 -> tr("The Elder swore on this blade.", "La Anciana juro sobre esta hoja.")
+    4 -> tr("It harvests what the fire left.", "Cosecha lo que dejo el fuego.")
+    5 -> tr("The Emberlord fears this name.", "El Senor de las brasas teme este nombre.")
+    6 -> tr("A farm tool, held like a promise.", "Una herramienta, sostenida como promesa.")
+    7 -> tr("It hums near wisps.", "Zumbe cerca de los fuegos fatuos.")
+    8 -> tr("Heavy is a kind of honest.", "Lo pesado es una forma de honestidad.")
+    9 -> tr("Runes stitched by two hands.", "Runas cosidas por dos manos.")
+    10 -> tr("It remembers every fire.", "Recuerda cada fuego.")
+    11 -> tr("Smells of rain and prayer.", "Huele a lluvia y oracion.")
+    12 -> tr("Light, worn as armor.", "Luz, vestida como armadura.")
+    13 -> tr("Patched by the whole village.", "Remendado por todo el pueblo.")
+    14 -> tr("Hexes slide off it.", "Las maldiciones resbalan.")
+    15 -> tr("Taken from a shattered shield.", "Tomado de un escudo roto.")
+    16 -> tr("Warm, always.", "Calido, siempre.")
+    17 -> tr("One for each hero.", "Uno para cada heroe.")
+    18 -> tr("The dark respects its bearer.", "La oscuridad respeta a su portador.")
+    19 -> tr("It fell the night the ember did.", "Cayo la noche que cayo la brasa.")
+    20 -> tr("Counted through many nights.", "Contadas en muchas noches.")
+    21 -> tr("It refuses to stay ash.", "Se niega a quedarse ceniza.")
+    22 -> tr("The sprite loves its ring.", "Al espiritu le encanta su sonido.")
+    23 -> tr("Shards lean toward it.", "Los fragmentos se inclinan hacia el.")
+    24 -> tr("See the dark seeing you.", "Ve a la oscuridad verte.")
+    else -> ""
+}
+
+
+// --- Gear, affixes and the party satchel (legacy ItemDatabase/Inventory) ----
+//
+// The legacy game had an item database and a 24-slot inventory in
+// Kotlin. The migration keeps the database (24 named pieces, three
+// slots, four rarities) and a twelve-piece satchel, all as script data:
+// drops roll rarity from the foe, affixes bend the same stat functions
+// talents and runes already feed, and the Elder buys or salvages what
+// the party does not wear. Equipping is party-wide, like talents: two
+// heroes, one shared build, no inventory Tetris mid-fight.
+
+fun gearSlotName(slot: Int): String = when (slot) {
+    1 -> tr("Weapon", "Arma")
+    2 -> tr("Armor", "Armadura")
+    else -> tr("Trinket", "Amuleto")
+}
+
+fun gearRarityName(rarity: Int): String = when (rarity) {
+    1 -> tr("Common", "Comun")
+    2 -> tr("Rare", "Raro")
+    3 -> tr("Epic", "Epico")
+    4 -> tr("Legendary", "Legendario")
+    else -> ""
+}
+
+fun gearRarityColor(rarity: Int): String = when (rarity) {
+    1 -> Palette.muted
+    2 -> Palette.mana
+    3 -> Palette.shrine
+    4 -> Palette.gold
+    else -> Palette.text
+}
+
+// Affixes: 1 might (+damage), 2 guard (+armor), 3 swift (+speed),
+// 4 keen (+crit), 5 vital (+max health feel via heal on equip),
+// 6 greedy (+gold from kills, applied in the kill hook).
+fun affixName(affix: Int): String = when (affix) {
+    1 -> tr("of Might", "de poder")
+    2 -> tr("of Guard", "de guardia")
+    3 -> tr("of Swiftness", "de prisa")
+    4 -> tr("of Keenness", "de filo")
+    5 -> tr("of Vitality", "de vitalidad")
+    6 -> tr("of Greed", "de codicia")
+    else -> ""
+}
+
+fun equippedGear(slot: Int): Int = when (slot) {
+    1 -> gearWeapon
+    2 -> gearArmor
+    else -> gearTrinket
+}
+
+fun equippedAffix(slot: Int): Int = when (slot) {
+    1 -> gearWeaponAffix
+    2 -> gearArmorAffix
+    else -> gearTrinketAffix
+}
+
+fun satchelGear(index: Int): Int = when (index) {
+    1 -> satchel1
+    2 -> satchel2
+    3 -> satchel3
+    4 -> satchel4
+    5 -> satchel5
+    6 -> satchel6
+    7 -> satchel7
+    8 -> satchel8
+    9 -> satchel9
+    10 -> satchel10
+    11 -> satchel11
+    else -> satchel12
+}
+
+fun satchelAffix(index: Int): Int = when (index) {
+    1 -> satchelAffix1
+    2 -> satchelAffix2
+    3 -> satchelAffix3
+    4 -> satchelAffix4
+    5 -> satchelAffix5
+    6 -> satchelAffix6
+    7 -> satchelAffix7
+    8 -> satchelAffix8
+    9 -> satchelAffix9
+    10 -> satchelAffix10
+    11 -> satchelAffix11
+    else -> satchelAffix12
+}
+
+fun setSatchel(index: Int, gearId: Int, affix: Int) {
+    when (index) {
+        1 -> {
+            satchel1 = gearId
+            satchelAffix1 = affix
+        }
+        2 -> {
+            satchel2 = gearId
+            satchelAffix2 = affix
+        }
+        3 -> {
+            satchel3 = gearId
+            satchelAffix3 = affix
+        }
+        4 -> {
+            satchel4 = gearId
+            satchelAffix4 = affix
+        }
+        5 -> {
+            satchel5 = gearId
+            satchelAffix5 = affix
+        }
+        6 -> {
+            satchel6 = gearId
+            satchelAffix6 = affix
+        }
+        7 -> {
+            satchel7 = gearId
+            satchelAffix7 = affix
+        }
+        8 -> {
+            satchel8 = gearId
+            satchelAffix8 = affix
+        }
+        9 -> {
+            satchel9 = gearId
+            satchelAffix9 = affix
+        }
+        10 -> {
+            satchel10 = gearId
+            satchelAffix10 = affix
+        }
+        11 -> {
+            satchel11 = gearId
+            satchelAffix11 = affix
+        }
+        else -> {
+            satchel12 = gearId
+            satchelAffix12 = affix
+        }
+    }
+}
+
+fun satchelCount(): Int {
+    var count = 0
+    for (index in 1 until 13) {
+        if (satchelGear(index) > 0) { count += 1 }
+    }
+    return count
+}
+
+fun satchelFreeSlot(): Int {
+    for (index in 1 until 13) {
+        if (satchelGear(index) == 0) { return index }
+    }
+    return 0
+}
+
+// Stat bonuses read by swordDamage / armorPoints / critChanceNow /
+// heroSpeedNow. Power is the piece's base; the affix adds its theme.
+fun gearDamageBonus(): Float {
+    var bonus = 0.0
+    if (gearWeapon > 0) { bonus += gearPowerOf(gearWeapon) * 0.55 }
+    for (slot in [1, 2, 3]) {
+        if (equippedAffix(slot) == 1) {
+            bonus += 2.0 + gearRarityOf(equippedGear(slot)) * 1.5
+        }
+    }
+    return bonus
+}
+
+fun gearArmorBonus(): Float {
+    var bonus = 0.0
+    if (gearArmor > 0) { bonus += gearPowerOf(gearArmor) * 0.8 }
+    for (slot in [1, 2, 3]) {
+        if (equippedAffix(slot) == 2) {
+            bonus += 2.0 + gearRarityOf(equippedGear(slot)) * 1.2
+        }
+    }
+    return bonus
+}
+
+fun gearCritBonus(): Float {
+    var bonus = 0.0
+    if (gearTrinket > 0) { bonus += gearPowerOf(gearTrinket) * 0.004 }
+    for (slot in [1, 2, 3]) {
+        if (equippedAffix(slot) == 4) { bonus += 0.025 }
+    }
+    return bonus
+}
+
+fun gearSpeedBonus(): Float {
+    var bonus = 0.0
+    for (slot in [1, 2, 3]) {
+        if (equippedAffix(slot) == 3) { bonus += 9.0 }
+    }
+    return bonus
+}
+
+fun gearGreedBonus(): Int {
+    var bonus = 0
+    for (slot in [1, 2, 3]) {
+        if (equippedAffix(slot) == 6) { bonus += 2 }
+    }
+    return bonus
+}
+
+fun gearScore(gearId: Int, affix: Int): Float =
+    gearPowerOf(gearId) * (1.0 + gearRarityOf(gearId) * 0.35) +
+        if (affix > 0) { 3.0 } else { 0.0 }
+
+// Rolls a gear id of at most maxRarity from the seeded loot stream.
+// The table is grouped by slot, so the roll picks slot first, then a
+// piece inside it whose rarity fits the source (elite, boss, chest).
+fun rollGearId(maxRarity: Int): Int {
+    val slot = rngInt(3, "loot") + 1
+    var best = 0
+    for (attempt in 0 until 6) {
+        val candidate = when (slot) {
+            1 -> rngInt(8, "loot") + 1
+            2 -> rngInt(7, "loot") + 9
+            else -> rngInt(9, "loot") + 16
+        }
+        if (gearRarityOf(candidate) <= maxRarity) {
+            if (best == 0 || gearRarityOf(candidate) > gearRarityOf(best)) {
+                best = candidate
+            }
+            if (gearRarityOf(candidate) == maxRarity) { return candidate }
+        }
+    }
+    if (best == 0) {
+        // Fall back to the slot's common piece; a drop never fizzles.
+        best = when (slot) {
+            1 -> 6
+            2 -> 13
+            else -> 16
+        }
+    }
+    return best
+}
+
+fun grantGear(gearId: Int, affix: Int, at: Vec2) {
+    gearFound += 1
+    if (gearRarityOf(gearId) > bestGearRarity) {
+        bestGearRarity = gearRarityOf(gearId)
+    }
+    val slot = gearSlotOf(gearId)
+    val current = equippedGear(slot)
+    // Auto-equip clear upgrades; the replaced piece goes to the satchel
+    // so nothing the party earned is silently deleted.
+    if (current == 0 || gearScore(gearId, affix) > gearScore(current, equippedAffix(slot))) {
+        if (current > 0) {
+            val free = satchelFreeSlot()
+            if (free > 0) { setSatchel(free, current, equippedAffix(slot)) }
+        }
+        when (slot) {
+            1 -> {
+            gearWeapon = gearId
+            gearWeaponAffix = affix
+        }
+            2 -> {
+            gearArmor = gearId
+            gearArmorAffix = affix
+        }
+            else -> {
+            gearTrinket = gearId
+            gearTrinketAffix = affix
+        }
+        }
+        gearEquipped += 1
+        if (affix == 5) {
+            healEntity(hero1Id, 24.0)
+            healEntity(hero2Id, 24.0)
+        }
+        banner(gearRarityName(gearRarityOf(gearId)) + " " + gearName(gearId) +
+            " " + affixName(affix) + tr(" equipped (V)", " equipado (V)"))
+    } else {
+        val free = satchelFreeSlot()
+        if (free > 0) {
+            setSatchel(free, gearId, affix)
+            banner(gearName(gearId) + tr(" to the satchel (V)",
+                " a la mochila (V)"))
+        } else {
+            // Satchel full: the Elder's salvage price, paid on the spot.
+            val value = gearSalvageValue(gearId)
+            gold += value
+            goldEarnedTotal += value
+            gearSalvaged += 1
+            banner(gearName(gearId) + tr(" salvaged for ", " desguazado por ") +
+                toString(value) + tr(" gold", " de oro"))
+        }
+    }
+    floatText(at, gearName(gearId), gearRarityColor(gearRarityOf(gearId)))
+    burst(at, 22, "gold-particle", 190.0)
+    playSound("gear-drop", 0.9, 0.95 + gearRarityOf(gearId) * 0.08)
+    playArpeggio(0.95 + gearRarityOf(gearId) * 0.07)
+    emitEvent("gear", gearId)
+    if (bestGearRarity >= 4) {
+        achGearMaster = unlockAchievement(achGearMaster,
+            tr("Legendary Hands", "Manos legendarias"))
+    }
+    unlockJournalEntry(6)
+}
+
+fun gearSalvageValue(gearId: Int): Int =
+    int(gearPowerOf(gearId) * (2.0 + gearRarityOf(gearId) * 1.6))
+
+// N in the game scene: salvage the weakest satchel piece for gold.
+// Deliberate, one piece at a time, weakest first — never a misclick
+// that eats a legendary.
+fun salvageWeakest() {
+    var weakest = 0
+    var weakestScore = 99999.0
+    for (index in 1 until 13) {
+        val gearId = satchelGear(index)
+        if (gearId > 0 && gearScore(gearId, satchelAffix(index)) < weakestScore) {
+            weakestScore = gearScore(gearId, satchelAffix(index))
+            weakest = index
+        }
+    }
+    if (weakest == 0) {
+        banner(tr("Satchel is empty — nothing to salvage",
+            "Mochila vacia — nada que desguazar"))
+        playSound("denied", 0.6, 0.85)
+        return
+    }
+    val gearId = satchelGear(weakest)
+    val value = gearSalvageValue(gearId)
+    setSatchel(weakest, 0, 0)
+    gold += value
+    goldEarnedTotal += value
+    gearSalvaged += 1
+    banner(gearName(gearId) + tr(" salvaged for ", " desguazado por ") +
+        toString(value) + tr(" gold", " de oro"))
+    playSound("coin", 0.85, 1.15)
+    emitEvent("gear-salvage", value)
+}
+
+// Equip a satchel piece by index (inventory scene keys 1-9,0 and the
+// script API tests drive). The worn piece swaps back into the satchel.
+fun equipFromSatchel(index: Int): Bool {
+    val gearId = satchelGear(index)
+    if (gearId == 0) { return false }
+    val affix = satchelAffix(index)
+    val slot = gearSlotOf(gearId)
+    val current = equippedGear(slot)
+    val currentAffix = equippedAffix(slot)
+    when (slot) {
+        1 -> {
+            gearWeapon = gearId
+            gearWeaponAffix = affix
+        }
+        2 -> {
+            gearArmor = gearId
+            gearArmorAffix = affix
+        }
+        else -> {
+            gearTrinket = gearId
+            gearTrinketAffix = affix
+        }
+    }
+    setSatchel(index, current, currentAffix)
+    gearEquipped += 1
+    if (affix == 5) {
+        healEntity(hero1Id, 24.0)
+        healEntity(hero2Id, 24.0)
+    }
+    banner(gearName(gearId) + " " + affixName(affix) +
+        tr(" equipped", " equipado"))
+    playSound("gear-equip", 0.85, 1.05)
+    emitEvent("gear-equip", gearId)
+    return true
+}
+
+// Coordinate form of grantGear for tooling/tests (Vec2 is script-side).
+fun grantGearAt(gearId: Int, affix: Int, x: Float, y: Float) {
+    grantGear(gearId, affix, Vec2(x, y))
+}
+
+fun maybeDropGear(kind: String, at: Vec2, eliteAffix: Int, wasBoss: Bool) {
+    val chance = when {
+        wasBoss -> 1.0
+        eliteAffix > 0 -> 0.85
+        kind == "WARDEN" -> 0.65
+        kind == "BRUTE" -> 0.30
+        kind == "HEXER" -> 0.22
+        else -> 0.035 + night * 0.006
+    }
+    if (!rngChance(chance, "loot")) { return }
+    val maxRarity = when {
+        wasBoss -> 4
+        eliteAffix > 0 -> 3
+        night >= 4 -> 3
+        night >= 2 -> 2
+        else -> 1
+    }
+    val gearId = rollGearId(maxRarity)
+    val affix = if (gearRarityOf(gearId) >= 2) { rngInt(6, "loot") + 1 } else { 0 }
+    grantGear(gearId, affix, at)
+}
+
+
+// --- Factions ----------------------------------------------------------------
+//
+// Three reputations, three ways of being seen. The village trusts deeds
+// for the Elder; the Shrine Wardens trust cleansing and revives; the
+// Ash Court trusts only kills, and pays for that trust in fear (foes
+// hesitate: contact damage softens at high Court standing). Ranks feed
+// shop prices, blessings and dialogue — the Elder's greeting now knows
+// who the party has become.
+
+fun factionName(faction: Int): String = when (faction) {
+    1 -> tr("Village of Maren", "Pueblo de Maren")
+    2 -> tr("Shrine Wardens", "Guardianes del santuario")
+    else -> tr("Ash Court", "Corte de ceniza")
+}
+
+fun factionRep(faction: Int): Int = when (faction) {
+    1 -> repVillage
+    2 -> repWardens
+    else -> repAshCourt
+}
+
+fun factionRank(rep: Int): Int = when {
+    rep >= 80 -> 4
+    rep >= 55 -> 3
+    rep >= 35 -> 2
+    rep >= 18 -> 1
+    else -> 0
+}
+
+fun factionRankName(faction: Int): String {
+    val rank = factionRank(factionRep(faction))
+    return when (faction) {
+        1 -> when (rank) {
+            0 -> tr("Strangers", "Extranos")
+            1 -> tr("Guests", "Invitados")
+            2 -> tr("Neighbors", "Vecinos")
+            3 -> tr("Kin", "Familia")
+            else -> tr("Dawnbringers", "Portadores del alba")
+        }
+        2 -> when (rank) {
+            0 -> tr("Unseen", "Invisibles")
+            1 -> tr("Pilgrims", "Peregrinos")
+            2 -> tr("Keepers", "Custodios")
+            3 -> tr("Wardens", "Guardianes")
+            else -> tr("Flamebound", "Atados a la llama")
+        }
+        else -> when (rank) {
+            0 -> tr("Prey", "Presas")
+            1 -> tr("Noticed", "Notados")
+            2 -> tr("Feared", "Temidos")
+            3 -> tr("Dreaded", "Aterradores")
+            else -> tr("Ashen Lords", "Senores cenicientos")
+        }
+    }
+}
+
+fun gainRep(faction: Int, amount: Int) {
+    val before = factionRank(factionRep(faction))
+    when (faction) {
+        1 -> repVillage = int(clamp(repVillage + amount, 0.0, 100.0))
+        2 -> repWardens = int(clamp(repWardens + amount, 0.0, 100.0))
+        else -> repAshCourt = int(clamp(repAshCourt + amount, 0.0, 100.0))
+    }
+    val after = factionRank(factionRep(faction))
+    if (after > before) {
+        banner(factionName(faction) + ": " + factionRankName(faction))
+        playSound("faction-rank", 0.9, 1.0 + after * 0.06)
+        playArpeggio(1.0 + after * 0.05)
+        emitEvent("faction-rank", faction * 10 + after)
+        unlockJournalEntry(9 + faction)
+        if (after >= 3) {
+            achFactionFriend = unlockAchievement(achFactionFriend,
+                tr("Known by Name", "Conocidos por nombre"))
+        }
+    }
+}
+
+// Village trust is a discount; the Elder charges strangers full price
+// and kin almost nothing extra. Read by shopPriceMultiplier.
+fun factionDiscount(): Float =
+    1.0 - factionRank(repVillage) * 0.06
+
+// Ash Court dread: foes pull their contact hits against a feared party.
+// Read by updateContactDamage through this one function.
+fun courtDreadMultiplier(): Float =
+    1.0 - factionRank(repAshCourt) * 0.05
+
+// Warden blessing: at the shrine, standing with the Wardens turns the
+// blessing into real sustain. Called from the interact path's shrine
+// branch via updateWave7Systems polling shrineCleansed, and directly
+// by tests through the script API.
+fun wardenBlessing(player: Int) {
+    val rank = factionRank(repWardens)
+    if (rank <= 0) { return }
+    val id = heroId(player)
+    healEntity(id, 14.0 + rank * 10.0)
+    if (player == 1) {
+        mana1 = min(maxManaNow(), mana1 + rank * 6.0)
+    } else {
+        mana2 = min(maxManaNow(), mana2 + rank * 6.0)
+    }
+    factionBlessings += 1
+    floatText(id.pos(), tr("WARDEN BLESSING", "BENDICION GUARDIANA"),
+        Palette.shrine)
+    playSound("warden-blessing", 0.85, 1.1)
+    emitEvent("warden-blessing", rank)
+}
+
+fun factionDialogue(): String = when {
+    factionRank(repVillage) >= 4 ->
+        tr("Dawnbringers. The village already sings about you.",
+            "Portadores del alba. El pueblo ya canta sobre ustedes.")
+    factionRank(repVillage) >= 3 ->
+        tr("Kin of Maren. Sit, eat, then go save us again.",
+            "Familia de Maren. Sientense, coman, y salvennos otra vez.")
+    factionRank(repAshCourt) >= 3 ->
+        tr("The Ash Court whispers your names with fear. Good.",
+            "La Corte de ceniza susurra sus nombres con miedo. Bien.")
+    factionRank(repWardens) >= 2 ->
+        tr("The Wardens bow when you pass the shrine now.",
+            "Los Guardianes se inclinan cuando pasan el santuario.")
+    factionRank(repVillage) >= 1 ->
+        tr("The village leaves lanterns lit for you two.",
+            "El pueblo deja faroles encendidos para ustedes.")
+    else ->
+        tr("Strangers still. The ember will decide.",
+            "Extranos todavia. La brasa decidira.")
+}
+
+// Poll-based faction feed: quests, bounties and the shrine already
+// count themselves; the faction layer watches the counters instead of
+// threading calls through every quest function. Same for the journal.
+fun updateFactions() {
+    if (questsTurnedIn > lastQuestsSeen) {
+        gainRep(1, 14 * (questsTurnedIn - lastQuestsSeen))
+        lastQuestsSeen = questsTurnedIn
+    }
+    if (bountiesDone > lastBountiesSeen) {
+        gainRep(1, 6 * (bountiesDone - lastBountiesSeen))
+        gainRep(3, 4 * (bountiesDone - lastBountiesSeen))
+        lastBountiesSeen = bountiesDone
+    }
+    if (shrineCleansed > lastShrineSeen) {
+        gainRep(2, 30)
+        lastShrineSeen = shrineCleansed
+        unlockJournalEntry(4)
+    }
+}
+
+// --- Elite affixes ------------------------------------------------------------
+//
+// Champion foes: from night 2, a slice of spawns roll an affix and a
+// bigger health pool. Affixes are entity data, effects hook the same
+// damage/kill/speed paths as status effects, and the HUD marks elites
+// so the party can call targets. Bosses never roll (they are the elite).
+
+fun eliteAffixName(affix: Int): String = when (affix) {
+    1 -> tr("Vampiric", "Vampirico")
+    2 -> tr("Thorned", "Espinoso")
+    3 -> tr("Swift", "Veloz")
+    4 -> tr("Shielded", "Escudado")
+    5 -> tr("Volatile", "Volatil")
+    else -> ""
+}
+
+fun eliteChance(): Float {
+    if (night < 2) { return 0.0 }
+    return min(0.20, 0.07 + night * 0.018)
+}
+
+fun applyEliteRoll(id: Int, foe: Foe) {
+    setEntityData(id, "elite", 0)
+    setEntityData(id, "damageDealt", 0.0)
+    if (foe.isBoss()) { return }
+    if (!rngChance(eliteChance(), "elite")) { return }
+    val affix = rngInt(5, "elite") + 1
+    setEntityData(id, "elite", affix)
+    setMaxHealth(id, entityMaxHealth(id) * 1.85, true)
+    setEntityData(id, "damage", id.dataFloat("damage", foe.damage) * 1.22)
+    setEntityData(id, "gold", id.dataInt("gold", foe.gold) * 3)
+    setEntityData(id, "xp", id.dataInt("xp", foe.xp) * 2)
+    if (affix == 4) {
+        setEntityData(id, "shield", 55.0 + night * 12.0)
+    }
+    if (affix == 3) {
+        setEntityData(id, "speed", foe.speed * 1.38)
+    }
+    setSprite(id, foe.sprite + "-elite")
+    elitesSpawned += 1
+    emitEvent("elite-spawn", affix)
+}
+
+fun onEliteKilled(kind: String, at: Vec2, affix: Int) {
+    elitesSlain += 1
+    gainRep(3, 5)
+    banner(eliteAffixName(affix) + " " + foeDisplayName(kind) +
+        tr(" falls!", " cae!"))
+    playArpeggio(1.08)
+    burst(at, 30, "gold-particle", 230.0)
+    emitEvent("elite-killed", elitesSlain)
+    if (elitesSlain >= 10) {
+        achEliteHunter = unlockAchievement(achEliteHunter,
+            tr("Elite Hunter", "Cazador de elites"))
+    }
+    unlockJournalEntry(7)
+    if (affix == 5 && volatileGuard == 0) {
+        // Volatile: the corpse is a bomb. The guard stops chain
+        // reactions from recursing through damageFoe -> killFoe.
+        volatileGuard = 1
+        shake(8.0)
+        playSound("volatile-blast", 0.9, 0.8)
+        burst(at, 36, "ember-particle", 270.0)
+        for (player in [1, 2]) {
+            if (!heroDowned(player) &&
+                (heroId(player).pos() - at).magnitude() < 112.0) {
+                hurtHero(player, 20.0)
+                applyStatus(heroId(player), "burn", burnSeconds)
+            }
+        }
+        for (foe in queryEntities("enemy")) {
+            if (entityAlive(foe) && (foe.pos() - at).magnitude() < 112.0) {
+                damageFoe(foe, 34.0, 1, false)
+            }
+        }
+        volatileGuard = 0
+    }
+}
+
+// Vampiric elites mend on the damage they deal; thorned elites answer
+// player-caused hits. Both hook damageFoe/hurtHero, one line each.
+fun eliteOnHeroHurt(foeId: Int, amount: Float) {
+    if (foeId > 0 && entityAlive(foeId)) {
+        setEntityData(foeId, "damageDealt",
+            foeId.dataFloat("damageDealt", 0.0) + amount)
+        if (foeId.dataInt("elite", 0) == 1) {
+            healEntity(foeId, amount * 0.45)
+            floatText(foeId.pos(), tr("DRAIN", "DRENA"), Palette.danger)
+        }
+        if (mutator == 6) {
+            healEntity(foeId, amount * 0.18)
+        }
+    }
+}
+
+fun eliteThorns(id: Int, amount: Float, sourcePlayer: Int, canCrit: Bool) {
+    if (!canCrit) { return }
+    if (id.dataInt("elite", 0) != 2) { return }
+    if (sourcePlayer < 1 || sourcePlayer > 2) { return }
+    floatText(heroId(sourcePlayer).pos(), tr("THORNS", "ESPINAS"),
+        Palette.poison)
+    hurtHero(sourcePlayer, amount * 0.09)
+}
+
+fun journalTitle(entry: Int): String = when (entry) {
+    1 -> tr("The Shattering", "La fractura")
+    2 -> tr("Two Flames", "Dos llamas")
+    3 -> tr("Elder Maren", "La Anciana Maren")
+    4 -> tr("The Shrine", "El santuario")
+    5 -> tr("The Emberlord", "El Senor de las brasas")
+    6 -> tr("Gear of the Fallen", "Equipo de los caidos")
+    7 -> tr("Champions", "Campeones")
+    8 -> tr("The Director", "El director")
+    9 -> tr("Wings", "Alas")
+    10 -> tr("The Village", "El pueblo")
+    11 -> tr("The Wardens", "Los Guardianes")
+    12 -> tr("The Ash Court", "La Corte de ceniza")
+    13 -> tr("Mutators", "Mutadores")
+    14 -> tr("Bounties", "Recompensas")
+    15 -> tr("Talents", "Talentos")
+    16 -> tr("The Companion", "El companero")
+    17 -> tr("Weather", "Clima")
+    18 -> tr("Dawn", "Alba")
+    19 -> tr("The Ashen Deep", "La Profundidad cenicienta")
+    20 -> tr("Relics", "Reliquias")
+    21 -> tr("The Sprite Grows", "El espiritu crece")
+    22 -> tr("Caravans", "Caravanas")
+    23 -> tr("Four Relics", "Cuatro reliquias")
+    24 -> tr("Again, Deeper", "Otra vez, mas hondo")
+    25 -> tr("Revenants", "Aparecidos")
+    26 -> tr("Ash-Touched", "Tocados por la ceniza")
+    27 -> tr("Three Jobs", "Tres trabajos")
+    28 -> tr("Shrine Trials", "Pruebas del santuario")
+    29 -> tr("Transmutation", "Transmutacion")
+    30 -> tr("Two Flames, One Nova", "Dos llamas, una nova")
+    else -> tr("Blank page", "Pagina en blanco")
+}
+
+fun journalBody(entry: Int): String = when (entry) {
+    1 -> tr("The ember broke over the village in one soundless flash. Maren gathered the shards before the dark learned their names.", "La brasa se rompio sobre el pueblo en un destello sin sonido. Maren junto los fragmentos antes de que la oscuridad aprendiera sus nombres.")
+    2 -> tr("No hero walks this dungeon alone. The old law says two flames or none, and the dungeon enforces it.", "Ningun heroe camina esta mazmorra solo. La ley antigua dice dos llamas o ninguna, y la mazmorra la impone.")
+    3 -> tr("She has buried three dawns. She still sets two extra plates at supper, for whoever the ember sends.", "Enterro tres albas. Todavia pone dos platos extra en la cena, para quien la brasa envie.")
+    4 -> tr("Wardens kept the shrine flame for nine generations. Ash choked it in one night; two voices can clear it.", "Los Guardianes cuidaron la llama nueve generaciones. La ceniza la ahogo en una noche; dos voces pueden limpiarla.")
+    5 -> tr("He was the first warden. The fire he guarded learned his name and wore him like a coat.", "Fue el primer guardian. El fuego que cuidaba aprendio su nombre y lo vistio como un abrigo.")
+    6 -> tr("Named pieces remember their owners. Wear them kindly; salvage them honestly.", "Las piezas con nombre recuerdan a sus duenos. Usenlas con cuidado; desguacenlas con honestidad.")
+    7 -> tr("The dark anoints champions now: vampiric, thorned, swift, shielded, volatile. Call them out loud.", "La oscuridad unge campeones ahora: vampiricos, espinosos, veloces, escudados, volatiles. Nombrenlos en voz alta.")
+    8 -> tr("Something paces the nights: calm, build, peak, relax. Survive the peak and the dark itself gives you room.", "Algo marca el ritmo de las noches: calma, tension, pico, respiro. Sobrevivan el pico y la oscuridad misma da espacio.")
+    9 -> tr("The dungeon rearranges its wings between runs. Doorways never move. Trust doorways.", "La mazmorra reordena sus alas entre partidas. Las puertas nunca se mueven. Confien en las puertas.")
+    10 -> tr("Lanterns lit, plates set, prices softened. Reputation is a kind of armor the whole village wears.", "Faroles encendidos, platos puestos, precios suaves. La reputacion es una armadura que viste todo el pueblo.")
+    11 -> tr("They bow to flamebound heroes and bless them at the shrine. Revives count as prayers.", "Se inclinan ante heroes atados a la llama y los bendicen en el santuario. Revivir cuenta como oracion.")
+    12 -> tr("It respects only kills. Feared parties take softer hits; the court is teaching the dark manners.", "Solo respeta las muertes. Los grupos temidos reciben golpes mas suaves; la corte ensena modales a la oscuridad.")
+    13 -> tr("Each night bends one rule: glass, swift, storm, rich, iron, hungry. Read the banner. Adapt together.", "Cada noche dobla una regla: cristal, velocidad, tormenta, riqueza, hierro, hambre. Lean el cartel. Adaptense juntos.")
+    14 -> tr("Maren's board posts honest work. The same night always posts the same contract; the dark cannot cheat it.", "El tablero de Maren publica trabajo honesto. La misma noche siempre publica el mismo contrato; la oscuridad no puede hacer trampa.")
+    15 -> tr("Ember, Ward, Flow. One point per level, shared by both heroes, because the build is the party.", "Brasa, Guardia, Flujo. Un punto por nivel, compartido por ambos heroes, porque la construccion es el grupo.")
+    16 -> tr("The ember sprite zaps what you fight and fears nothing. Feed it victories.", "El espiritu de brasa zappea lo que pelean y no teme nada. Alimentenlo con victorias.")
+    17 -> tr("Ember rain, ash fog, ember wind, shrine surge. The dungeon breathes; plan around its breath.", "Lluvia de brasas, niebla de ceniza, viento de brasas, oleada del santuario. La mazmorra respira; planeen con su respiro.")
+    19 -> tr("Killing the Emberlord opened the floor. The deep was always there; the coat was the lid.", "Matar al Senor de las brasas abrio el suelo. La profundidad siempre estuvo; el abrigo era la tapa.")
+    20 -> tr("Four relics pin the fire down. Champions and wardens carry them without knowing.", "Cuatro reliquias sujetan el fuego. Campeones y guardianes las cargan sin saberlo.")
+    21 -> tr("Feed the sprite victories and it learns to mend, then to shield. Small flame, long memory.", "Alimenten al espiritu con victorias y aprende a reparar, luego a escudar. Llama pequena, memoria larga.")
+    22 -> tr("Lanterns in the dark mean trade or escort work. Both pay; escort pays in stories too.", "Faroles en la oscuridad significan comercio o escolta. Ambos pagan; la escolta tambien en historias.")
+    23 -> tr("The relics hold. Maren set the plates anyway. Some dawns are earned twice.", "Las reliquias sujetan. Maren puso los platos igual. Algunos albas se ganan dos veces.")
+    24 -> tr("The fire wears him again, stronger. So do the heroes. That is the whole arrangement.", "El fuego lo viste otra vez, mas fuerte. Los heroes tambien. Ese es todo el arreglo.")
+    25 -> tr("They phase out of the world and blink behind you. Strike when solid; dash when they vanish.", "Se desvanecen del mundo y aparecen detras. Golpeen cuando son solidos; esquiven cuando desaparecen.")
+    26 -> tr("Ember aura, frost, storm, gilded. The deep marks its own; the marks pay well.", "Aura de brasa, escarcha, tormenta, dorados. La profundidad marca a los suyos; las marcas pagan bien.")
+    27 -> tr("Follow, Guard, Fetch. The sprite learned three jobs and waits for one key to choose.", "Sigue, Guardia, Busca. El espiritu aprendio tres trabajos y espera una tecla.")
+    28 -> tr("A cleansed shrine can be challenged: three packs, one blessing, no retreat.", "Un santuario purificado puede desafiarse: tres manadas, una bendicion, sin retirada.")
+    29 -> tr("Three pieces become one better piece. The satchel is an alchemist with a lid.", "Tres piezas se vuelven una mejor. La mochila es un alquimista con tapa.")
+    30 -> tr("When both flames agree, the room remembers the sun. Save the nova for the peak.", "Cuando ambas llamas acuerdan, la sala recuerda el sol. Guarden la nova para el pico.")
+    18 -> tr("Dawn is not a place. It is two heroes still standing when the night runs out of ideas.", "El alba no es un lugar. Son dos heroes de pie cuando la noche se queda sin ideas.")
+    else -> ""
+}
+
+
+// --- Journal ------------------------------------------------------------------
+
+fun journalEntryCount(): Int = 30
+
+fun unlockJournalEntry(entry: Int) {
+    if (entry > journalUnlocked && entry <= journalEntryCount()) {
+        journalUnlocked = entry
+        toastJournal(entry)
+        emitEvent("journal", entry)
+    }
+}
+
+fun toastJournal(entry: Int) {
+    banner(tr("Journal: ", "Diario: ") + journalTitle(entry) +
+        tr(" (V)", " (V)"))
+    playSound("journal", 0.7, 1.12)
+}
+
+fun unlockJournalForNight() {
+    if (night >= 2) { unlockJournalEntry(13) }
+    if (night >= 3) { unlockJournalEntry(8) }
+    if (night >= 4) { unlockJournalEntry(17) }
+    if (night >= 5) { unlockJournalEntry(5) }
+    if (act >= 2) { unlockJournalEntry(25) }
+    if (act >= 2 && night >= 3) { unlockJournalEntry(26) }
+}
+
+
+// ---------------------------------------------------------------------------
+// Act 2 (wave 7, second half): after the Emberlord falls the dungeon
+// does not end — it deepens. Act 2 scales foes, anoints ash-touched
+// variants, opens the relic hunt, grows the companion, charges a party
+// ultimate and sends caravans through the dark. Act 1 numbers are
+// untouched (every multiplier is exactly 1.0 until the boss dies), so
+// existing runs, replays and balance keep their meaning; determinism
+// is preserved because every roll below uses the seeded streams.
+// ---------------------------------------------------------------------------
+
+var act = 1
+var ngPlus = 0
+var relicShards = 0
+var relicsFound = 0
+var relicQuestState = 0
+var eliteKillsAct2 = 0
+var ashTouchedSlain = 0
+var ultCharge = 0.0
+var ultUsed = 0
+var companionLevel = 1
+var companionXp = 0
+var companionHealTimer = 0.0
+var caravanTimer = 75.0
+var caravanState = 0
+var caravanTimerLeft = 0.0
+var caravansHelped = 0
+var transmutations = 0
+var achAct2 = 0
+var achRelicHunter = 0
+var achUltimate = 0
+var achCompanionBond = 0
+var achCaravanFriend = 0
+
+fun actHealthMultiplier(): Float =
+    if (act >= 2) { 1.45 + ngPlus * 0.25 } else { 1.0 }
+
+fun actDamageMultiplier(): Float =
+    if (act >= 2) { 1.22 + ngPlus * 0.12 } else { 1.0 }
+
+fun actGoldMultiplier(): Int = if (act >= 2) { 2 + ngPlus } else { 1 }
+
+fun actName(): String = when {
+    act >= 2 && ngPlus > 0 ->
+        tr("Act II+", "Acto II+") + toString(ngPlus)
+    act >= 2 -> tr("Act II — Ashen Deep", "Acto II — Profundidad cenicienta")
+    else -> tr("Act I — Emberfall", "Acto I — Emberfall")
+}
+
+// The boss kill opens Act 2 in place: same run, same heroes, deeper
+// dark. Killing him again in Act 2 starts NG+ scaling instead.
+fun onBossKilledAct2() {
+    if (act == 1) {
+        act = 2
+        relicQuestState = 1
+        banner(tr("ACT II — the Ashen Deep opens",
+            "ACTO II — se abre la Profundidad cenicienta"))
+        say("Elder Maren", tr(
+            "You killed the coat, not the fire. Four relics hold it down. Hunt them.",
+            "Mataron el abrigo, no el fuego. Cuatro reliquias lo sujetan. Cazelas."))
+        playSound("act2-open", 0.95, 0.82)
+        emitEvent("act2", 1)
+        achAct2 = unlockAchievement(achAct2,
+            tr("Into the Deep", "Hacia la profundidad"))
+        unlockJournalEntry(19)
+    } else {
+        ngPlus += 1
+        banner(tr("The fire wears him again — NG+",
+            "El fuego lo viste otra vez — NG+") + toString(ngPlus))
+        playSound("ng-plus", 0.95, 0.78)
+        emitEvent("ng-plus", ngPlus)
+        unlockJournalEntry(24)
+    }
+}
+
+// --- Relic hunt: four named relics, one from every third elite or
+// warden slain in Act 2 (counter-based, so it is replay-stable). ----
+
+fun relicName(index: Int): String = when (index) {
+    1 -> tr("Relic of the First Warden", "Reliquia del Primer Guardian")
+    2 -> tr("Relic of the Ash Court", "Reliquia de la Corte de ceniza")
+    3 -> tr("Relic of the Shrine Flame", "Reliquia de la Llama del santuario")
+    else -> tr("Relic of the Two Flames", "Reliquia de las Dos Llamas")
+}
+
+fun relicLore(index: Int): String = when (index) {
+    1 -> tr("It still salutes at dawn.", "Todavia saluda al amanecer.")
+    2 -> tr("The court fears its own name on it.",
+        "La corte teme su propio nombre en ella.")
+    3 -> tr("Warm as a held hand.", "Calida como una mano tomada.")
+    else -> tr("It only wakes when both heroes stand.",
+        "Solo despierta cuando ambos heroes estan de pie.")
+}
+
+fun maybeDropRelic(kind: String, eliteAffix: Int, at: Vec2) {
+    if (act < 2 || relicQuestState != 1) { return }
+    if (eliteAffix <= 0 && kind != "WARDEN" && kind != "BRUTE") { return }
+    eliteKillsAct2 += 1
+    if (eliteKillsAct2 % 3 != 0) { return }
+    if (relicsFound >= 4) { return }
+    relicsFound += 1
+    relicShards += 1
+    banner(relicName(relicsFound) + " (" + toString(relicsFound) + "/4)")
+    say("Elder Maren", relicLore(relicsFound))
+    playSound("relic", 0.95, 1.05)
+    burst(at, 30, "ember-particle", 220.0)
+    emitEvent("relic", relicsFound)
+    unlockJournalEntry(19 + relicsFound)
+    if (relicsFound >= 4) {
+        completeRelicQuest()
+    }
+}
+
+// Coordinate form for tooling/tests (Vec2 is script-side).
+fun maybeDropRelicAt(kind: String, eliteAffix: Int, x: Float, y: Float) {
+    maybeDropRelic(kind, eliteAffix, Vec2(x, y))
+}
+
+fun completeRelicQuest() {
+    relicQuestState = 2
+    gold += 400
+    goldEarnedTotal += 400
+    shards += 12
+    gainRep(1, 20)
+    gainRep(2, 20)
+    gainRep(3, 10)
+    banner(tr("The four relics hold. The deep exhales.",
+        "Las cuatro reliquias sujetan. La profundidad exhala."))
+    say("Elder Maren", tr(
+        "Dawn, properly this time. Both of you — plates are set.",
+        "Alba, de verdad esta vez. Ambos — los platos estan puestos."))
+    playSound("relic-quest-complete", 0.95, 1.1)
+    emitEvent("relic-quest", 1)
+    achRelicHunter = unlockAchievement(achRelicHunter,
+        tr("Relic Hunter", "Cazador de reliquias"))
+    unlockJournalEntry(23)
+}
+
+// --- Ash-touched variants: Act 2 foes carry the deep's mark.
+// 1 ember (burn aura), 2 frost (tough, slow), 3 storm (fast, zaps),
+// 4 gilded (rich bounty). Rolled only in Act 2, seeded stream. ------
+
+fun ashName(ash: Int): String = when (ash) {
+    1 -> tr("Ember-touched", "Tocado por brasa")
+    2 -> tr("Frost-touched", "Tocado por escarcha")
+    3 -> tr("Storm-touched", "Tocado por tormenta")
+    4 -> tr("Gilded", "Dorado")
+    else -> ""
+}
+
+fun applyAshTouched(id: Int, foe: Foe) {
+    setEntityData(id, "ash", 0)
+    setEntityData(id, "ashTimer", 2.0)
+    if (act < 2 || foe.isBoss()) { return }
+    if (!rngChance(0.22, "spawn")) { return }
+    val ash = 1 + rngInt(4, "spawn")
+    setEntityData(id, "ash", ash)
+    when (ash) {
+        1 -> {
+            setMaxHealth(id, entityMaxHealth(id) * 1.15, true)
+            setSprite(id, foe.sprite + "-ember")
+        }
+        2 -> {
+            setMaxHealth(id, entityMaxHealth(id) * 1.6, true)
+            setEntityData(id, "speed",
+                id.dataFloat("speed", foe.speed) * 0.72)
+            setSprite(id, foe.sprite + "-frost")
+        }
+        3 -> {
+            setEntityData(id, "speed",
+                id.dataFloat("speed", foe.speed) * 1.35)
+            setSprite(id, foe.sprite + "-storm")
+        }
+        else -> {
+            setEntityData(id, "gold", id.dataInt("gold", foe.gold) * 5)
+            setEntityData(id, "speed",
+                id.dataFloat("speed", foe.speed) * 1.18)
+            setSprite(id, foe.sprite + "-gilded")
+        }
+    }
+    emitEvent("ash-touched", ash)
+}
+
+fun updateAshTouched(dt: Float) {
+    if (act < 2) { return }
+    for (foe in queryEntities("enemy")) {
+        if (!entityAlive(foe)) { continue }
+        val ash = foe.dataInt("ash", 0)
+        if (ash == 0) { continue }
+        var timer = foe.dataFloat("ashTimer", 2.0) - dt
+        if (timer > 0.0) {
+            setEntityData(foe, "ashTimer", timer)
+            continue
+        }
+        setEntityData(foe, "ashTimer", 2.4)
+        when (ash) {
+            1 -> {
+                for (player in [1, 2]) {
+                    if (!heroDowned(player) &&
+                        (heroId(player).pos() - foe.pos()).magnitude() < 120.0) {
+                        hurtHero(player, 5.0)
+                        floatText(heroId(player).pos(),
+                            tr("EMBER AURA", "AURA DE BRASA"), Palette.danger)
+                    }
+                }
+            }
+            3 -> {
+                var nearest = 0
+                var nearestDist = 260.0
+                for (player in [1, 2]) {
+                    if (heroDowned(player)) { continue }
+                    val dist = (heroId(player).pos() - foe.pos()).magnitude()
+                    if (dist < nearestDist) {
+                        nearestDist = dist
+                        nearest = player
+                    }
+                }
+                if (nearest > 0) {
+                    hurtHero(nearest, 7.0)
+                    drawLine(foe.pos().x, foe.pos().y,
+                        heroId(nearest).pos().x, heroId(nearest).pos().y,
+                        "#6ee7ff", 26)
+                    playSound("storm-zap", 0.45, 1.35)
+                }
+            }
+            else -> {
+                // Frost mends slowly; gilded sparkles and runs.
+                if (ash == 2) {
+                    healEntity(foe, entityMaxHealth(foe) * 0.015)
+                } else {
+                    burst(foe.pos(), 3, "gold-particle", 90.0)
+                }
+            }
+        }
+    }
+}
+
+// --- Party ultimate: Ember Nova. Charge from kills; F unleashes a
+// nova around each standing hero and mends the party (key Z). Co-op by
+// design — a downed hero's nova still fires from their partner. -----
+
+fun gainUltCharge(amount: Float) {
+    if (ultCharge >= 100.0) { return }
+    ultCharge = min(100.0, ultCharge + amount)
+    if (ultCharge >= 100.0) {
+        banner(tr("EMBER NOVA READY — Z", "NOVA DE BRASA LISTA — Z"))
+        playSound("ult-ready", 0.9, 1.2)
+        emitEvent("ult-ready", 1)
+    }
+}
+
+fun tryUltimate(): Bool {
+    if (ultCharge < 100.0) {
+        banner(tr("Nova charging ", "Nova cargando ") +
+            toString(int(ultCharge)) + "%")
+        playSound("denied", 0.6, 0.9)
+        return false
+    }
+    ultUsed += 1
+    banner(tr("EMBER NOVA!", "NOVA DE BRASA!"))
+    playSound("ult-nova", 0.98, 0.85)
+    shake(12.0)
+    emitEvent("ult-used", ultUsed)
+    for (player in [1, 2]) {
+        val id = heroId(player)
+        if (!id.isAlive()) { continue }
+        burst(id.pos(), 42, "ember-particle", 330.0)
+        healEntity(id, entityMaxHealth(id) * 0.18)
+        for (foe in queryEntities("enemy")) {
+            if (!entityAlive(foe)) { continue }
+            val dist = (foe.pos() - id.pos()).magnitude()
+            if (dist < 230.0) {
+                val falloff = 1.0 - dist / 460.0
+                damageFoe(foe, 150.0 * falloff, player, false)
+            }
+        }
+    }
+    // Consume the charge only now: while it sits at 100 the nova's own
+    // kills cannot refund it (gainUltCharge no-ops at full charge).
+    ultCharge = 0.0
+    achUltimate = unlockAchievement(achUltimate,
+        tr("Two Flames, One Nova", "Dos llamas, una nova"))
+    return true
+}
+
+// --- Companion growth: the ember sprite levels with the party.
+// Lv2 hotter zaps (counter), Lv3 heal pulse, Lv5 aegis gift. --------
+
+fun companionXpForNext(): Int = 40 + companionLevel * 35
+
+fun gainCompanionXp(amount: Int) {
+    companionXp += amount
+    while (companionXp >= companionXpForNext() && companionLevel < 8) {
+        companionXp -= companionXpForNext()
+        companionLevel += 1
+        banner(tr("Companion level ", "Companero nivel ") +
+            toString(companionLevel) + " — " + companionAbilityName())
+        playSound("companion-level", 0.9, 1.15)
+        emitEvent("companion-level", companionLevel)
+        if (companionLevel >= 5) {
+            achCompanionBond = unlockAchievement(achCompanionBond,
+                tr("Ember Bond", "Vinculo de brasa"))
+        }
+        unlockJournalEntry(21)
+    }
+}
+
+fun companionAbilityName(): String = when {
+    companionLevel >= 5 -> tr("Aegis gift", "Don de egida")
+    companionLevel >= 3 -> tr("Heal pulse", "Pulso sanador")
+    companionLevel >= 2 -> tr("Hotter zaps", "Zaps mas calientes")
+    else -> tr("Ember zap", "Zap de brasa")
+}
+
+fun updateCompanionGrowth(dt: Float) {
+    if (companionLevel < 3) { return }
+    companionHealTimer -= dt
+    if (companionHealTimer > 0.0) { return }
+    companionHealTimer = 9.0
+    for (player in [1, 2]) {
+        val id = heroId(player)
+        if (!id.isAlive() || heroDowned(player)) { continue }
+        healEntity(id, 6.0 + companionLevel * 2.0)
+        floatText(id.pos(), tr("SPRITE MEND", "REPARO DEL ESPIRITU"),
+            Palette.health)
+        if (companionLevel >= 5) {
+            if (player == 1) {
+                shield1 = min(40.0, shield1 + 12.0)
+            } else {
+                shield2 = min(40.0, shield2 + 12.0)
+            }
+        }
+    }
+    playSound("companion-mend", 0.55, 1.25)
+}
+
+// --- Caravans: a merchant crosses the dark every ~75s. J trades
+// (shards at a discount, potions), K escorts: survive the ambush
+// pack it attracts and get paid. Ignoring it is also a choice. -----
+
+fun updateCaravan(dt: Float) {
+    if (caravanState == 0) {
+        caravanTimer -= dt
+        if (caravanTimer <= 0.0) {
+            caravanState = 1
+            caravanTimerLeft = 25.0
+            banner(tr("A caravan lanterns the court — H trade, X escort",
+                "Una caravana ilumina el patio — H comerciar, X escoltar"))
+            say(tr("Caravan master", "Maestro de caravana"), tr(
+                "Shards cheap, heroes. Or walk us through and earn more.",
+                "Fragmentos baratos, heroes. O escoltennos y ganen mas."))
+            playSound("caravan-bell", 0.85, 1.05)
+            emitEvent("caravan", 1)
+        }
+        return
+    }
+    caravanTimerLeft -= dt
+    if (caravanState == 1 && caravanTimerLeft <= 0.0) {
+        caravanState = 0
+        caravanTimer = 75.0
+        banner(tr("The caravan moves on", "La caravana sigue su camino"))
+        emitEvent("caravan-left", 1)
+    }
+    if (caravanState == 2 && entityCount("enemy") == 0) {
+        caravanState = 0
+        caravanTimer = 75.0
+        caravansHelped += 1
+        val pay = 120 + night * 15
+        gold += pay
+        goldEarnedTotal += pay
+        shards += 4
+        gainRep(1, 6)
+        banner(tr("Caravan safe! +", "Caravana a salvo! +") +
+            toString(pay) + tr(" gold", " de oro"))
+        playSound("caravan-safe", 0.9, 1.1)
+        emitEvent("caravan-escorted", caravansHelped)
+        achCaravanFriend = unlockAchievement(achCaravanFriend,
+            tr("Lantern Friend", "Amigo de los faroles"))
+        unlockJournalEntry(22)
+    }
+}
+
+fun caravanTrade(): Bool {
+    if (caravanState != 1) {
+        banner(tr("No caravan to trade with", "Sin caravana para comerciar"))
+        return false
+    }
+    if (gold < 60) {
+        banner(tr("Caravan shards cost 60 gold",
+            "Los fragmentos de caravana cuestan 60 de oro"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    gold -= 60
+    shards += 5
+    potions += 1
+    caravanState = 0
+    caravanTimer = 75.0
+    caravansHelped += 1
+    banner(tr("Traded: +5 shards, +1 potion",
+        "Comercio: +5 fragmentos, +1 pocion"))
+    playSound("coin", 0.85, 1.15)
+    emitEvent("caravan-trade", caravansHelped)
+    return true
+}
+
+fun caravanEscort(): Bool {
+    if (caravanState != 1) {
+        banner(tr("No caravan to escort", "Sin caravana para escoltar"))
+        return false
+    }
+    caravanState = 2
+    caravanTimerLeft = 90.0
+    banner(tr("Escort! The dark smells lantern oil",
+        "Escolta! La oscuridad huele el aceite"))
+    playSound("wave-horn", 0.9, 0.85)
+    emitEvent("caravan-escort-start", night)
+    val pack = 4 + night
+    for (i in 0 until pack) {
+        val angle = i * 6.28318 / pack
+        val x = hero1Id.pos().x + cos(angle) * 340.0
+        val y = hero1Id.pos().y + sin(angle) * 340.0
+        spawnFoeByName(if (i % 3 == 0) { "STALKER" } else { "HUSK" }, x, y)
+    }
+    return true
+}
+
+// --- Transmutation: three satchel pieces become one of the next
+// rarity (inventory key U). The gear table is the only loot source,
+// so the result is a real named piece, never a stat blob. -----------
+
+fun transmuteSatchel(): Bool {
+    if (satchelCount() < 3) {
+        banner(tr("Transmute needs 3 satchel pieces",
+            "Transmutar necesita 3 piezas de la mochila"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    var bestRarity = 0
+    var removed = 0
+    // Remove the three weakest pieces first (salvage order), tracking
+    // the best rarity fed into the transmutation.
+    for (round in 0 until 3) {
+        var weakestIndex = -1
+        var weakestRarity = 99
+        for (index in 1 until 13) {
+            val gearId = satchelGear(index)
+            if (gearId <= 0) { continue }
+            val rarity = gearRarityOf(gearId)
+            if (rarity < weakestRarity) {
+                weakestRarity = rarity
+                weakestIndex = index
+            }
+        }
+        if (weakestIndex < 0) { break }
+        if (weakestRarity > bestRarity) { bestRarity = weakestRarity }
+        setSatchel(weakestIndex, 0, 0)
+        removed += 1
+    }
+    if (removed < 3) { return false }
+    val targetRarity = if (bestRarity + 1 > 4) { 4 } else { bestRarity + 1 }
+    val gearId = gearIdOfRarity(targetRarity)
+    grantGearAt(gearId, 1 + rngInt(6, "loot"),
+        hero1Id.pos().x, hero1Id.pos().y)
+    transmutations += 1
+    banner(tr("Transmuted into ", "Transmutado en ") + gearName(gearId))
+    playSound("transmute", 0.92, 1.08)
+    emitEvent("transmute", transmutations)
+    return true
+}
+
+fun gearIdOfRarity(rarity: Int): Int {
+    for (gearId in 1 until 25) {
+        if (gearRarityOf(gearId) == rarity) { return gearId }
+    }
+    return 1
+}
+
+// --- Act-2 kill hook + per-tick update + HUD line. -------------------
+
+fun onFoeKilledAct2(kind: String, at: Vec2, eliteAffix: Int,
+                     wasBoss: Bool, ash: Int) {
+    gainUltCharge(if (eliteAffix > 0) { 9.0 } else { 3.5 })
+    gainCompanionXp(if (eliteAffix > 0) { 6 } else { 2 })
+    if (ash > 0) {
+        ashTouchedSlain += 1
+        emitEvent("ash-slain", ashTouchedSlain)
+    }
+    if (act >= 2) {
+        val bonus = actGoldMultiplier() - 1
+        if (bonus > 0) {
+            gold += bonus * 3
+            goldEarnedTotal += bonus * 3
+        }
+    }
+    maybeDropRelic(kind, eliteAffix, at)
+    if (wasBoss) { onBossKilledAct2() }
+}
+
+fun updateAct2Systems(dt: Float) {
+    updateShrineTrial(dt)
+    updateWingEvents(dt)
+    updateAshTouched(dt)
+    updateCompanionGrowth(dt)
+    updateCaravan(dt)
+    gainUltCharge(dt * 0.35)
+}
+
+fun drawAct2Hud() {
+    val x = 14.0
+    val y = 716.0
+    drawText(x, y, actName() +
+        if (act >= 2) {
+            tr(" · relics ", " · reliquias ") + toString(relicsFound) + "/4"
+        } else {
+            ""
+        } +
+        tr(" · sprite Lv", " · espiritu Nv") + toString(companionLevel),
+        14.0, Palette.muted, 21)
+    drawText(x + 430.0, y, tr("NOVA ", "NOVA ") +
+        toString(int(ultCharge)) + "%", 14.0,
+        if (ultCharge >= 100.0) { Palette.accent } else { Palette.muted }, 21)
+    drawBar(x + 520.0, y - 12.0, 150.0, 10.0, ultCharge / 100.0,
+        Palette.accent, Palette.panel, 21)
+    if (caravanState == 1) {
+        drawText(x + 700.0, y,
+            tr("CARAVAN H/X ", "CARAVANA H/X ") +
+                toString(int(caravanTimerLeft)) + "s",
+            14.0, Palette.good, 21)
+    }
+}
+
+fun startAct2Run() {
+    ultCharge = 0.0
+    caravanState = 0
+    caravanTimer = 75.0
+    wingEventTimer = 50.0
+    companionHealTimer = 0.0
+    emitEvent("act2-run", act)
+}
+
+
+// --- Elder topics + wing events (wave 7, second half). -------------
+// After the quest chain, talking to Maren cycles lore topics that
+// react to factions, act and journal progress — dialogue as a read
+// of game state, not a static script. Wing events fire on a timer
+// and depend on the procedural wing's role, so the wing is a place
+// with behaviour, not just geometry.
+
+var elderTopic = 0
+var topicsHeard = 0
+var wingEventTimer = 50.0
+var wingEventsFired = 0
+
+fun elderTopicCount(): Int = 6
+
+fun elderTopicLine(topic: Int): String = when (topic % elderTopicCount()) {
+    0 -> if (act >= 2) {
+        tr("The deep hums under the floorboards. You hear it too.",
+            "La profundidad zumba bajo el suelo. Ustedes tambien la oyen.")
+    } else {
+        tr("When the Emberlord falls, come back. There is more below.",
+            "Cuando caiga el Senor de las brasas, vuelvan. Hay mas abajo.")
+    }
+    1 -> if (repAshCourt >= 40) {
+        tr("The Ash Court sent a gift. I burned it, politely.",
+            "La Corte de ceniza envio un regalo. Lo queme, con cortesia.")
+    } else {
+        tr("The Ash Court respects only kills. Starve it of both.",
+            "La Corte de ceniza solo respeta muertes. No le den ninguna.")
+    }
+    2 -> if (companionLevel >= 3) {
+        tr("Your sprite mends you now. Feed it victories, it remembers.",
+            "Su espiritu ya los repara. Alimentenlo con victorias.")
+    } else {
+        tr("That sprite chose you. Sprites are never wrong, only early.",
+            "Ese espiritu los eligio. Nunca se equivoca, solo llega temprano.")
+    }
+    3 -> if (relicsFound > 0) {
+        tr("Relics sing lower than shards. Four of them hold the fire.",
+            "Las reliquias cantan mas bajo. Cuatro sujetan el fuego.")
+    } else {
+        tr("Shards sing when they are near. Relics hum. Learn both.",
+            "Los fragmentos cantan cerca. Las reliquias zumban. Aprendan ambos.")
+    }
+    4 -> if (caravansHelped > 0) {
+        tr("The caravan master asks for you by name now.",
+            "El maestro de caravana ya pregunta por ustedes por nombre.")
+    } else {
+        tr("Lanterns in the court mean a caravan. Trade or escort.",
+            "Faroles en el patio: caravana. Comercien o escolten.")
+    }
+    else -> if (journalUnlocked >= 18) {
+        tr("You keep the journal better than the Wardens did.",
+            "Llevan el diario mejor que los Guardianes.")
+    } else {
+        tr("Write it down, children. The dungeon forgets; paper does not.",
+            "Escribanlo, ninos. La mazmorra olvida; el papel no.")
+    }
+}
+
+fun talkElderTopic() {
+    say("Elder Maren", elderTopicLine(elderTopic))
+    elderTopic += 1
+    topicsHeard += 1
+    playSound("elder-talk", 0.7, 1.0)
+    emitEvent("elder-topic", topicsHeard)
+    if (topicsHeard >= 6) {
+        unlockJournalEntry(10)
+    }
+}
+
+fun wingEventName(): String = when (wingIndex % 3) {
+    0 -> tr("Torch blessing", "Bendicion de antorchas")
+    1 -> tr("Trap surge", "Oleada de trampas")
+    else -> tr("Chest rain", "Lluvia de cofres")
+}
+
+fun fireWingEvent() {
+    wingEventsFired += 1
+    banner(wingName() + ": " + wingEventName())
+    emitEvent("wing-event", wingEventsFired)
+    when (wingIndex % 3) {
+        0 -> {
+            for (player in [1, 2]) {
+                val id = heroId(player)
+                if (id.isAlive() && !heroDowned(player)) {
+                    healEntity(id, 22.0)
+                    floatText(id.pos(), tr("BLESSED", "BENDECIDO"),
+                        Palette.health)
+                }
+            }
+            playSound("shrine-blessing", 0.85, 1.1)
+        }
+        1 -> {
+            for (i in 0 until 3) {
+                val angle = i * 2.094
+                spawnFoeByName("STALKER",
+                    hero1Id.pos().x + cos(angle) * 320.0,
+                    hero1Id.pos().y + sin(angle) * 320.0)
+            }
+            playSound("trap-surge", 0.85, 0.8)
+        }
+        else -> {
+            gold += 45
+            goldEarnedTotal += 45
+            shards += 2
+            banner(tr("Chest rain: +45 gold, +2 shards",
+                "Lluvia de cofres: +45 de oro, +2 fragmentos"))
+            playSound("coin", 0.9, 1.2)
+        }
+    }
+}
+
+fun updateWingEvents(dt: Float) {
+    wingEventTimer -= dt
+    if (wingEventTimer <= 0.0) {
+        wingEventTimer = 50.0
+        fireWingEvent()
+    }
+}
+
+
+// --- Shrine trials ---------------------------------------------------
+// After the shrine is cleansed, interacting there can start a trial:
+// three packs converge on the flame; clear them all and the Wardens
+// pay in gold, shards and reputation. Trials scale with the night
+// and act, and cool down so the blessing stays available between.
+
+var trialState = 0
+var trialPack = 0
+var trialCooldown = 0.0
+var trialsWon = 0
+var achTrial = 0
+
+fun trialPackSize(): Int = 3 + night + act
+
+fun startShrineTrial(): Bool {
+    if (shrineCleansed == 0) { return false }
+    if (trialState == 1) {
+        banner(tr("Trial in progress — defend the flame!",
+            "Prueba en curso — defiendan la llama!"))
+        return false
+    }
+    if (trialCooldown > 0.0) {
+        banner(tr("The flame rests ", "La llama descansa ") +
+            toString(int(trialCooldown) + 1) + "s")
+        return false
+    }
+    trialState = 1
+    trialPack = 0
+    banner(tr("SHRINE TRIAL — three packs come",
+        "PRUEBA DEL SANTUARIO — vienen tres manadas"))
+    say("Shrine", tr("Two flames. Hold the circle.",
+        "Dos llamas. Mantengan el circulo."))
+    playSound("trial-start", 0.92, 0.85)
+    emitEvent("trial-start", night)
+    spawnTrialPack()
+    return true
+}
+
+fun spawnTrialPack() {
+    trialPack += 1
+    val size = trialPackSize()
+    for (i in 0 until size) {
+        val angle = i * 6.28318 / size + trialPack * 0.7
+        val kind = when {
+            trialPack == 3 && i == 0 -> "WARDEN"
+            i % 3 == 0 -> "STALKER"
+            i % 3 == 1 -> "HUSK"
+            else -> "WISP"
+        }
+        spawnFoeByName(kind,
+            shrineId.pos().x + cos(angle) * 340.0,
+            shrineId.pos().y + sin(angle) * 340.0)
+    }
+    banner(tr("Trial pack ", "Manada de prueba ") +
+        toString(trialPack) + "/3")
+    playSound("wave-horn", 0.88, 0.9)
+    emitEvent("trial-pack", trialPack)
+}
+
+fun updateShrineTrial(dt: Float) {
+    trialCooldown = max(0.0, trialCooldown - dt)
+    if (trialState == 0) { return }
+    if (entityCount("enemy") > 0) { return }
+    if (trialPack < 3) {
+        spawnTrialPack()
+        return
+    }
+    trialState = 0
+    trialCooldown = 90.0
+    trialsWon += 1
+    val pay = 90 + night * 20 + act * 40
+    gold += pay
+    goldEarnedTotal += pay
+    shards += 3
+    gainRep(2, 8)
+    banner(tr("Trial won! +", "Prueba ganada! +") + toString(pay) +
+        tr(" gold", " de oro"))
+    say("Shrine", tr("The flame stands taller.",
+        "La llama arde mas alta."))
+    playSound("trial-won", 0.95, 1.1)
+    emitEvent("trial-won", trialsWon)
+    achTrial = unlockAchievement(achTrial,
+        tr("Flame Keeper", "Guardian de la llama"))
+    unlockJournalEntry(11)
+}
+
+// --- Wave-7 per-tick update, kill hook, run lifecycle -------------------------
+
+fun updateWave7Systems(dt: Float) {
+    updateAct2Systems(dt)
+    updateDirector(dt)
+    updateMutator(dt)
+    updateFactions()
+    // Journal entries tied to plain counters, checked once a second
+    // through the meta timer the wave-6 achievements already use.
+    if (metaTimer <= 0.0) {
+        if (kills >= 25) { unlockJournalEntry(12) }
+        if (revives >= 1) { unlockJournalEntry(11) }
+        if (bountiesDone >= 1) { unlockJournalEntry(14) }
+        if (totalTalentRanks() >= 3) { unlockJournalEntry(15) }
+        if (companionZaps >= 10) { unlockJournalEntry(16) }
+        if (weather != 0) { unlockJournalEntry(17) }
+        if (victories >= 1) { unlockJournalEntry(18) }
+        if (directorEvents >= 3) {
+            achDirectorSurvivor = unlockAchievement(achDirectorSurvivor,
+                tr("Peak Survivor", "Sobreviviente del pico"))
+        }
+    }
+}
+
+// One hook from killFoe: gear drops, elite rewards, faction feeds and
+// the greed affix. Keeping it here means killFoe stays readable and
+// every wave-7 kill effect is in exactly one place.
+fun onFoeKilledWave7(kind: String, at: Vec2, eliteAffix: Int, wasBoss: Bool) {
+    if (mutator == 4) {
+        gold += 6
+        goldEarnedTotal += 6
+    }
+    val greed = gearGreedBonus()
+    if (greed > 0) {
+        gold += greed
+        goldEarnedTotal += greed
+    }
+    gainRep(3, 1)
+    if (eliteAffix > 0) { onEliteKilled(kind, at, eliteAffix) }
+    maybeDropGear(kind, at, eliteAffix, wasBoss)
+    if (wasBoss) {
+        gainRep(1, 25)
+        gainRep(2, 20)
+        unlockJournalEntry(18)
+    }
+}
+
+fun startWave7Run() {
+    directorStress = 0.35
+    directorPhase = 0
+    directorPhaseTimer = 0.0
+    directorWindowTimer = 0.0
+    lastKillsSeen = 0
+    lastQuestsSeen = questsTurnedIn
+    lastBountiesSeen = bountiesDone
+    lastShrineSeen = shrineCleansed
+    mutator = 0
+    stormTimer = 0.0
+    banner(wingName() + " — " + wingRoleName())
+    say("Elder Maren", factionDialogue())
+    emitEvent("wave7-run", wingIndex)
+    startAct2Run()
+    if (wingIndex >= 0) {
+        achWingWalker = unlockAchievement(achWingWalker,
+            tr("Wing Walker", "Caminante de alas"))
+    }
+    unlockJournalEntry(2)
+}
+
+// HUD additions: director stress bar (the legacy threat readout), the
+// mutator line, elite markers and the most-threatening-foe marker.
+fun drawWave7Hud() {
+    val x = 14.0
+    val y = 742.0
+    drawText(x, y, tr("DIRECTOR ", "DIRECTOR ") + directorPhaseName(),
+        14.0, Palette.muted, 21)
+    drawBar(x + 150.0, y - 12.0, 170.0, 10.0, directorStress,
+        if (directorStress > 0.7) { Palette.danger } else { Palette.accent },
+        Palette.panel, 21)
+    if (mutator != 0) {
+        drawText(x + 340.0, y, mutatorName(), 14.0, Palette.ember, 21)
+    }
+    for (foe in queryEntities("enemy")) {
+        val elite = foe.dataInt("elite", 0)
+        if (elite > 0 && entityAlive(foe)) {
+            drawCircle(entityX(foe), entityY(foe) - 34.0, 8.0,
+                Palette.gold, 24)
+            drawText(entityX(foe) - 5.0, entityY(foe) - 28.0, "!",
+                14.0, Palette.background, 25)
+            drawText(entityX(foe) - 30.0, entityY(foe) - 46.0,
+                eliteAffixName(elite), 13.0, Palette.gold, 25)
+        }
+    }
+    val threat = mostThreateningFoe()
+    if (threat > 0 && entityAlive(threat) && hasTag(threat, "boss")) {
+        drawText(entityX(threat) - 34.0, entityY(threat) - 58.0,
+            tr("THREAT", "AMENAZA"), 13.0, Palette.danger, 25)
+    }
+    drawAct2Hud()
+}
+
+fun drawGearLine(slot: Int, x: Float, y: Float) {
+    val gearId = equippedGear(slot)
+    val affix = equippedAffix(slot)
+    drawText(x, y, gearSlotName(slot) + ":", 17.0, Palette.muted, 42)
+    if (gearId == 0) {
+        drawText(x + 130.0, y, tr("(empty — elites drop gear)",
+            "(vacia — los elites sueltan equipo)"), 17.0, Palette.muted, 42)
+        return
+    }
+    drawText(x + 130.0, y,
+        gearName(gearId) + " " + affixName(affix) + "  [" +
+            gearRarityName(gearRarityOf(gearId)) + "]",
+        18.0, gearRarityColor(gearRarityOf(gearId)), 42)
+    drawText(x + 130.0, y + 24.0, gearFlavor(gearId), 14.0,
+        Palette.muted, 42)
+}
+
+fun drawInventoryScene() {
+    drawWorld()
+    drawRect(0.0, 0.0, worldWidth, worldHeight, "#aa000000", 40)
+    drawRect(150.0, 50.0, 980.0, 700.0, panelColor(), 41)
+    val title = if (inventoryTab == 0) {
+        tr("PARTY GEAR", "EQUIPO DEL GRUPO")
+    } else if (inventoryTab == 1) {
+        tr("FACTIONS & DIRECTOR", "FACCIONES Y DIRECTOR")
+    } else {
+        tr("JOURNAL", "DIARIO")
+    }
+    drawText(300.0, 112.0, title, 36.0 * textScale, Palette.accent, 42)
+    drawText(300.0, 146.0,
+        tr("TAB pages · 1-9/0 equip · N salvage · U transmute 3 · ESC back",
+            "TAB paginas · 1-9/0 equipar · N desguazar · ESC volver"),
+        16.0, Palette.muted, 42)
+    if (inventoryTab == 0) {
+        drawGearLine(1, 300.0, 200.0)
+        drawGearLine(2, 300.0, 262.0)
+        drawGearLine(3, 300.0, 324.0)
+        drawText(300.0, 392.0,
+            tr("Damage +", "Dano +") + toString(int(gearDamageBonus())) +
+                tr("   Armor +", "   Armadura +") +
+                toString(int(gearArmorBonus())) +
+                tr("   Crit +", "   Critico +") +
+                toString(int(gearCritBonus() * 100.0)) + "%" +
+                tr("   Speed +", "   Velocidad +") +
+                toString(int(gearSpeedBonus())),
+            17.0, Palette.text, 42)
+        drawText(300.0, 436.0,
+            tr("Satchel ", "Mochila ") + toString(satchelCount()) + "/12" +
+                tr("   Found ", "   Hallados ") + toString(gearFound) +
+                tr("   Salvaged ", "   Desguazados ") +
+                toString(gearSalvaged),
+            17.0, Palette.muted, 42)
+        for (index in 1 until 13) {
+            val gearId = satchelGear(index)
+            val col = int((index - 1) / 6)
+            val row = (index - 1) % 6
+            val x = 300.0 + col * 430.0
+            val y = 478.0 + row * 38.0
+            val key = if (index <= 9) { toString(index) } else if (index == 10) {
+                "0"
+            } else {
+                "-"
+            }
+            if (gearId == 0) {
+                drawText(x, y, key + ". —", 16.0, Palette.muted, 42)
+            } else {
+                drawText(x, y,
+                    key + ". " + gearName(gearId) + " " +
+                        affixName(satchelAffix(index)) + " [" +
+                        gearRarityName(gearRarityOf(gearId)) + "]",
+                    16.0, gearRarityColor(gearRarityOf(gearId)), 42)
+            }
+        }
+    } else if (inventoryTab == 1) {
+        for (faction in [1, 2, 3]) {
+            val y = 200.0 + (faction - 1) * 96.0
+            drawText(300.0, y, factionName(faction), 21.0, Palette.text, 42)
+            drawText(620.0, y, factionRankName(faction), 19.0,
+                Palette.accent, 42)
+            drawBar(300.0, y + 16.0, 620.0, 14.0,
+                factionRep(faction) / 100.0, Palette.ember, "#2a2340", 42)
+            drawText(300.0, y + 56.0,
+                toString(factionRep(faction)) + "/100", 15.0,
+                Palette.muted, 42)
+        }
+        drawText(300.0, 520.0,
+            tr("Director: ", "Director: ") + directorPhaseName() +
+                tr("   Stress ", "   Estres ") +
+                toString(int(directorStress * 100.0)) + "%" +
+                tr("   Mercies ", "   Treguas ") +
+                toString(directorMercies) +
+                tr("   Pressures ", "   Presiones ") +
+                toString(directorPressures),
+            18.0, Palette.text, 42)
+        drawBar(300.0, 538.0, 620.0, 14.0, directorStress,
+            Palette.accent, "#2a2340", 42)
+        drawText(300.0, 592.0,
+            tr("Wing: ", "Ala: ") + wingName() + " (" + wingRoleName() +
+                tr(")   Mutator: ", ")   Mutador: ") + mutatorName(),
+            18.0, Palette.text, 42)
+        drawText(300.0, 626.0, mutatorDescription(), 16.0,
+            Palette.muted, 42)
+        drawText(300.0, 668.0,
+            tr("Elites slain ", "Elites caidos ") + toString(elitesSlain) +
+                tr("   Blessings ", "   Bendiciones ") +
+                toString(factionBlessings),
+            17.0, Palette.muted, 42)
+    } else {
+        val entry = journalPage + 1
+        drawText(300.0, 210.0,
+            toString(entry) + "/" + toString(journalUnlocked) + "  " +
+                journalTitle(entry),
+            26.0, Palette.accent, 42)
+        drawText(300.0, 262.0, journalBody(entry), 18.0, Palette.text, 42)
+        drawText(300.0, 340.0,
+            tr("LEFT/RIGHT turn pages. Entries unlock as you play:",
+                "IZQ/DER pasar paginas. Se desbloquean jugando:"),
+            16.0, Palette.muted, 42)
+        for (index in 1 until 19) {
+            val col = int((index - 1) / 9)
+            val row = (index - 1) % 9
+            val x = 300.0 + col * 430.0
+            val y = 386.0 + row * 34.0
+            if (index <= journalUnlocked) {
+                drawText(x, y, toString(index) + ". " + journalTitle(index),
+                    16.0, Palette.text, 42)
+            } else {
+                drawText(x, y, toString(index) + ". ???", 16.0,
+                    Palette.muted, 42)
+            }
+        }
+    }
+}
+
+scene inventory {
+    enter {
+        playSound("menu-open", 0.6, 1.08)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("v")) {
+            scenePop()
+            playSound("resume", 0.6, 1.1)
+            return
+        }
+        if (keyPressed("tab") || keyPressed("x")) {
+            inventoryTab = (inventoryTab + 1) % 3
+            playSound("menu-move", 0.55, 1.1)
+        }
+        if (inventoryTab == 0) {
+            for (index in 1 until 10) {
+                if (keyPressed(toString(index))) { equipFromSatchel(index) }
+            }
+            if (keyPressed("0")) { equipFromSatchel(10) }
+            if (keyPressed("n")) { salvageWeakest() }
+            if (keyPressed("u")) { transmuteSatchel() }
+        }
+        if (inventoryTab == 2) {
+            if (keyPressed("right") && journalPage < journalUnlocked - 1) {
+                journalPage += 1
+                playSound("page", 0.55, 1.05)
+            }
+            if (keyPressed("left") && journalPage > 0) {
+                journalPage -= 1
+                playSound("page", 0.55, 0.95)
+            }
+        }
+    }
+    draw {
+        drawInventoryScene()
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Scenes: menu / help / game / pause / victory / defeat, declared in Rotlang.
@@ -3607,7 +6320,16 @@ scene help {
             Palette.health, 10)
         drawText(300.0, 552.0, "If both fall, the ember fades.", 20.0,
             Palette.danger, 10)
-        drawText(300.0, 630.0, "ESC — back", 20.0, Palette.muted, 10)
+        drawText(300.0, 596.0,
+            "Party: V gear/journal, N salvage, Z Ember Nova,",
+            19.0, Palette.accent, 10)
+        drawText(300.0, 624.0,
+            "H/X caravan, M sprite stance, T talents, B bounty, C codex.",
+            19.0, Palette.accent, 10)
+        drawText(300.0, 664.0,
+            "Act II opens when the Emberlord falls. Hunt the relics.",
+            19.0, Palette.ember, 10)
+        drawText(300.0, 696.0, "ESC — back", 20.0, Palette.muted, 10)
     }
 }
 
@@ -3636,6 +6358,16 @@ scene game {
         if (keyPressed("9")) { buyFromElder(9) }
         if (keyPressed("0")) { buyFromElder(0) }
         if (keyPressed("b")) { bountyBoard() }
+        if (keyPressed("v")) {
+            scenePush("inventory")
+            sceneEnter("inventory")
+            return
+        }
+        if (keyPressed("n")) { salvageWeakest() }
+        if (keyPressed("z")) { tryUltimate() }
+        if (keyPressed("h")) { caravanTrade() }
+        if (keyPressed("x")) { caravanEscort() }
+        if (keyPressed("m")) { cycleCompanionStance() }
         if (keyPressed("r")) { useElixir(1) }
         if (keyPressed("y")) { useElixir(2) }
         if (keyPressed("o")) { useElixir(3) }
@@ -3834,11 +6566,11 @@ scene codex {
         drawProceduralBanner(1036.0, 90.0, achievementsUnlocked + 11)
         drawText(470.0, 120.0, tr("CODEX", "CODICE"), 42.0 * textScale,
             Palette.accent, 10)
-        drawText(470.0, 156.0, partyTitle() + "  ·  " +
-            toString(achievementsUnlocked) + "/15 " +
+        drawText(470.0, 156.0, titleLine() + "  ·  " +
+            toString(achievementsUnlocked) + "/26 " +
             tr("achievements", "logros"), 19.0, Palette.text, 10)
         drawText(300.0, 210.0, tr("BESTIARY", "BESTIARIO"), 21.0, Palette.ember, 10)
-        for (index in 0 until 9) {
+        for (index in 0 until 10) {
             val kind = when (index) {
                 0 -> "HUSK"
                 1 -> "WISP"
@@ -3848,21 +6580,22 @@ scene codex {
                 5 -> "BOMBER"
                 6 -> "BRUTE"
                 7 -> "WARDEN"
+                8 -> "REVENANT"
                 else -> "EMBERLORD"
             }
-            val y = 246.0 + index * 34.0
+            val y = 240.0 + index * 30.0
             drawText(300.0, y, foeDisplayName(kind), 18.0 * textScale,
                 Palette.text, 10)
             drawText(560.0, y, foeCodexLine(kind), 15.0 * textScale,
                 Palette.muted, 10)
         }
-        drawText(300.0, 586.0, tr("ACHIEVEMENTS", "LOGROS"), 21.0,
+        drawText(300.0, 552.0, tr("ACHIEVEMENTS", "LOGROS"), 21.0,
             Palette.ember, 10)
-        for (index in 0 until 15) {
-            val col = int(index / 5)
-            val row = index % 5
+        for (index in 0 until 26) {
+            val col = int(index / 9)
+            val row = index % 9
             val x = 300.0 + col * 300.0
-            val y = 622.0 + row * 26.0
+            val y = 584.0 + row * 24.0
             val mark = if (achievementDone(index)) { "[x] " } else { "[ ] " }
             val color = if (achievementDone(index)) {
                 Palette.accent
@@ -3884,6 +6617,7 @@ fun foeCodexLine(kind: String): String = when (kind) {
     "BOMBER" -> tr("Explodes; friendly fire", "Explota; fuego amigo")
     "BRUTE" -> tr("Slams both heroes", "Golpea a ambos heroes")
     "WARDEN" -> tr("Shield must shatter first", "Primero rompe su escudo")
+    "REVENANT" -> tr("Phases out — strike when solid", "Se desvanece — golpea cuando es solido")
     else -> tr("Three phases. Together.", "Tres fases. Juntos.")
 }
 
@@ -3971,7 +6705,7 @@ scene settings {
 // ---------------------------------------------------------------------------
 
 fun boot() {
-    saveSetVersion(3)
+    saveSetVersion(5)
     sceneGo("menu")
     sceneEnter("menu")
 }
@@ -4001,5 +6735,22 @@ fun summary(): String {
         " bounty=" + toString(bountyKind) + ":" + toString(bountyProgress) +
         "/" + toString(bountyTarget) +
         " weather=" + toString(weather) +
-        " achievements=" + toString(achievementsUnlocked)
+        " achievements=" + toString(achievementsUnlocked) +
+        " wing=" + toString(wingIndex) +
+        " mutator=" + toString(mutator) +
+        " director=" + toString(directorPhase) + ":" +
+        toString(int(directorStress * 100.0)) +
+        " gear=" + toString(gearWeapon) + "/" + toString(gearArmor) +
+        "/" + toString(gearTrinket) +
+        " satchel=" + toString(satchelCount()) +
+        " elites=" + toString(elitesSlain) +
+        " rep=" + toString(repVillage) + "/" + toString(repWardens) +
+        "/" + toString(repAshCourt) +
+        " journal=" + toString(journalUnlocked) +
+        " act=" + toString(act) +
+        " relics=" + toString(relicsFound) + "/4" +
+        " ult=" + toString(int(ultCharge)) +
+        " sprite=" + toString(companionLevel) +
+        " stance=" + toString(companionStance) +
+        " titleGold=" + toString(titleGoldBonus())
 }
