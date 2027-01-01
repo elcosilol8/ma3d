@@ -31,6 +31,11 @@ public class VulkanNativeTest {
                 "VulkanNativeTest.$testName FAILED operation=${failure.operation} " +
                     "result=${failure.result} (${VulkanMapping.resultName(failure.result)})",
             )
+            failure.printStackTrace()
+            throw failure
+        } catch (failure: RuntimeException) {
+            System.err.println("VulkanNativeTest.$testName FAILED ${failure.javaClass.name}: ${failure.message}")
+            failure.printStackTrace()
             throw failure
         }
 

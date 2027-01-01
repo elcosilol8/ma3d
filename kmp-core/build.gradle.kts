@@ -212,6 +212,9 @@ kotlin {
                 runtimeOnly(libs.junit.vintage)
                 runtimeOnly(libs.junit.platform.launcher)
             }
+            androidInstrumentedTest.dependencies {
+                implementation(kotlin("test"))
+            }
         }
     }
 }
