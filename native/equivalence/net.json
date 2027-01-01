@@ -1,0 +1,78 @@
+{
+ "system": "net",
+ "kotlinSource": "net/src/main/kotlin/dev/ma3d/net/{ForwardErrorCorrection,UdpReliableTransport}.kt",
+ "rustCrate": "ma3d-net",
+ "comparison": "exact bytes; estimator doubles abs tol 1e-9",
+ "reedSolomon": {
+  "dataShards": 4,
+  "parityShards": 2,
+  "dataHex": [
+   "000b16212c37424d58636e79848f9aa5",
+   "25303b46515c67727d88939ea9b4bfca",
+   "4a55606b76818c97a2adb8c3ced9e4ef",
+   "6f7a85909ba6b1bcc7d2dde8f3fe0914"
+  ],
+  "expectedParityHex": [
+   "941a51e0ad421443222934e20d0ead84",
+   "b159f6e8979c61049a9dbe97407d02b4"
+  ]
+ },
+ "packetCodec": {
+  "packet": {
+   "channelId": 3,
+   "packetSequence": 42,
+   "ack": 40,
+   "ackBits": 5,
+   "messageId": 7,
+   "fragmentIndex": 1,
+   "fragmentCount": 3,
+   "payloadHex": "68656c6c6f"
+  },
+  "encodedHex": "334d01032a0000002800000005000000070000000100030068656c6c6f"
+ },
+ "rttEstimator": {
+  "initialRttMillis": 100.0,
+  "trace": [
+   {
+    "sample": 100.0,
+    "smoothed": 100.0,
+    "variation": 50.0,
+    "rto": 300.0
+   },
+   {
+    "sample": 120.0,
+    "smoothed": 102.5,
+    "variation": 42.5,
+    "rto": 272.5
+   },
+   {
+    "sample": 90.0,
+    "smoothed": 100.9375,
+    "variation": 35.0,
+    "rto": 240.9375
+   },
+   {
+    "sample": 200.0,
+    "smoothed": 113.3203125,
+    "variation": 51.015625,
+    "rto": 317.3828125
+   },
+   {
+    "sample": 95.0,
+    "smoothed": 111.0302734375,
+    "variation": 42.841796875,
+    "rto": 282.3974609375
+   }
+  ]
+ },
+ "ackTracker": {
+  "recorded": [
+   10,
+   11,
+   13,
+   14
+  ],
+  "expectedAck": 14,
+  "expectedAckBits": 13
+ }
+}
