@@ -316,6 +316,12 @@ public class GameHostTest {
                 "time",
                 "random",
                 "events",
+                "result",
+                "net",
+                "anim",
+                "ui",
+                "task",
+                "asset",
             ),
             categories,
         )
