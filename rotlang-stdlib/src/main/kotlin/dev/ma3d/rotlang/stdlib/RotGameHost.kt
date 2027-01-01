@@ -2,8 +2,13 @@ package dev.ma3d.rotlang.stdlib
 
 import dev.ma3d.rotlang.HostFunctionDoc
 import dev.ma3d.rotlang.HostRegistry
+import dev.ma3d.rotlang.RotOutcome
 import dev.ma3d.rotlang.RotValue
 import dev.ma3d.rotlang.RotValues
+import dev.ma3d.rotlang.rotErr
+import dev.ma3d.rotlang.rotOk
+import dev.ma3d.rotlang.vm.ScriptModule
+import dev.ma3d.rotlang.vm.VmResult
 import java.security.MessageDigest
 
 /**
@@ -47,7 +52,50 @@ public class RotGameHost(
     public val rng: GameRng = GameRng(seed)
     public val events: GameEvents = GameEvents()
 
+    // Wave 5: multiplayer, animation, UI, structured coroutines and
+    // asset streaming. All deterministic, all driven from Rotlang
+    // through the host API, all empty until a script declares them.
+    public val net: GameNet = GameNet(seed)
+    public val animation: GameAnimation = GameAnimation()
+    public val ui: GameUi = GameUi()
+    public val tasks: GameTasks = GameTasks()
+    public val assets: GameAssets = GameAssets()
+
     private val initialSeed: Long = seed
+    private var lastSceneForTasks: String = ""
+
+    /**
+     * Calls a script function by name, as a typed outcome. Wired by
+     * [bindScript]; task steps, RPC dispatch and UI callbacks use it.
+     */
+    public var scriptInvoker: ((String, List<RotValue>) -> RotOutcome<RotValue>)? = null
+        private set
+
+    /** Binds the game script module so tasks/RPC/UI can call into it. */
+    public fun bindScript(module: ScriptModule) {
+        val invoker: (String, List<RotValue>) -> RotOutcome<RotValue> = { name, args ->
+            when (val result = module.call(name, args)) {
+                is VmResult.Ok -> rotOk(result.value)
+                is VmResult.Err -> rotErr("host.script_error", result.error.message)
+            }
+        }
+        scriptInvoker = invoker
+        tasks.invoker = invoker
+        tasks.eventSink = { name, value -> events.emit(name, value, clock.tick) }
+    }
+
+    /** Invokes a script function, or a typed error when unbound. */
+    public fun invokeScript(
+        name: String,
+        args: List<RotValue> = emptyList(),
+    ): RotOutcome<RotValue> =
+        scriptInvoker?.invoke(name, args)
+            ?: rotErr("host.no_script", "no script bound; call bindScript first")
+
+    /** Appends the UI tree to the draw list at [layer]. */
+    public fun renderUi(layer: Int = 20) {
+        for (command in ui.render(layer)) render.addCommand(command)
+    }
 
     /**
      * Registers every game host function into [registry] (alongside
@@ -55,7 +103,8 @@ public class RotGameHost(
      * catalog. Call once, before compiling the game script: scripts are
      * checked against the signatures registered at compile time.
      */
-    public fun registerInto(registry: HostRegistry): List<HostFunctionDoc> = registerGameHostApi(this, registry)
+    public fun registerInto(registry: HostRegistry): List<HostFunctionDoc> =
+        registerGameHostApi(this, registry) + registerWave5HostApi(this, registry)
 
     /**
      * Starts a tick: installs input (computing pressed/released edges),
@@ -71,6 +120,31 @@ public class RotGameHost(
         scenes.advanceTick()
         render.decayShake()
         render.clear()
+        advanceWave5(dt)
+    }
+
+    /**
+     * Wave-5 subsystem advance, in dependency order: network deliveries
+     * land, animation moves (events join the gameplay event queue),
+     * tasks resume (entity/scene-bound ones auto-cancel first), assets
+     * stream under their byte budget. All no-ops when unused.
+     */
+    private fun advanceWave5(dt: Double) {
+        net.advance(clock.tick)
+        for (fired in animation.advance(dt, clock.tick)) {
+            events.emit("anim:" + fired.name, fired.payload, clock.tick)
+        }
+        if (scenes.current != lastSceneForTasks) {
+            if (lastSceneForTasks.isNotEmpty()) tasks.cancelForScene(lastSceneForTasks)
+            lastSceneForTasks = scenes.current
+        }
+        for (task in tasks.activeTasks()) {
+            if (task.entityId >= 0L && !entities.alive(task.entityId)) {
+                tasks.cancelForEntity(task.entityId)
+            }
+        }
+        tasks.advance(clock.tick, dt)
+        assets.pump(clock.tick)
     }
 
     /** Full restorable copy of the world (see [GameHostSnapshot]). */
@@ -92,6 +166,11 @@ public class RotGameHost(
             currentMusic = audio.currentMusic,
             gravityX = physics.gravityX,
             gravityY = physics.gravityY,
+            net = net.snapshot(),
+            animation = animation.snapshot(),
+            ui = ui.snapshot(),
+            tasks = tasks.snapshot(),
+            assets = assets.snapshot(),
         )
 
     /** Restores a [snapshot]; draw/audio/event queues are cleared. */
@@ -112,6 +191,12 @@ public class RotGameHost(
         audio.drain()
         events.clear()
         physics.setGravity(snapshot.gravityX, snapshot.gravityY)
+        if (snapshot.net != null) net.restore(snapshot.net) else net.reset()
+        if (snapshot.animation != null) animation.restore(snapshot.animation) else animation.reset()
+        if (snapshot.ui != null) ui.restore(snapshot.ui) else ui.reset()
+        if (snapshot.tasks != null) tasks.restore(snapshot.tasks) else tasks.reset()
+        if (snapshot.assets != null) assets.restore(snapshot.assets) else assets.reset()
+        lastSceneForTasks = scenes.current
     }
 
     /** Back to a fresh world with the original seed (new game / tests). */
@@ -126,6 +211,12 @@ public class RotGameHost(
         clock.reset()
         rng.reset(initialSeed)
         events.reset()
+        net.reset()
+        animation.reset()
+        ui.reset()
+        tasks.reset()
+        assets.reset()
+        lastSceneForTasks = ""
     }
 
     /**
@@ -228,6 +319,11 @@ public class RotGameHost(
                 .append('=')
                 .append(state)
         }
+        out.append(';').append(net.hashSummary())
+        out.append(';').append(animation.hashSummary())
+        out.append(';').append(ui.hashSummary())
+        out.append(';').append(tasks.hashSummary())
+        out.append(';').append(assets.hashSummary())
         val digest = MessageDigest.getInstance("SHA-256").digest(out.toString().toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { byte -> "%02x".format(byte) }
     }
