@@ -214,14 +214,96 @@ public object EditorTextStyles {
         )
 }
 
+/**
+ * Ma3d D2 identity palette: minimalist white on pure black, grey chrome,
+ * white accent (Emanuel's chosen direction). Semantic colours stay, but
+ * desaturated so the white/black identity leads. This is the default
+ * theme; [Ma3dDarkPalette] remains selectable as Classic Dark.
+ */
+public val Ma3dD2Palette: EditorPalette =
+    EditorPalette(
+        windowBackground = Color(0xFF000000),
+        panelBackground = Color(0xFF0A0A0A),
+        panelHeader = Color(0xFF141414),
+        panelBorder = Color(0xFF2A2A2A),
+        insetBackground = Color(0xFF050505),
+        fieldBackground = Color(0xFF000000),
+        fieldBorder = Color(0xFF3A3A3A),
+        hoverBackground = Color(0xFF1E1E1E),
+        pressedBackground = Color(0xFF2C2C2C),
+        selectionBackground = Color(0xFF262626),
+        selectionBorder = Color(0xFFFFFFFF),
+        textPrimary = Color(0xFFFFFFFF),
+        textSecondary = Color(0xFFB8B8B8),
+        textDisabled = Color(0xFF6E6E6E),
+        accent = Color(0xFFFFFFFF),
+        accentText = Color(0xFF000000),
+        success = Color(0xFF9BE29B),
+        warning = Color(0xFFFFD479),
+        error = Color(0xFFFF8A80),
+        info = Color(0xFFA8C8EC),
+        axisX = Color(0xFFE05B4B),
+        axisY = Color(0xFF7BC47F),
+        axisZ = Color(0xFF5B8DE0),
+        viewportBackground = Color(0xFF000000),
+        viewportGrid = Color(0xFF1C1C1C),
+        viewportGridMajor = Color(0xFF2E2E2E),
+        nodeWireframe = Color(0xFFC8C8C8),
+        nodeLink = Color(0xFF5A5A5A),
+        splitter = Color(0xFF000000),
+        splitterHover = Color(0xFFFFFFFF),
+        tabActive = Color(0xFF0A0A0A),
+        tabInactive = Color(0xFF050505),
+        menuBackground = Color(0xFF141414),
+        menuBorder = Color(0xFF3A3A3A),
+        scrollbarThumb = Color(0xFF3A3A3A),
+        playActive = Color(0xFF9BE29B),
+    )
+
+/** High-contrast palette: black ground, white text, yellow accent. */
+public val Ma3dHighContrastPalette: EditorPalette =
+    Ma3dD2Palette.copy(
+        panelBackground = Color(0xFF000000),
+        panelHeader = Color(0xFF1A1A1A),
+        panelBorder = Color(0xFF808080),
+        fieldBorder = Color(0xFFB0B0B0),
+        hoverBackground = Color(0xFF2A2A2A),
+        selectionBackground = Color(0xFF333300),
+        selectionBorder = Color(0xFFFFFF00),
+        textSecondary = Color(0xFFE8E8E8),
+        textDisabled = Color(0xFF9A9A9A),
+        accent = Color(0xFFFFFF00),
+        splitterHover = Color(0xFFFFFF00),
+        success = Color(0xFF00FF88),
+        warning = Color(0xFFFFCC00),
+        error = Color(0xFFFF6666),
+        info = Color(0xFF66CCFF),
+        playActive = Color(0xFF00FF88),
+    )
+
+/** Palette for a [dev.ma3d.editor.StudioThemeId] preference value. */
+public fun paletteFor(theme: dev.ma3d.editor.StudioThemeId): EditorPalette =
+    when (theme) {
+        dev.ma3d.editor.StudioThemeId.D2_MONO -> Ma3dD2Palette
+        dev.ma3d.editor.StudioThemeId.CLASSIC_DARK -> Ma3dDarkPalette
+        dev.ma3d.editor.StudioThemeId.HIGH_CONTRAST -> Ma3dHighContrastPalette
+    }
+
 /** Composition local carrying the active [EditorPalette]. */
 public val LocalEditorPalette: androidx.compose.runtime.ProvidableCompositionLocal<EditorPalette> =
-    staticCompositionLocalOf { Ma3dDarkPalette }
+    staticCompositionLocalOf { Ma3dD2Palette }
 
-/** Provides the Ma3d dark palette to [content]. */
+/**
+ * Provides the palette for [theme] to [content]. Default is the D2
+ * identity (white on black); Classic Dark and High Contrast are
+ * preference choices, applied live without restarting Studio.
+ */
 @Composable
-public fun EditorTheme(content: @Composable () -> Unit) {
-    CompositionLocalProvider(LocalEditorPalette provides Ma3dDarkPalette) {
+public fun EditorTheme(
+    theme: dev.ma3d.editor.StudioThemeId = dev.ma3d.editor.StudioThemeId.D2_MONO,
+    content: @Composable () -> Unit,
+) {
+    CompositionLocalProvider(LocalEditorPalette provides paletteFor(theme)) {
         content()
     }
 }

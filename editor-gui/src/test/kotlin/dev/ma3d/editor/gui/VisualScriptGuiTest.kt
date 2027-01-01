@@ -218,8 +218,8 @@ public class VisualScriptGuiTest {
         assertEquals(1280 * 800, pixels.size)
         val colors = distinctColors(pixels)
         assertTrue(colors > 60, "panel looks blank: $colors distinct colours")
-        // Amber accent (selection border / badges) is present.
-        val accentFraction = colorFraction(pixels, 0xFFF0A840.toInt())
+        // D2 identity (wave 7 default): white accent on black chrome.
+        val accentFraction = colorFraction(pixels, 0xFFFFFFFF.toInt(), tolerance = 16)
         assertTrue(accentFraction > 0.0001, "accent missing: $accentFraction")
         // Deterministic: rendering again gives the same hash.
         val again =
@@ -249,13 +249,28 @@ public class VisualScriptGuiTest {
             } ?: return
         assertTrue(distinctColors(historyPixels) > 30)
 
+        // Profiler is fed by real measured frames (wave 7), not seeded data.
+        assertEquals(60, state.renderRealProfilerFrames(60))
+        assertEquals(60, state.visualScript.liveProfiler.size)
         val profilerPixels =
             captureOrSkip(1000, 700) {
                 LiveProfilerPanel(state, Modifier.fillMaxSize(), showHeader = false)
             } ?: return
         assertTrue(distinctColors(profilerPixels) > 40)
-        // Success-green frame bars are drawn.
-        assertTrue(colorFraction(profilerPixels, 0xFF7BC47F.toInt()) > 0.001)
+        // Frame bars are drawn in D2 budget-verdict colours
+        // (success/warning/error). Green-only was the seeded window's
+        // invariant; real measured frames may be over budget on this
+        // machine and legitimately draw warning/error bars, so assert
+        // total verdict-colour bar area at the same threshold.
+        val barFraction =
+            colorFraction(profilerPixels, 0xFF9BE29B.toInt(), tolerance = 32) +
+                colorFraction(profilerPixels, 0xFFFFD479.toInt(), tolerance = 32) +
+                colorFraction(profilerPixels, 0xFFFF8A80.toInt(), tolerance = 32)
+        assertTrue(
+            barFraction > 0.001,
+            "frame bars missing: fraction=$barFraction " +
+                state.visualScript.liveProfiler.summaryLine(),
+        )
 
         val inspectorPixels =
             captureOrSkip(700, 900) {

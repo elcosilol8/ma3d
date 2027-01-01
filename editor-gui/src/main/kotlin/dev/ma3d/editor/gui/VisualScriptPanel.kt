@@ -130,6 +130,24 @@ private fun handleVisualKey(
     visual.altDown = event.isAltPressed
     visual.ctrlDown = event.isCtrlPressed
     if (event.type != KeyEventType.KeyDown) return false
+    if (visual.paletteOpen) {
+        val paletteKey =
+            when {
+                event.key == Key.DirectionDown -> dev.ma3d.editor.PaletteKey.DOWN
+                event.key == Key.DirectionUp -> dev.ma3d.editor.PaletteKey.UP
+                event.key == Key.PageDown -> dev.ma3d.editor.PaletteKey.PAGE_DOWN
+                event.key == Key.PageUp -> dev.ma3d.editor.PaletteKey.PAGE_UP
+                event.key == Key.MoveHome -> dev.ma3d.editor.PaletteKey.HOME
+                event.key == Key.MoveEnd -> dev.ma3d.editor.PaletteKey.END
+                event.key == Key.Enter -> dev.ma3d.editor.PaletteKey.ENTER
+                event.key == Key.Escape -> dev.ma3d.editor.PaletteKey.ESCAPE
+                event.key == Key.Tab -> dev.ma3d.editor.PaletteKey.TAB
+                event.key == Key.F && event.isCtrlPressed ->
+                    dev.ma3d.editor.PaletteKey.FAVOURITE
+                else -> null
+            }
+        if (paletteKey != null) return visual.handlePaletteKey(paletteKey)
+    }
     return handleVisualCtrlKey(visual, event) ?: handleVisualPlainKey(visual, event)
 }
 
@@ -352,6 +370,10 @@ public fun NodePalettePopup(
 ) {
     val palette = LocalEditorPalette.current
     val results = visual.paletteResults()
+    visual.paletteNavigator.setResults(results)
+    val highlightedIndex = visual.paletteNavigator.navigator.highlightedIndex
+    val windowStart = visual.paletteNavigator.navigator.windowStart(12)
+    val window = results.drop(windowStart).take(12)
     Column(
         modifier =
             modifier
@@ -389,7 +411,7 @@ public fun NodePalettePopup(
                 )
             }
             var lastCategory: String? = null
-            for (descriptor in results.take(48)) {
+            for ((offset, descriptor) in window.withIndex()) {
                 if (visual.paletteQuery.isBlank() && descriptor.category.title != lastCategory) {
                     lastCategory = descriptor.category.title
                     BasicText(
@@ -399,13 +421,15 @@ public fun NodePalettePopup(
                         maxLines = 1,
                     )
                 }
-                PaletteRow(visual, descriptor)
+                PaletteRow(visual, descriptor, highlighted = windowStart + offset == highlightedIndex)
             }
         }
         Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             BasicText(
-                text = "Double-click canvas or Ctrl+K to reopen · Esc closes",
+                text =
+                    visual.text("palette.hint") + " · Tab category · Ctrl+F favourite · " +
+                        visual.paletteNavigator.positionLabel(),
                 style = EditorTextStyles.monoSmall,
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
@@ -420,6 +444,7 @@ public fun NodePalettePopup(
 private fun PaletteRow(
     visual: VisualScriptGuiState,
     descriptor: VisualNodeDescriptor,
+    highlighted: Boolean = false,
 ) {
     val palette = LocalEditorPalette.current
     val probe =
@@ -436,7 +461,14 @@ private fun PaletteRow(
         modifier =
             Modifier
                 .fillMaxWidth()
-                .clickable { visual.addNodeFromPalette(descriptor.kind) }
+                .background(
+                    if (highlighted) palette.selectionBackground else androidx.compose.ui.graphics.Color.Transparent,
+                    RoundedCornerShape(4.dp),
+                ).border(
+                    1.dp,
+                    if (highlighted) palette.selectionBorder else androidx.compose.ui.graphics.Color.Transparent,
+                    RoundedCornerShape(4.dp),
+                ).clickable { visual.addNodeFromPalette(descriptor.kind) }
                 .padding(horizontal = 6.dp, vertical = 4.dp)
                 .semantics {
                     contentDescription =
@@ -453,7 +485,14 @@ private fun PaletteRow(
         )
         Spacer(Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f)) {
-            BasicText(text = descriptor.title, style = EditorTextStyles.body, maxLines = 1)
+            BasicText(
+                text = descriptor.title,
+                style =
+                    EditorTextStyles.body.copy(
+                        color = if (highlighted) palette.accent else palette.textPrimary,
+                    ),
+                maxLines = 1,
+            )
             BasicText(
                 text = descriptor.description,
                 style = EditorTextStyles.secondary,

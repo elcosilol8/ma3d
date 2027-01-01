@@ -13,9 +13,12 @@ import dev.ma3d.editor.HotReloadTracker
 import dev.ma3d.editor.InspectorCurve
 import dev.ma3d.editor.InspectorGradient
 import dev.ma3d.editor.LiveProfiler
+import dev.ma3d.editor.NodePaletteNavigator
+import dev.ma3d.editor.PaletteKey
 import dev.ma3d.editor.PlayDebugger
 import dev.ma3d.editor.PlaySession
 import dev.ma3d.editor.PortType
+import dev.ma3d.editor.ProfilerRecorder
 import dev.ma3d.editor.Rgba
 import dev.ma3d.editor.ShortcutCatalog
 import dev.ma3d.editor.StudioLocale
@@ -58,8 +61,18 @@ public class VisualScriptGuiState {
     public var accessibility: AccessibilitySettings = AccessibilitySettings()
         private set
 
-    /** Live profiler window drawn by the profiler panel. */
-    public val liveProfiler: LiveProfiler = LiveProfiler.seeded()
+    /**
+     * Live profiler window drawn by the profiler panel. Starts empty:
+     * frames arrive from real work through [profilerRecorder] (viewport
+     * renders, play steps), never from a seeded demo window.
+     */
+    public val liveProfiler: LiveProfiler = LiveProfiler()
+
+    /** Producer feeding [liveProfiler] with measured frames. */
+    public val profilerRecorder: ProfilerRecorder = ProfilerRecorder(liveProfiler)
+
+    /** Keyboard navigation state for the node palette. */
+    public val paletteNavigator: NodePaletteNavigator = NodePaletteNavigator()
 
     /** Play-in-editor transport (play/pause/step/time scale). */
     public val playSession: PlaySession = PlaySession()
@@ -204,6 +217,7 @@ public class VisualScriptGuiState {
         palettePortFilter = portFilter
         paletteOpen = true
         paletteQuery = ""
+        paletteNavigator.onQueryChanged(paletteResults())
         bump()
     }
 
@@ -215,7 +229,52 @@ public class VisualScriptGuiState {
 
     public fun setPaletteQuery(query: String) {
         paletteQuery = query
+        paletteNavigator.onQueryChanged(paletteResults())
         bump()
+    }
+
+    /** Highlighted palette row index (-1 when there are no results). */
+    public fun paletteHighlightedIndex(): Int {
+        paletteNavigator.setResults(paletteResults())
+        return paletteNavigator.navigator.highlightedIndex
+    }
+
+    /**
+     * Palette keyboard handling: arrows/PageUp/PageDown/Home/End move
+     * the highlight, Tab jumps category, Enter drops the highlighted
+     * node, Escape closes, F toggles the highlighted favourite.
+     * Returns true when the key was consumed.
+     */
+    public fun handlePaletteKey(key: PaletteKey): Boolean {
+        if (!paletteOpen) return false
+        paletteNavigator.setResults(paletteResults())
+        return when (key) {
+            PaletteKey.ENTER -> {
+                val kind = paletteNavigator.highlightedKind() ?: return true
+                addNodeFromPalette(kind)
+                true
+            }
+            PaletteKey.ESCAPE -> {
+                closePalette()
+                true
+            }
+            PaletteKey.TAB -> {
+                paletteNavigator.jumpToNextCategory()
+                bump()
+                true
+            }
+            PaletteKey.FAVOURITE -> {
+                val kind = paletteNavigator.highlightedKind() ?: return true
+                usage.toggleFavourite(kind)
+                bump()
+                true
+            }
+            else -> {
+                val consumed = paletteNavigator.navigator.handleKey(key)
+                if (consumed) bump()
+                consumed
+            }
+        }
     }
 
     /** Palette rows honouring search text and the wire-drag port filter. */
@@ -531,9 +590,23 @@ public class VisualScriptGuiState {
     }
 
     public fun stepFrame() {
-        playSession.stepOnce()
-        playSession.advance(0.0)
+        // Timed for real: the profiler shows what a fixed step costs.
+        profilerRecorder.measureFrame("play-step") {
+            playSession.stepOnce()
+            playSession.advance(0.0)
+        }
         bump(text("play.stepped", mapOf("frame" to playSession.frame)))
+    }
+
+    /** Advances play by a wall-clock delta, timing the fixed steps. */
+    public fun advancePlay(wallDeltaSeconds: Double): Int {
+        if (!playSession.isPlaying) return 0
+        var steps = 0
+        profilerRecorder.measureFrame("play") {
+            steps = playSession.advance(wallDeltaSeconds)
+        }
+        if (steps > 0) bump()
+        return steps
     }
 
     public fun stopPlay() {

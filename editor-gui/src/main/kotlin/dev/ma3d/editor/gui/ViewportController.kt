@@ -122,7 +122,11 @@ public class ViewportBridge(
             if (accepted) {
                 lastRequestKey = key
                 lastError = null
-                state.frameProfiler.record("render", frame.stats.renderMillis)
+                state.recordViewportFrame(
+                    renderMillis = frame.stats.renderMillis,
+                    drawCalls = frame.stats.drawCalls,
+                    triangles = frame.stats.triangles,
+                )
             }
             accepted
         } catch (e: RuntimeException) {
