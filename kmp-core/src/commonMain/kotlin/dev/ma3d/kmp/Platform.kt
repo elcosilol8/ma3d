@@ -32,3 +32,6 @@ public expect fun monotonicNanos(): Long
 
 /** Convenience: true when the host stores the least significant byte first. */
 public fun platformIsLittleEndian(): Boolean = platformEndianness() == PlatformEndianness.LITTLE
+
+/** Which rollout platform this build runs on. For feature gates, never for simulation. */
+public expect fun platformKind(): PlatformKind
