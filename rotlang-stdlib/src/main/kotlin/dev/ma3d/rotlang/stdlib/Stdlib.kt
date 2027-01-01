@@ -46,6 +46,9 @@ public object RotlangStdlib {
         docs += registerDataFormatsLib(registry)
         docs += registerTimeTextLib(registry)
         docs += registerGameLib(registry)
+        docs += registerPersistentLib(registry)
+        docs += registerTimeZoneLib(registry)
+        docs += registerGameMathDeepLib(registry)
         return docs.sortedWith(compareBy({ it.category }, { it.name }))
     }
 
