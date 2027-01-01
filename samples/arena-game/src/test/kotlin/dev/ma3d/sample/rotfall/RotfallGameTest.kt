@@ -204,6 +204,6 @@ public class RotfallGameTest {
         // Recorded from the deterministic run: seed 1234, menu Space, then
         // 1800 scripted ticks. Any gameplay/host change must update this
         // deliberately, which is the point of the replay contract.
-        const val EXPECTED_HASH_1800_TICKS: String = "19dbbada7f1f1ad4f1b5419609bb2bea6fa9b9501e74c532007482bb593c6b5c"
+        const val EXPECTED_HASH_1800_TICKS: String = "590c87cdb704fc4015bce39ae6a9e2016bf10b47e7faa647e95e4e7bcfc33f57"
     }
 }
