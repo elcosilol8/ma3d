@@ -21,3 +21,12 @@
 - No secrets in the repo, ever. The repo is public.
 - Honest numbers: functional tested code only, no padding toward the
   700k envelope.
+
+## Governance, language, DCO
+
+Emanuel owns the vision and the Ma3d brand (ADR-0020). Code and docs
+are in English; Spanish is a first-class translation of the main
+guides. Contributions are open via PR under Apache-2.0 with a
+**Developer Certificate of Origin** sign-off — add
+`Signed-off-by: Your Name <you@example.com>` to each commit
+(`git commit -s`). No CLA. Please follow `CODE_OF_CONDUCT.md`.

@@ -1,0 +1,15 @@
+Ma3d
+Copyright 2026 Emanuel
+
+This product includes software developed by Emanuel (Ma3d).
+
+Ma3d — engine, Rotlang, Ma3d Studio and the Ma3d Toolchain — is
+licensed under the Apache License, Version 2.0 (see LICENSE).
+Open model, no royalties. The Ma3d name and brand belong to Emanuel;
+the Apache-2.0 license does not grant trademark rights.
+
+Third-party dependencies keep their own licenses (see
+docs/dependencies.md and the version catalog): Kotlin and Compose
+Multiplatform (Apache-2.0), LWJGL (BSD-3-Clause), Skiko (Apache-2.0),
+JUnit (EPL-2.0, test only), AndroidX (Apache-2.0). All are compatible
+with Apache-2.0 distribution of Ma3d.

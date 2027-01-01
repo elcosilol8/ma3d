@@ -51,6 +51,9 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: gradle
+      - name: Rust toolchain (Rotlang AOT execution tests)
+        shell: bash
+        run: rustc --version || (curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH")
       - name: Assemble all modules
         shell: bash
         run: ./tools/build.sh
