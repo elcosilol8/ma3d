@@ -29,9 +29,11 @@ public sealed interface TypeExpr {
         public val members: List<TypeExpr>,
     ) : TypeExpr
 
+    /** `(Int) -> Bool`, or `suspend (Int) -> Bool` when [suspend] is set. */
     public data class FunctionType(
         public val parameters: List<TypeExpr>,
         public val returnType: TypeExpr,
+        public val suspend: Boolean = false,
     ) : TypeExpr
 
     public data class Variable(
@@ -68,7 +70,8 @@ public sealed interface TypeExpr {
                 }
             is Union -> members.joinToString(" | ") { it.render() }
             is FunctionType ->
-                "(${parameters.joinToString(", ") { it.render() }}) -> ${returnType.render()}"
+                (if (suspend) "suspend " else "") +
+                    "(${parameters.joinToString(", ") { it.render() }}) -> ${returnType.render()}"
             is Variable -> name
         }
 
@@ -95,6 +98,7 @@ public sealed interface TypeExpr {
                 FunctionType(
                     parameters.map { it.substitute(bindings) },
                     returnType.substitute(bindings),
+                    suspend,
                 )
             is Named -> this
         }
@@ -211,6 +215,17 @@ public fun isAssignableRich(
         return actual.name == expected.name
     }
     if (actual is TypeExpr.FunctionType && expected is TypeExpr.FunctionType) {
+        // A suspend callable only fits a suspend slot; a plain callable fits
+        // both (it simply never suspends), matching Kotlin.
+        if (actual.suspend && !expected.suspend) return false
+        // Brace lambdas carry an implicit `it: Any` parameter; one that
+        // fits a zero-parameter slot is called with Unit for `it` by the
+        // arity-lenient VM, so `suspend { ... }` fits `suspend () -> Unit`.
+        if (expected.parameters.isEmpty() &&
+            actual.parameters == listOf(TypeExpr.ANY)
+        ) {
+            return isAssignableRich(actual.returnType, expected.returnType)
+        }
         if (actual.parameters.size != expected.parameters.size) return false
         val paramsOk =
             actual.parameters
@@ -263,7 +278,9 @@ internal fun unifyType(
         }
         is TypeExpr.Union -> pattern.members.any { unifyType(it, actual, bindings) }
         is TypeExpr.FunctionType -> {
-            if (actual !is TypeExpr.FunctionType) {
+            if (actual is TypeExpr.FunctionType && actual.suspend && !pattern.suspend) {
+                false
+            } else if (actual !is TypeExpr.FunctionType) {
                 actual == TypeExpr.ANY
             } else {
                 pattern.parameters
@@ -314,6 +331,16 @@ private class TypeParser(
 
     private fun parsePrimary(): TypeExpr? {
         skipSpaces()
+        if (text.startsWith("suspend", pos) &&
+            (pos + 7 >= text.length || !text[pos + 7].isLetterOrDigit())
+        ) {
+            val save = pos
+            pos += 7
+            skipSpaces()
+            val inner = parsePrimary()
+            if (inner is TypeExpr.FunctionType) return inner.copy(suspend = true)
+            pos = save
+        }
         if (peek() == '(') {
             pos++
             val params = mutableListOf<TypeExpr>()
