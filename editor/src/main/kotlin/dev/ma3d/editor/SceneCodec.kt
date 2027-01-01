@@ -299,66 +299,20 @@ public object SceneCodec {
         var i = 0
         while (i < line.length) {
             val char = line[i]
-            if (char == ' ' || char == '\t') {
-                i++
-                continue
-            }
-            if (char == '"') {
-                val value = StringBuilder()
-                i++
-                var closed = false
-                while (i < line.length) {
-                    val current = line[i]
-                    when {
-                        current == '"' -> {
-                            closed = true
-                            i++
-                            break
-                        }
-                        current == '\\' -> {
-                            i++
-                            if (i >= line.length) break
-                            when (val escape = line[i]) {
-                                '"' -> value.append('"')
-                                '\\' -> value.append('\\')
-                                'n' -> value.append('\n')
-                                'r' -> value.append('\r')
-                                't' -> value.append('\t')
-                                'u' -> {
-                                    val hex = line.substring(i + 1, minOf(i + 5, line.length))
-                                    val code = hex.toIntOrNull(16)
-                                    if (hex.length != 4 || code == null) {
-                                        throw SceneFormatException(
-                                            lineNumber,
-                                            "invalid unicode escape '\\u$hex'",
-                                        )
-                                    }
-                                    value.append(code.toChar())
-                                    i += 4
-                                }
-                                else -> throw SceneFormatException(
-                                    lineNumber,
-                                    "unknown escape '\\$escape' in quoted name",
-                                )
-                            }
-                            i++
-                        }
-                        else -> {
-                            value.append(current)
-                            i++
-                        }
+            when {
+                char == ' ' || char == '\t' -> i++
+                char == '"' -> {
+                    val (token, next) = readQuotedToken(line, i, lineNumber)
+                    tokens.add(token)
+                    i = next
+                }
+                else -> {
+                    val start = i
+                    while (i < line.length && line[i] != ' ' && line[i] != '\t') {
+                        i++
                     }
+                    tokens.add(Token(line.substring(start, i), quoted = false))
                 }
-                if (!closed) {
-                    throw SceneFormatException(lineNumber, "unterminated quoted name")
-                }
-                tokens.add(Token(value.toString(), quoted = true))
-            } else {
-                val start = i
-                while (i < line.length && line[i] != ' ' && line[i] != '\t') {
-                    i++
-                }
-                tokens.add(Token(line.substring(start, i), quoted = false))
             }
         }
         if (tokens.isEmpty()) {
@@ -366,6 +320,86 @@ public object SceneCodec {
         }
         return tokens
     }
+
+    /** Reads a quoted token starting at [start] (the opening quote). */
+    private fun readQuotedToken(
+        line: String,
+        start: Int,
+        lineNumber: Int,
+    ): Pair<Token, Int> {
+        val value = StringBuilder()
+        var i = start + 1
+        var closed = false
+        while (i < line.length) {
+            val current = line[i]
+            when {
+                current == '"' -> {
+                    closed = true
+                    i++
+                    break
+                }
+                current == '\\' -> {
+                    i++
+                    if (i >= line.length) break
+                    i = appendEscape(line, i, lineNumber, value)
+                }
+                else -> {
+                    value.append(current)
+                    i++
+                }
+            }
+        }
+        if (!closed) {
+            throw SceneFormatException(lineNumber, "unterminated quoted name")
+        }
+        return Token(value.toString(), quoted = true) to i
+    }
+
+    /** Appends the escape at [index]; returns the index just past it. */
+    private fun appendEscape(
+        line: String,
+        index: Int,
+        lineNumber: Int,
+        value: StringBuilder,
+    ): Int =
+        when (val escape = line[index]) {
+            '"' -> {
+                value.append('"')
+                index + 1
+            }
+            '\\' -> {
+                value.append('\\')
+                index + 1
+            }
+            'n' -> {
+                value.append('\n')
+                index + 1
+            }
+            'r' -> {
+                value.append('\r')
+                index + 1
+            }
+            't' -> {
+                value.append('\t')
+                index + 1
+            }
+            'u' -> {
+                val hex = line.substring(index + 1, minOf(index + 5, line.length))
+                val code = hex.toIntOrNull(16)
+                if (hex.length != 4 || code == null) {
+                    throw SceneFormatException(
+                        lineNumber,
+                        "invalid unicode escape '\\u$hex'",
+                    )
+                }
+                value.append(code.toChar())
+                index + 5
+            }
+            else -> throw SceneFormatException(
+                lineNumber,
+                "unknown escape '\\$escape' in quoted name",
+            )
+        }
 
     private fun quote(name: String): String {
         val out = StringBuilder()
