@@ -1,0 +1,72 @@
+{
+ "system": "ecs",
+ "kotlinSource": "ecs/src/main/kotlin/dev/ma3d/ecs/ArchetypeWorld.kt",
+ "rustCrate": "ma3d-core-ecs",
+ "comparison": "exact",
+ "components": [
+  {
+   "name": "dev.ma3d.sample.Health",
+   "size": 4
+  },
+  {
+   "name": "dev.ma3d.sample.Position",
+   "size": 12
+  },
+  {
+   "name": "dev.ma3d.sample.Velocity",
+   "size": 12
+  }
+ ],
+ "notes": "Register in listed (qualified-name) order. Position/Velocity values are 3 little-endian f32; Health is i32 LE. changedAt -1 in Kotlin == absent in Rust.",
+ "scenario": {
+  "steps": [
+   "create e0 {Position(1,0,0), Health(10)} at tick 0",
+   "create e1 {Position(2,0,0), Health(20)} at tick 0",
+   "create e2 {Position(3,0,0), Health(30)} at tick 0",
+   "create e3 {Position(4,0,0)} at tick 0",
+   "advanceTick -> 1",
+   "set e3 Velocity(0,1,0)  (moves archetype, restamps Position to 1)",
+   "destroy e0  (swap-remove: e2 takes e0's row)",
+   "failed create {Position, Position} burns index 4",
+   "create e5 {Health(50)} at tick 1"
+  ],
+  "expected": {
+   "aliveEntities": [
+    1,
+    2,
+    3,
+    5
+   ],
+   "nextEntityIndex": 6,
+   "entityCount": 4,
+   "archetypeCount": 3,
+   "forEachPositionOrder": [
+    2,
+    1,
+    3
+   ],
+   "countPosition": 3,
+   "countHealth": 3,
+   "healthOf": {
+    "1": 20,
+    "2": 30,
+    "5": 50
+   },
+   "changedAtPosition": {
+    "1": 0,
+    "2": 0,
+    "3": 1
+   },
+   "changedAtVelocity": {
+    "3": 1
+   },
+   "changedSincePositionAfter0": [
+    3
+   ],
+   "componentsOf3": [
+    1,
+    2
+   ]
+  }
+ }
+}
