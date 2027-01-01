@@ -48,6 +48,8 @@ ROOTS = [
     ("com.android.library", "com.android.library.gradle.plugin", "8.5.2"),
     ("com.android.tools.build", "gradle", "8.5.2"),
     ("org.bouncycastle", "bcutil-jdk18on", "1.77"),
+    ("org.jetbrains.kotlin", "kotlin-test-junit", "2.0.21"),
+    ("org.junit.vintage", "junit-vintage-engine", "5.13.4"),
 ]
 
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}
