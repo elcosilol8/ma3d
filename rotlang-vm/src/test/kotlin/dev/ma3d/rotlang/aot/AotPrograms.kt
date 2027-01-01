@@ -243,7 +243,9 @@ internal object AotPrograms {
                 """.trimIndent(),
             "json-roundtrip" to
                 """
-                val doc = jsonParse("{\"name\": \"Ada\", \"hp\": 30, \"tags\": [\"a\", \"b\"], \"pos\": {\"x\": 1.5, \"y\": -2}, \"alive\": true, \"pet\": null}")
+                val json = "{\"name\": \"Ada\", \"hp\": 30, \"tags\": [\"a\", \"b\"], " +
+                    "\"pos\": {\"x\": 1.5, \"y\": -2}, \"alive\": true, \"pet\": null}"
+                val doc = jsonParse(json)
                 print(doc.name)
                 print(doc.hp + 1)
                 print(doc.tags)
