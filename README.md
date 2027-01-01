@@ -49,7 +49,7 @@ python3 tools/count-lines.py
 | `net` | Input frames, snapshots/deltas/codec, loopback transport. No sockets. |
 | `cli` | `new`, `check`, `cook`, `help`; deterministic cook manifest. |
 | `bench` | Benchmark harness + frame-time recorder. |
-| `i18n` / `a11y` / `telemetry` | EN/ES strings + pseudo-locale; UI audit + contrast; consent-gated events, off by default. |
+| `i18n` / `a11y` | EN/ES strings + pseudo-locale; UI audit + contrast. Zero telemetry (ADR-0027): no telemetry module. |
 | `testkit` | Manual clock, seeded RNG streams, fakes. |
 | `samples/hello-engine` | Headless deterministic simulation. |
 | `samples/vertical-slice` | Renderer + character + Rotlang hot reload + editor flow + audio + frame times, one deterministic run. |
