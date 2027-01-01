@@ -502,7 +502,8 @@ public class VulkanRenderPass internal constructor(
         ): VulkanRenderPass {
             require(attachments.isNotEmpty()) { "render pass needs attachments" }
             require(attachments.count { it.isDepth } <= 1) { "at most one depth attachment" }
-            require(attachments.any { !it.isDepth }) { "render pass needs a color attachment" }
+            // Depth-only passes are legal (shadow cascades): zero color
+            // attachments with a single depth attachment.
             MemoryStack.stackPush().use { stack ->
                 val descriptions = VkAttachmentDescription.calloc(attachments.size, stack)
                 attachments.forEachIndexed { index, attachment ->
@@ -556,10 +557,14 @@ public class VulkanRenderPass internal constructor(
                 dependencies[1]
                     .srcSubpass(0)
                     .dstSubpass(VK10.VK_SUBPASS_EXTERNAL)
-                    .srcStageMask(VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
-                    .dstStageMask(VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT)
-                    .srcAccessMask(VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
-                    .dstAccessMask(0)
+                    .srcStageMask(
+                        VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT or
+                            VK10.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                    ).dstStageMask(VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT)
+                    .srcAccessMask(
+                        VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT or
+                            VK10.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    ).dstAccessMask(0)
                 val createInfo =
                     VkRenderPassCreateInfo
                         .calloc(stack)
