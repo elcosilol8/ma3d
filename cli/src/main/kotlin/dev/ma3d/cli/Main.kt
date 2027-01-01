@@ -12,8 +12,8 @@ public data class CliResult(
  * Ma3d Toolchain entry point: the command line Ma3d Studio drives and
  * that ships standalone for terminals and CI (ADR-0009).
  *
- * Commands: new / check / build / cook / run / doctor / version /
- * clean / info / help, plus `rot` for the Rotlang language tools
+ * Commands: new / check / build / cook / run / export / lsp / doctor /
+ * version / clean / info / help, plus `rot` for the Rotlang tools
  * (fmt/test/docs/examples/repl also work at the top level, and
  * `run file.rot` / `check file.rot` target a single script).
  *
@@ -74,6 +74,8 @@ public object Ma3dCli {
                 } else {
                     ProjectCommands.runProject(commandArgs, workingDir, json)
                 }
+            "export" -> ExportCommand.export(commandArgs, workingDir, json)
+            "lsp" -> LspCommand.run(commandArgs, workingDir, stdin)
             "doctor" -> doctor(commandArgs, workingDir, json)
             "version", "--version", "-V" -> version(json)
             "clean" -> ProjectCommands.cleanProject(commandArgs, workingDir, json)
@@ -120,7 +122,7 @@ public object Ma3dCli {
         }
     }
 
-    public fun usage(): String = "usage: ma3d <new|check|build|cook|run|doctor|version|rot> [args]"
+    public fun usage(): String = "usage: ma3d <new|check|build|cook|run|export|lsp|doctor|version|rot> [args]"
 
     private val ROT_COMMANDS: Set<String> =
         setOf("rot", "fmt", "test", "docs", "examples", "repl", "disasm", "transpile")
@@ -241,6 +243,32 @@ public object Ma3dCli {
 }
 
 public fun main(args: Array<String>) {
+    // `ma3d lsp` (or `ma3d rot lsp`) is a streaming stdio protocol, not
+    // a line-oriented command: hand it the raw streams. --json is
+    // meaningless there (the protocol is JSON-RPC) and is ignored.
+    val positional = args.filter { it != "--json" }
+    if ((
+            positional.firstOrNull() == "lsp" ||
+                (positional.firstOrNull() == "rot" && positional.getOrNull(1) == "lsp")
+        ) &&
+        positional.none { it.startsWith("--print-client-config") }
+    ) {
+        val lspArgs = if (positional.first() == "rot") positional.drop(2) else positional.drop(1)
+        val options = Options.parse(lspArgs, LspCommand.specs)
+        if (!options.isValid || options.positional.isNotEmpty()) {
+            (options.errors + "run `ma3d help lsp` for usage").forEach { System.err.println(it) }
+            kotlin.system.exitProcess(ExitCodes.USAGE)
+        }
+        val workingDir = File(System.getProperty("user.dir"))
+        val logFile = options.value("log-file")?.let { ProjectLayout.resolve(workingDir, it) }
+        val log: (String) -> Unit =
+            if (logFile != null) {
+                LspStdio.fileLog(logFile)
+            } else {
+                { line -> System.err.println("rotlang-lsp: $line") }
+            }
+        kotlin.system.exitProcess(LspStdio.run(System.`in`, System.out, log))
+    }
     val stdin =
         if (args.any { it == "repl" }) {
             generateSequence { readlnOrNull() }.toList()
