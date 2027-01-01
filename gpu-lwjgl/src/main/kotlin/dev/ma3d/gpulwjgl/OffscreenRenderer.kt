@@ -76,6 +76,17 @@ public class UniformSetter internal constructor(
         if (location >= 0) GL20.glUniform4f(location, value.r, value.g, value.b, value.a)
     }
 
+    public fun setVec4Raw(
+        name: String,
+        x: Float,
+        y: Float,
+        z: Float,
+        w: Float,
+    ) {
+        val location = program.uniformLocation(name)
+        if (location >= 0) GL20.glUniform4f(location, x, y, z, w)
+    }
+
     public fun setFloat(
         name: String,
         value: Float,
@@ -138,6 +149,9 @@ internal class GpuMeshBuffers(
  */
 public class PbrGlRenderer(
     public val backend: GlBackend,
+    /** Cascaded shadows for directional light 0 (wave 7). */
+    public val shadowsEnabled: Boolean = true,
+    public val shadowConfig: GlShadowConfig = GlShadowConfig(),
 ) : AutoCloseable {
     private val renderPass: RenderPassHandle =
         backend.createRenderPass(
@@ -172,6 +186,27 @@ public class PbrGlRenderer(
                 label = "pbr-albedo",
             ),
         )
+
+    /** Exact GL failure when cascaded shadows fell back to unshadowed. */
+    public var shadowFallbackReason: String? = null
+        private set
+
+    private val shadows: GlShadowCascades? =
+        if (shadowsEnabled) {
+            val (created, reason) = GlShadowCascades.createOrNull(backend, shadowConfig)
+            shadowFallbackReason = reason
+            if (reason != null) {
+                System.err.println("ma3d GL renderer: $reason; rendering unshadowed")
+            }
+            created
+        } else {
+            null
+        }
+
+    /** True when cascaded shadows actually render. */
+    public val shadowsActive: Boolean
+        get() = shadows != null
+
     private val meshCache: MutableMap<Int, GpuMeshBuffers> = mutableMapOf()
     private val textureCache: MutableMap<Int, Pair<RgbaImage, TextureHandle>> = mutableMapOf()
     private val emptyVertexArray: Int = GL30.glGenVertexArrays()
@@ -245,6 +280,11 @@ public class PbrGlRenderer(
         backend.context.checkCurrent("PbrGlRenderer.render")
         val timer = FrameTimer()
         timer.begin()
+        val aspect = ViewportMath.aspect(width, height)
+        val shadowFrame = shadows?.plan(scene, aspect, enabled = true)
+        if (shadows != null && shadowFrame != null) {
+            shadows.renderCascades(scene, shadowFrame) { instance -> meshBuffers(instance.mesh) }
+        }
         val target = backend.framebufferObject(framebuffer)
         GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, target.name)
         GL11.glViewport(0, 0, width, height)
@@ -254,9 +294,8 @@ public class PbrGlRenderer(
         GL11.glClearDepth(1.0)
         GL11.glClear(GL11.GL_COLOR_BUFFER_BIT or GL11.GL_DEPTH_BUFFER_BIT or GL11.GL_STENCIL_BUFFER_BIT)
 
-        val aspect = ViewportMath.aspect(width, height)
         if (scene.drawSky) drawSky(scene)
-        drawInstances(scene, aspect, timer)
+        drawInstances(scene, aspect, timer, shadowFrame)
 
         GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0)
         backend.checkErrors("PbrGlRenderer.render")
@@ -291,6 +330,7 @@ public class PbrGlRenderer(
         scene: PbrScene,
         aspect: Float,
         timer: FrameTimer,
+        shadowFrame: ShadowFrameData?,
     ) {
         val pipeline = backend.pipelineObject(pbrPipeline)
         GL20.glUseProgram(pipeline.program.name)
@@ -317,6 +357,12 @@ public class PbrGlRenderer(
         uniforms.setFloat("uAmbientIntensity", scene.ambient.intensity)
         uniforms.setFloat("uExposure", scene.exposure)
         uniforms.setInt("uAlbedoMap", 0)
+        if (shadows != null && shadowFrame != null) {
+            shadows.bindAtlas()
+            shadows.setUniforms(uniforms, scene, shadowFrame)
+        } else {
+            uniforms.setInt("uShadowEnabled", 0)
+        }
 
         for (instance in scene.instances) {
             val buffers = meshBuffers(instance.mesh)
@@ -357,6 +403,7 @@ public class PbrGlRenderer(
             timer.onPipelineBind()
         }
         GL30.glBindVertexArray(0)
+        shadows?.unbindAtlas()
         GL13.glActiveTexture(GL13.GL_TEXTURE0)
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0)
         // Leave no sampler bound: a sampler object bound to a unit with no
@@ -384,6 +431,7 @@ public class PbrGlRenderer(
         meshCache.clear()
         textureCache.values.forEach { backend.destroyTexture(it.second) }
         textureCache.clear()
+        shadows?.close()
         backend.destroySampler(sampler)
         backend.destroyPipeline(pbrPipeline)
         backend.destroyPipeline(skyPipeline)

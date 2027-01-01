@@ -239,8 +239,10 @@ public object ParticleCountShader {
 public class VulkanParticleSystem private constructor(
     private val backend: VulkanBackend,
     public val config: ParticleEmitterConfig,
-    private val particleBuffer: VulkanBuffer,
-    private val indirectBuffer: VulkanBuffer,
+    /** Particle SSBO (posLife + velSize per particle); read by billboards. */
+    public val particleBuffer: VulkanBuffer,
+    /** Indirect draw args; instanceCount is the alive count after a step. */
+    public val indirectBuffer: VulkanBuffer,
     private val integrateShader: VulkanShaderModule,
     private val countShader: VulkanShaderModule,
     private val setLayouts: List<VulkanDescriptorSetLayout>,
