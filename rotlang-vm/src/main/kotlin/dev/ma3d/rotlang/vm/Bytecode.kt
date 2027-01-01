@@ -83,6 +83,17 @@ public enum class Op {
     IN_OP,
     SWAP,
     BUILD_RANGE_EXCLUSIVE,
+
+    // Structured concurrency (wave 6): operand encodes the intrinsic kind.
+    // SUSPEND: 0 delayTicks, 1 yieldNow, 2 await, 3 awaitResult, 4 joinAll,
+    // 5 send, 6 receive. SPAWN_COROUTINE: 0 launch, 1 async, 2 supervisor.
+    // SPAWN_AWAIT: 0 coroutineScope, 1 withTimeout. SCHEDULER_CALL:
+    // 0 cancelTask, 1 currentTask, 2 taskState, 3 channel, 4 closeChannel,
+    // 5 trySend, 6 tryReceive.
+    SUSPEND,
+    SPAWN_COROUTINE,
+    SPAWN_AWAIT,
+    SCHEDULER_CALL,
 }
 
 /** One bytecode instruction with its source span for runtime diagnostics. */
@@ -108,6 +119,7 @@ public data class CompiledFunction(
     public val localNames: List<String?> = emptyList(),
     public val isGenerator: Boolean = false,
     public val captureCount: Int = 0,
+    public val isSuspend: Boolean = false,
 ) {
     /** Human-readable bytecode listing, one instruction per line. */
     public fun disassemble(): String {
@@ -118,6 +130,7 @@ public data class CompiledFunction(
             .append(" (locals=")
             .append(localCount)
         if (isGenerator) builder.append(", generator")
+        if (isSuspend) builder.append(", suspend")
         builder.append(")\n")
         code.forEachIndexed { index, instr ->
             builder
@@ -166,6 +179,7 @@ public data class CompiledFunction(
                     builder.append(" ").append(typePool.getOrNull(instr.operand)?.render() ?: "?")
                 Op.BUILD_LIST, Op.BUILD_MAP, Op.LOAD_GLOBAL, Op.LOAD_LOCAL,
                 Op.JUMP, Op.JUMP_IF_FALSE, Op.JUMP_IF_TRUE, Op.SETUP_HANDLER,
+                Op.SUSPEND, Op.SPAWN_COROUTINE, Op.SPAWN_AWAIT, Op.SCHEDULER_CALL,
                 -> builder.append(" ").append(instr.operand)
                 else -> Unit
             }
@@ -227,6 +241,7 @@ internal class Compiler(
                     isInitializer = false,
                     isGenerator = signature.isGenerator,
                     captureCount = captureCounts[function.name] ?: 0,
+                    isSuspend = signature.isSuspend,
                 ).compileFunction(
                     name = function.name,
                     parameters = function.parameters.map { it.name },
@@ -255,6 +270,7 @@ internal class Compiler(
         private val isInitializer: Boolean,
         private val isGenerator: Boolean,
         private val captureCount: Int = 0,
+        private val isSuspend: Boolean = false,
     ) {
         private val code: MutableList<Instr> = mutableListOf()
         private val constants: MutableList<RotValue> = mutableListOf()
@@ -302,6 +318,7 @@ internal class Compiler(
                 localNames = (0 until maxSlot).map { localNames[it] },
                 isGenerator = isGenerator,
                 captureCount = captureCount,
+                isSuspend = isSuspend,
             )
         }
 
@@ -1017,10 +1034,41 @@ internal class Compiler(
                     expr.arguments.forEach { compileExpr(it) }
                     emit(Op.CALL_BUILTIN, builtin.builtin.ordinal, expr.arguments.size, expr.span)
                 }
+                SuspendIntrinsics.isIntrinsic(expr.name) -> compileIntrinsicCall(expr)
                 else ->
                     error(
                         "Unresolved call '${expr.name}' reached the compiler; checker should have rejected it",
                     )
+            }
+        }
+
+        /**
+         * Lowers a structured-concurrency intrinsic. Arguments compile in
+         * source order; the VM pops them in reverse (see Op docs).
+         */
+        private fun compileIntrinsicCall(expr: Expr.Call) {
+            expr.arguments.forEach { compileExpr(it) }
+            when (expr.name) {
+                "launch" -> emit(Op.SPAWN_COROUTINE, 0, 0, expr.span)
+                "async" -> emit(Op.SPAWN_COROUTINE, 1, 0, expr.span)
+                "supervisorLaunch" -> emit(Op.SPAWN_COROUTINE, 2, 0, expr.span)
+                "coroutineScope" -> emit(Op.SPAWN_AWAIT, 0, 0, expr.span)
+                "withTimeout" -> emit(Op.SPAWN_AWAIT, 1, 0, expr.span)
+                "delayTicks" -> emit(Op.SUSPEND, 0, 0, expr.span)
+                "yieldNow" -> emit(Op.SUSPEND, 1, 0, expr.span)
+                "await" -> emit(Op.SUSPEND, 2, 0, expr.span)
+                "awaitResult" -> emit(Op.SUSPEND, 3, 0, expr.span)
+                "joinAll" -> emit(Op.SUSPEND, 4, 0, expr.span)
+                "send" -> emit(Op.SUSPEND, 5, 0, expr.span)
+                "receive" -> emit(Op.SUSPEND, 6, 0, expr.span)
+                "cancelTask" -> emit(Op.SCHEDULER_CALL, 0, 0, expr.span)
+                "currentTask" -> emit(Op.SCHEDULER_CALL, 1, 0, expr.span)
+                "taskState" -> emit(Op.SCHEDULER_CALL, 2, 0, expr.span)
+                "channel" -> emit(Op.SCHEDULER_CALL, 3, 0, expr.span)
+                "closeChannel" -> emit(Op.SCHEDULER_CALL, 4, 0, expr.span)
+                "trySend" -> emit(Op.SCHEDULER_CALL, 5, 0, expr.span)
+                "tryReceive" -> emit(Op.SCHEDULER_CALL, 6, 0, expr.span)
+                else -> error("Unknown intrinsic '${expr.name}' reached the compiler")
             }
         }
     }

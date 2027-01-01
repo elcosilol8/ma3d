@@ -161,6 +161,9 @@ public sealed interface Expr {
      * Anonymous function: Kotlin-style `{ x: Int -> x * 2 }` (implicit `it`
      * and receiver alias `this` when no parameters are declared), or the
      * legacy `fn(x) => x` form. Captures enclosing locals/globals by value.
+     * A [suspend] lambda (`suspend { ... }`, or a plain brace lambda passed
+     * to `launch`/`async`/`withTimeout`/`coroutineScope`) may call suspend
+     * functions and suspension intrinsics; it can only run as a coroutine.
      */
     public data class Lambda(
         public val parameters: List<Parameter>,
@@ -168,6 +171,7 @@ public sealed interface Expr {
         public val body: List<Stmt>,
         override val span: SourceSpan,
         public val richReturnType: TypeExpr? = null,
+        public val suspend: Boolean = false,
     ) : Expr
 
     /** One `match` branch: pattern, optional guard, and the branch body. */
@@ -363,7 +367,10 @@ public data class Parameter(
  * Top-level `fun` declaration (legacy `fn` accepted). Functions are hoisted:
  * callable before their textual position. Extension functions carry their
  * [receiverType] and take the receiver as an implicit first parameter named
- * `this`; [infix]/[operator] record the Kotlin-style modifiers.
+ * `this`; [infix]/[operator] record the Kotlin-style modifiers. A [suspend]
+ * function (`suspend fun`) may suspend at `delayTicks`/`await`/channel
+ * points and may only be called from another suspend context or launched as
+ * a coroutine through the deterministic scheduler.
  */
 public data class FunctionDecl(
     public val name: String,
@@ -377,6 +384,7 @@ public data class FunctionDecl(
     public val receiverType: String? = null,
     public val infix: Boolean = false,
     public val operator: Boolean = false,
+    public val suspend: Boolean = false,
 )
 
 /** Kind of a Kotlin-style type declaration. */
