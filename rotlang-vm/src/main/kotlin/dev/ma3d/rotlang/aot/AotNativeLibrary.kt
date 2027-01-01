@@ -1,7 +1,10 @@
 package dev.ma3d.rotlang.aot
 
+import dev.ma3d.rotlang.HostError
 import dev.ma3d.rotlang.HostRegistry
+import dev.ma3d.rotlang.HostResult
 import dev.ma3d.rotlang.HostSignature
+import dev.ma3d.rotlang.RotValue
 import java.io.File
 
 /**
@@ -61,11 +64,124 @@ public class AotNativeLibrary private constructor(
         }
     }
 
+    /**
+     * Registers a Kotlin callback and returns the function value to
+     * hand to the script (from a host function result or embedded in
+     * a list/map). Script code calls it like any closure.
+     */
+    public fun registerCallback(callback: (List<RotValue>) -> RotValue): RotValue = callbacks.registerValue(callback)
+
+    /**
+     * Calls a script closure that crossed the bridge as [function]
+     * (a `FunctionValue("@aot:<handle>")` received by a host function)
+     * with typed arguments and a typed result. Script throws and
+     * unknown handles come back as [HostResult.Err], never exceptions.
+     * Safe to call re-entrantly from inside a host function or
+     * callback while native code is on the stack.
+     */
+    public fun callFunction(
+        function: RotValue,
+        arguments: List<RotValue>,
+    ): HostResult {
+        val handle =
+            AotHostBridge.functionHandle(function)
+                ?: return HostResult.Err(
+                    HostError.HostThrew("aot", "value is not an AOT function handle"),
+                )
+        if (handle < 0) {
+            return callbacks.call(-handle, arguments)
+                ?: HostResult.Err(
+                    HostError.HostThrew("aot", "unknown Kotlin callback handle ${-handle}"),
+                )
+        }
+        return callFunction(handle, arguments)
+    }
+
+    /** [callFunction] by positive native handle. */
+    public fun callFunction(
+        handle: Long,
+        arguments: List<RotValue>,
+    ): HostResult {
+        val argsJson =
+            AotHostBridge.encodeArguments(arguments)
+                ?: return HostResult.Err(
+                    HostError.HostThrew(
+                        "aot",
+                        "an argument cannot cross the AOT bridge",
+                    ),
+                )
+        val reply =
+            try {
+                nativeCallFunction(handle, argsJson)
+            } catch (error: UnsatisfiedLinkError) {
+                return HostResult.Err(
+                    HostError.HostThrew(
+                        "aot",
+                        "native library was exported without function-handle support",
+                    ),
+                )
+            }
+        val separator = reply.indexOf(':')
+        if (separator < 0) {
+            return HostResult.Err(
+                HostError.HostThrew("aot", "malformed native callFunction reply"),
+            )
+        }
+        return AotHostBridge.decodeReply(reply.substring(separator + 1))
+    }
+
     /** Last script error text reported by the native library. */
     public fun lastError(): String = nativeLastError()
 
+    /**
+     * Advances the native coroutine scheduler by [ticks] ticks and runs
+     * ready tasks (call once per game tick, like
+     * `ScriptModule.advanceCoroutines` on the VM). Returns the number
+     * of active tasks, or -1 when the library was exported without
+     * coroutine support or the native call failed (see [lastError]).
+     */
+    public fun advanceCoroutines(ticks: Long = 1): Int =
+        try {
+            nativeAdvance(ticks)
+        } catch (error: UnsatisfiedLinkError) {
+            -1
+        }
+
+    /**
+     * Advances the scheduler until no task is active or [maxTicks]
+     * elapse. Returns active tasks, or -1 without coroutine support.
+     */
+    public fun runCoroutinesUntilIdle(maxTicks: Long = 100_000): Int =
+        try {
+            nativeRunUntilIdle(maxTicks)
+        } catch (error: UnsatisfiedLinkError) {
+            -1
+        }
+
+    /** Active coroutine tasks in the native scheduler (-1 if unsupported). */
+    public fun activeCoroutineTasks(): Int =
+        try {
+            nativeActiveTasks()
+        } catch (error: UnsatisfiedLinkError) {
+            -1
+        }
+
+    /** Current native scheduler tick (-1 if unsupported). */
+    public fun coroutineTick(): Long =
+        try {
+            nativeTick()
+        } catch (error: UnsatisfiedLinkError) {
+            -1
+        }
+
     private var hostRegistry: HostRegistry? = null
     private var hostSignatures: List<HostSignature> = emptyList()
+
+    /**
+     * Kotlin callbacks callable from native script code as function
+     * values; register before [init] when the initializer needs them.
+     */
+    public val callbacks: AotCallbackRegistry = AotCallbackRegistry()
 
     /**
      * Registers the engine host functions with the native library:
@@ -98,7 +214,7 @@ public class AotNativeLibrary private constructor(
         val registry =
             hostRegistry
                 ?: return "{\"error\":\"no host registry registered in Kotlin loader\"}"
-        return AotHostBridge.dispatch(registry, hostSignatures, id, argsJson)
+        return AotHostBridge.dispatch(registry, hostSignatures, id, argsJson, callbacks)
     }
 
     private external fun nativeInit(): Int
@@ -108,6 +224,19 @@ public class AotNativeLibrary private constructor(
     private external fun nativeLastError(): String
 
     private external fun nativeRegisterHost(): Int
+
+    private external fun nativeAdvance(ticks: Long): Int
+
+    private external fun nativeRunUntilIdle(maxTicks: Long): Int
+
+    private external fun nativeActiveTasks(): Int
+
+    private external fun nativeTick(): Long
+
+    private external fun nativeCallFunction(
+        handle: Long,
+        argsJson: String,
+    ): String
 
     public companion object {
         /** Status code: success. */

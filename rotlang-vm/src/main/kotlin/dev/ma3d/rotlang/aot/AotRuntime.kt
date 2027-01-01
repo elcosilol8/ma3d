@@ -159,10 +159,23 @@ internal object AotRuntime {
         }
 
         /// A first-class function: lifted `fn` item plus captured cells.
+        /// `param_names` carries the declared parameter names so named
+        /// arguments resolve at runtime exactly as in the VM; `step` and
+        /// `make_frame` are set for suspend functions/lambdas, whose body
+        /// is a state machine the coroutine scheduler drives; `host_id`
+        /// is set for host functions used as values and `host_handle`
+        /// for Kotlin callbacks that crossed the host bridge as handles.
         pub struct Closure {
             pub name: &'static str,
             pub func: RotFn,
             pub captures: Vec<Cell>,
+            pub param_names: &'static [&'static str],
+            pub step: Option<RotStepFn>,
+            pub make_frame: Option<RotFrameFn>,
+            pub host_id: i32,
+            pub host_handle: i64,
+            /// Minimum arguments for a named call (builtin optionals).
+            pub min_args: usize,
         }
 
         /// Shared mutable slot for a captured local (closure mutation).
@@ -170,6 +183,85 @@ internal object AotRuntime {
 
         /// Every generated Rotlang function and lambda has this signature.
         pub type RotFn = fn(&[Cell], &[Value]) -> R;
+
+        /// One activation of a suspend function/lambda: the state-machine
+        /// frame the scheduler suspends and resumes. Locals live in cells
+        /// so closures capture them by sharing, exactly like plain code.
+        pub struct RotFrame {
+            pub pc: usize,
+            pub locals: Vec<Cell>,
+            pub caps: Vec<Cell>,
+            pub resume: Option<Result<Value, Thrown>>,
+            pub caught: Option<Value>,
+            pub handlers: Vec<RotHandler>,
+            pub name: &'static str,
+            /// Entry closure for plain functions launched as coroutines.
+            pub entry: Option<Value>,
+        }
+
+        /// A live try/catch inside a suspend frame: catch block pc plus
+        /// the handler-stack depth to restore when it is entered.
+        #[derive(Clone, Copy)]
+        pub struct RotHandler {
+            pub catch_pc: usize,
+        }
+
+        /// What a suspend state machine asks its driver for next.
+        pub enum RotStep {
+            Done(Value),
+            Suspend(RotRequest),
+            Call(RotCall),
+        }
+
+        /// A nested suspend call: push this frame and run it; its result
+        /// (or thrown value) is delivered as the caller's resume value.
+        pub struct RotCall {
+            pub step: RotStepFn,
+            pub frame: RotFrame,
+        }
+
+        /// Suspension points, mirroring the VM scheduler requests.
+        pub enum RotRequest {
+            Delay(i64),
+            Yield,
+            Await(i64, bool, Option<i64>),
+            JoinAll(Vec<i64>),
+            Send(i64, Value),
+            Receive(i64),
+        }
+
+        /// Step function of one suspend function/lambda state machine.
+        pub type RotStepFn = fn(&mut RotFrame) -> Result<RotStep, Thrown>;
+
+        /// Builds the initial frame of a suspend function/lambda from its
+        /// captures and arguments (arity and defaults included).
+        pub type RotFrameFn = fn(Vec<Cell>, &[Value]) -> Result<RotFrame, Thrown>;
+
+        impl RotFrame {
+            pub fn new(name: &'static str, caps: Vec<Cell>, local_count: usize) -> RotFrame {
+                RotFrame {
+                    pc: 0,
+                    locals: (0..local_count).map(|_| rot_cell(Value::Unit)).collect(),
+                    caps,
+                    resume: None,
+                    caught: None,
+                    handlers: Vec::new(),
+                    name,
+                    entry: None,
+                }
+            }
+
+            /// Takes the value delivered at this suspension point; a
+            /// delivered failure (await/cancellation/channel close)
+            /// propagates as a thrown value into the handler routing.
+            pub fn resume_value(&mut self) -> R {
+                match self.resume.take() {
+                    Some(Ok(value)) => Ok(value),
+                    Some(Err(thrown)) => Err(thrown),
+                    None => Ok(Value::Unit),
+                }
+            }
+        }
 
         /// A thrown Rotlang value, or a runtime-error map
         /// `{message, kind, line, column}` exactly as the VM produces.
@@ -199,7 +291,93 @@ internal object AotRuntime {
         }
 
         pub fn rot_fn_value(name: &'static str, func: RotFn, captures: Vec<Cell>) -> Value {
-            Value::Fn(Rc::new(Closure { name, func, captures }))
+            rot_fn_value_named(name, func, captures, &[])
+        }
+
+        /// Function value carrying its declared parameter names, so a
+        /// named-argument call through the value resolves like the VM.
+        pub fn rot_fn_value_named(
+            name: &'static str,
+            func: RotFn,
+            captures: Vec<Cell>,
+            param_names: &'static [&'static str],
+        ) -> Value {
+            Value::Fn(Rc::new(Closure {
+                name,
+                func,
+                captures,
+                param_names,
+                step: None,
+                make_frame: None,
+                host_id: -1,
+                host_handle: 0,
+                min_args: param_names.len(),
+            }))
+        }
+
+        /// Suspend function/lambda value: a state machine plus its frame
+        /// factory. Calling it plainly is a typed error; it runs through
+        /// launch/async/coroutineScope or a suspend call site.
+        pub fn rot_suspend_fn_value(
+            name: &'static str,
+            step: RotStepFn,
+            make_frame: RotFrameFn,
+            captures: Vec<Cell>,
+            param_names: &'static [&'static str],
+        ) -> Value {
+            Value::Fn(Rc::new(Closure {
+                name,
+                func: rot_suspend_plain_call,
+                captures,
+                param_names,
+                step: Some(step),
+                make_frame: Some(make_frame),
+                host_id: -1,
+                host_handle: 0,
+                min_args: param_names.len(),
+            }))
+        }
+
+        fn rot_suspend_plain_call(_captures: &[Cell], _args: &[Value]) -> R {
+            Err(rot_type_error(
+                "Suspend function value cannot be called directly; launch it as a coroutine or call it from a suspend context"
+                    .to_string(),
+            ))
+        }
+
+        /// Host function used as a value: calls route to the bridge.
+        pub fn rot_host_fn_value(
+            name: &'static str,
+            host_id: i32,
+            param_names: &'static [&'static str],
+        ) -> Value {
+            Value::Fn(Rc::new(Closure {
+                name,
+                func: rot_suspend_plain_call,
+                captures: Vec::new(),
+                param_names,
+                step: None,
+                make_frame: None,
+                host_id,
+                host_handle: 0,
+                min_args: param_names.len(),
+            }))
+        }
+
+        /// Kotlin callback that crossed the host bridge as a handle:
+        /// calls route back through the bridge callback protocol.
+        pub fn rot_host_handle_value(handle: i64) -> Value {
+            Value::Fn(Rc::new(Closure {
+                name: "@host-callback",
+                func: rot_suspend_plain_call,
+                captures: Vec::new(),
+                param_names: &[],
+                step: None,
+                make_frame: None,
+                host_id: -1,
+                host_handle: handle,
+                min_args: 0,
+            }))
         }
 
         pub fn rot_type_name(value: &Value) -> &'static str {
@@ -990,15 +1168,161 @@ internal object AotRuntime {
             }
         }
 
-        /// Calls a function value (closure, builtin, composed, constant).
+        /// Calls a function value (closure, builtin, composed, constant,
+        /// host function value, Kotlin callback handle). Suspend values
+        /// fail here with a typed error, as in the VM outside a coroutine.
         pub fn rot_call(callee: &Value, args: &[Value]) -> R {
             match callee {
-                Value::Fn(closure) => (closure.func)(&closure.captures, args),
+                Value::Fn(closure) => {
+                    if closure.host_id >= 0 {
+                        rot_host_call(closure.host_id, args)
+                    } else if closure.host_handle != 0 {
+                        rot_host_callback_call(closure.host_handle, args)
+                    } else {
+                        (closure.func)(&closure.captures, args)
+                    }
+                }
                 other => Err(rot_type_error(format!(
                     "Value of type {} is not callable",
                     rot_type_name(other)
                 ))),
             }
+        }
+
+        /// Resolves a named-argument call against the callee's declared
+        /// parameter names, mirroring the VM: every parameter must be
+        /// supplied except optional trailing builtin parameters, because
+        /// a function value does not carry its defaults.
+        pub fn rot_call_named(
+            callee: &Value,
+            names: &[Option<&str>],
+            args: &[Value],
+        ) -> R {
+            let closure = match callee {
+                Value::Fn(closure) => closure,
+                other => {
+                    return Err(rot_type_error(format!(
+                        "Value of type {} is not callable",
+                        rot_type_name(other)
+                    )));
+                }
+            };
+            let ordered = rot_resolve_named(closure, names, args)?;
+            rot_call(callee, &ordered)
+        }
+
+        /// Shared named-argument resolution (plain and suspend calls).
+        pub fn rot_resolve_named(
+            closure: &Closure,
+            names: &[Option<&str>],
+            args: &[Value],
+        ) -> Result<Vec<Value>, Thrown> {
+            let params = closure.param_names;
+            let mut resolved: Vec<Option<Value>> = vec![None; params.len()];
+            let mut positional = 0usize;
+            let mut seen_named = false;
+            for (index, argument) in args.iter().enumerate() {
+                match names.get(index).copied().flatten() {
+                    None => {
+                        if seen_named {
+                            return Err(rot_type_error(format!(
+                                "Positional argument after named argument in call to '{}'",
+                                closure.name
+                            )));
+                        }
+                        if positional >= params.len() {
+                            return Err(rot_arity(closure.name, params.len(), args.len()));
+                        }
+                        resolved[positional] = Some(argument.clone());
+                        positional += 1;
+                    }
+                    Some(arg_name) => {
+                        seen_named = true;
+                        let param_index = params.iter().position(|p| *p == arg_name);
+                        match param_index {
+                            None => {
+                                return Err(rot_type_error(format!(
+                                    "Function '{}' has no parameter named '{}'",
+                                    closure.name, arg_name
+                                )));
+                            }
+                            Some(param_index) => {
+                                if resolved[param_index].is_some() {
+                                    return Err(rot_type_error(format!(
+                                        "Argument '{}' given twice in call to '{}'",
+                                        arg_name, closure.name
+                                    )));
+                                }
+                                resolved[param_index] = Some(argument.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for index in 0..params.len() {
+                if resolved[index].is_none() {
+                    if index < closure.min_args {
+                        return Err(rot_type_error(format!(
+                            concat!(
+                                "Function '{}' is missing argument '{}' ",
+                                "(defaults are not available through a function value; pass it explicitly)"
+                            ),
+                            closure.name, params[index]
+                        )));
+                    }
+                    if resolved[index + 1..].iter().any(|slot| slot.is_some()) {
+                        return Err(rot_type_error(format!(
+                            "Function '{}' cannot omit optional argument '{}' while a later argument is given",
+                            closure.name, params[index]
+                        )));
+                    }
+                }
+            }
+            Ok(resolved.into_iter().flatten().collect())
+        }
+
+        /// Outcome of preparing a call through a value from a suspend
+        /// context: either it already ran (plain closure/host/builtin)
+        /// or it is a nested suspend frame for the scheduler to push.
+        pub enum RotCallOrValue {
+            Value(Value),
+            Call(RotCall),
+        }
+
+        /// Prepares a possibly-suspend call through a function value.
+        pub fn rot_prepare_call(callee: &Value, args: &[Value]) -> Result<RotCallOrValue, Thrown> {
+            match callee {
+                Value::Fn(closure) => match (closure.step, closure.make_frame) {
+                    (Some(step), Some(make_frame)) => {
+                        let frame = make_frame(closure.captures.clone(), args)?;
+                        Ok(RotCallOrValue::Call(RotCall { step, frame }))
+                    }
+                    _ => Ok(RotCallOrValue::Value(rot_call(callee, args)?)),
+                },
+                other => Err(rot_type_error(format!(
+                    "Value of type {} is not callable",
+                    rot_type_name(other)
+                ))),
+            }
+        }
+
+        /// Named-argument variant of [rot_prepare_call].
+        pub fn rot_prepare_call_named(
+            callee: &Value,
+            names: &[Option<&str>],
+            args: &[Value],
+        ) -> Result<RotCallOrValue, Thrown> {
+            let closure = match callee {
+                Value::Fn(closure) => closure,
+                other => {
+                    return Err(rot_type_error(format!(
+                        "Value of type {} is not callable",
+                        rot_type_name(other)
+                    )));
+                }
+            };
+            let ordered = rot_resolve_named(closure, names, args)?;
+            rot_prepare_call(callee, &ordered)
         }
 
         pub fn rot_arity(name: &str, expected: usize, actual: usize) -> Thrown {
@@ -1224,11 +1548,27 @@ internal object AotRuntime {
 
         /// A builtin as a first-class function value.
         pub fn rot_builtin_value(name: &'static str) -> Value {
-            rot_fn_value(
+            rot_builtin_value_named(name, &[], 0)
+        }
+
+        /// Builtin used as a value, carrying its parameter names so a
+        /// named call through the value resolves like a direct call.
+        pub fn rot_builtin_value_named(
+            name: &'static str,
+            param_names: &'static [&'static str],
+            min_args: usize,
+        ) -> Value {
+            Value::Fn(Rc::new(Closure {
                 name,
-                rot_builtin_trampoline,
-                vec![rot_cell(rot_str(name))],
-            )
+                func: rot_builtin_trampoline,
+                captures: vec![rot_cell(rot_str(name))],
+                param_names,
+                step: None,
+                make_frame: None,
+                host_id: -1,
+                host_handle: 0,
+                min_args,
+            }))
         }
 
         fn rot_compose_trampoline(captures: &[Cell], args: &[Value]) -> R {
@@ -2001,10 +2341,11 @@ internal object AotRuntime {
                 }
                 "compose" => {
                     rot_builtin_arity(name, args, 2, 2)?;
-                    Ok(rot_fn_value(
+                    Ok(rot_fn_value_named(
                         "@compose",
                         rot_compose_trampoline,
                         vec![rot_cell(args[0].clone()), rot_cell(args[1].clone())],
+                        &["value"],
                     ))
                 }
                 "identity" => {
@@ -2013,10 +2354,11 @@ internal object AotRuntime {
                 }
                 "constantFn" => {
                     rot_builtin_arity(name, args, 1, 1)?;
-                    Ok(rot_fn_value(
+                    Ok(rot_fn_value_named(
                         "@constant",
                         rot_constant_trampoline,
                         vec![rot_cell(args[0].clone())],
+                        &["value"],
                     ))
                 }
                 "jsonParse" => {

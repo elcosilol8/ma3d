@@ -33,9 +33,17 @@ import dev.ma3d.rotlang.RotValue
  * Every value crosses as `{"t": <type>, "v": <payload>}`:
  * Int (JSON number, i64-exact), Float (decimal string, so NaN and
  * infinities survive), Bool, String, Unit, Null, List and Map
- * (recursive). Function values cannot cross (a closure has no
- * native counterpart); passing one is a typed host error, matching
- * the sandbox rule that only the VM invokes script functions.
+ * (recursive). Function values cross as handles:
+ * `{"t": "Function", "v": <handle>}`. A positive handle is a script
+ * closure registered natively; the host receives it as
+ * `FunctionValue("@aot:<handle>")`, can call it back through
+ * [AotNativeLibrary.callFunction], and can pass it back into the
+ * script, where it becomes the same closure again. A negative handle
+ * is a Kotlin callback from [AotCallbackRegistry] travelling into the
+ * script as a callable value; script calls to it dispatch through
+ * the reserved host id -2. Handles live until the next native init,
+ * matching global lifetime. A VM closure that never crossed the
+ * bridge still cannot cross: it has no native counterpart.
  * Arguments cross as a JSON array of tagged values; the reply is
  * `{"ok": <tagged value>}` or `{"error": "<message>"}`. A host
  * error becomes a thrown Rotlang error in native code, the same
@@ -50,7 +58,11 @@ import dev.ma3d.rotlang.RotValue
  * `init()` is required when the initializer itself calls hosts.
  */
 public object AotHostBridge {
-    /** Encodes one value as tagged JSON; null when it cannot cross (Function). */
+    /**
+     * Encodes one value as tagged JSON; null when it cannot cross (a
+     * function value that is neither an AOT handle nor a registered
+     * Kotlin callback handle).
+     */
     public fun encodeValue(value: RotValue): RotValue? {
         return when (value) {
             is RotValue.IntValue -> tagged("Int", value)
@@ -70,9 +82,43 @@ public object AotHostBridge {
                 }
                 tagged("Map", RotValue.MapValue(entries))
             }
-            is RotValue.FunctionValue -> null
+            is RotValue.FunctionValue -> {
+                val handle = functionHandle(value) ?: return null
+                tagged("Function", RotValue.IntValue(handle))
+            }
         }
     }
+
+    /**
+     * Bridge handle of a function value: positive for a script closure
+     * that crossed from native code (`@aot:<handle>`), negative for a
+     * Kotlin callback (`@host-callback:<handle>`), null otherwise.
+     */
+    public fun functionHandle(value: RotValue): Long? {
+        val function = value as? RotValue.FunctionValue ?: return null
+        return when {
+            function.functionName.startsWith(AOT_HANDLE_PREFIX) ->
+                function.functionName.removePrefix(AOT_HANDLE_PREFIX).toLongOrNull()
+            function.functionName.startsWith(CALLBACK_HANDLE_PREFIX) ->
+                function.functionName
+                    .removePrefix(CALLBACK_HANDLE_PREFIX)
+                    .toLongOrNull()
+                    ?.let { -it }
+            else -> null
+        }
+    }
+
+    /** Function value for a native script-closure [handle] (positive). */
+    public fun aotFunctionValue(handle: Long): RotValue = RotValue.FunctionValue("$AOT_HANDLE_PREFIX$handle", emptyList())
+
+    /** Function value for a Kotlin callback [handle] (positive). */
+    public fun callbackFunctionValue(handle: Long): RotValue = RotValue.FunctionValue("$CALLBACK_HANDLE_PREFIX$handle", emptyList())
+
+    /** Reserved host id for Kotlin callback invocation. */
+    public const val CALLBACK_HOST_ID: Int = -2
+
+    private const val AOT_HANDLE_PREFIX: String = "@aot:"
+    private const val CALLBACK_HANDLE_PREFIX: String = "@host-callback:"
 
     /** Decodes one tagged-JSON value; null when malformed. */
     public fun decodeValue(tagged: RotValue): RotValue? {
@@ -86,6 +132,14 @@ public object AotHostBridge {
             "String" -> payload as? RotValue.StringValue
             "Unit" -> RotValue.UnitValue
             "Null" -> RotValue.NullValue
+            "Function" -> {
+                val handle = (payload as? RotValue.IntValue)?.value ?: return null
+                when {
+                    handle > 0 -> aotFunctionValue(handle)
+                    handle < 0 -> callbackFunctionValue(-handle)
+                    else -> null
+                }
+            }
             "List" -> {
                 val items = (payload as? RotValue.ListValue)?.values ?: return null
                 val decoded = items.map { decodeValue(it) ?: return null }
@@ -114,11 +168,8 @@ public object AotHostBridge {
         signatures: List<HostSignature>,
         id: Int,
         argsJson: String,
+        callbacks: AotCallbackRegistry? = null,
     ): String {
-        val ordered = signatures.sortedBy { it.name }
-        val signature =
-            ordered.getOrNull(id)
-                ?: return errorReply("unknown host function id $id (table has ${ordered.size} entries)")
         val parsed =
             when (val result = RotJson.parse(argsJson)) {
                 is RotJson.ParseResult.Ok -> result.value
@@ -128,17 +179,99 @@ public object AotHostBridge {
             (parsed as? RotValue.ListValue)?.values
                 ?: return errorReply("host arguments must be a JSON array")
         val args = taggedArgs.map { decodeValue(it) ?: return errorReply("malformed host argument value") }
+        if (id == CALLBACK_HOST_ID) {
+            val handle =
+                (args.firstOrNull() as? RotValue.IntValue)?.value
+                    ?: return errorReply("callback invocation without a handle")
+            val callbackArgs = args.drop(1)
+            val result =
+                callbacks?.call(handle, callbackArgs)
+                    ?: return errorReply("unknown Kotlin callback handle $handle")
+            return when (result) {
+                is HostResult.Ok -> {
+                    val encoded =
+                        encodeValue(result.value)
+                            ?: return errorReply(
+                                "Kotlin callback $handle returned a Function value " +
+                                    "that cannot cross the AOT bridge",
+                            )
+                    RotJson.stringify(RotValue.MapValue(mapOf("ok" to encoded)))
+                }
+                is HostResult.Err -> errorReply(result.error.message)
+            }
+        }
+        val ordered = signatures.sortedBy { it.name }
+        val signature =
+            ordered.getOrNull(id)
+                ?: return errorReply("unknown host function id $id (table has ${ordered.size} entries)")
         return when (val result = registry.call(signature.name, args)) {
             is HostResult.Ok -> {
                 val encoded =
                     encodeValue(result.value)
                         ?: return errorReply(
-                            "host function '${signature.name}' returned a Function value, which cannot cross the AOT bridge",
+                            "host function '${signature.name}' returned a Function value " +
+                                "that cannot cross the AOT bridge; register a Kotlin " +
+                                "callback and return its handle value instead",
                         )
                 RotJson.stringify(RotValue.MapValue(mapOf("ok" to encoded)))
             }
             is HostResult.Err -> errorReply(result.error.message)
         }
+    }
+
+    /**
+     * Encodes call arguments as the tagged-JSON array the native
+     * `ma3d_rot_call_function` expects; null when an argument cannot
+     * cross the bridge.
+     */
+    public fun encodeArguments(arguments: List<RotValue>): String? {
+        val tagged = arguments.map { encodeValue(it) ?: return null }
+        return RotJson.stringify(RotValue.ListValue(tagged))
+    }
+
+    /**
+     * Decodes a reply envelope (`{"ok": tagged}` / `{"error": msg}`)
+     * from native code into a typed result.
+     */
+    public fun decodeReply(replyJson: String): HostResult {
+        val parsed =
+            when (val result = RotJson.parse(replyJson)) {
+                is RotJson.ParseResult.Ok -> result.value
+                is RotJson.ParseResult.Failed ->
+                    return HostResult.Err(
+                        dev.ma3d.rotlang.HostError.HostThrew(
+                            "aot",
+                            "malformed native reply: ${result.error}",
+                        ),
+                    )
+            }
+        val map =
+            parsed as? RotValue.MapValue
+                ?: return HostResult.Err(
+                    dev.ma3d.rotlang.HostError
+                        .HostThrew("aot", "native reply is not an envelope"),
+                )
+        (map.entries["error"] as? RotValue.StringValue)?.let { error ->
+            return HostResult.Err(
+                dev.ma3d.rotlang.HostError
+                    .HostThrew("aot", error.value),
+            )
+        }
+        val tagged =
+            map.entries["ok"]
+                ?: return HostResult.Err(
+                    dev.ma3d.rotlang.HostError.HostThrew(
+                        "aot",
+                        "native reply has neither ok nor error",
+                    ),
+                )
+        val value =
+            decodeValue(tagged)
+                ?: return HostResult.Err(
+                    dev.ma3d.rotlang.HostError
+                        .HostThrew("aot", "malformed native reply value"),
+                )
+        return HostResult.Ok(value)
     }
 
     private fun tagged(
