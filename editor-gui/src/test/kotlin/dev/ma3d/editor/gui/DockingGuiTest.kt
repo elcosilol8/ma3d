@@ -16,7 +16,16 @@ public class DockingGuiTest {
         val dock = GuiDockLayout()
         val solved = dock.solve(1600f, 1000f)
         val expected =
-            setOf("hierarchy", "viewport", "inspector", "console", "timeline", "material")
+            setOf(
+                "hierarchy",
+                "viewport",
+                "inspector",
+                "console",
+                "timeline",
+                "material",
+                "visualScript",
+                "history",
+            )
         assertEquals(expected, solved.panels.keys)
         // Standalone panels tile the window: hierarchy + viewport + inspector
         // widths sum to the window width in the top band.
@@ -36,6 +45,8 @@ public class DockingGuiTest {
         // Tab members share one rectangle.
         assertEquals(console, solved.panels.getValue("timeline"))
         assertEquals(console, solved.panels.getValue("material"))
+        assertEquals(console, solved.panels.getValue("visualScript"))
+        assertEquals(console, solved.panels.getValue("history"))
         assertEquals(1, solved.tabGroups.size)
         assertEquals("console", solved.tabGroups.single().activePanelId)
         assertEquals(3, solved.splitters.size)
