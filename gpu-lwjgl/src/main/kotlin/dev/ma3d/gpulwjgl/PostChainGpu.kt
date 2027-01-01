@@ -775,6 +775,30 @@ public object HalfFloat {
         }
     }
 
+    /** Inverse of [floatToHalf] (normal/subnormal/inf/nan aware). */
+    public fun halfToFloat(half: Int): Float {
+        val sign = (half shr 15) and 1
+        val exponent = (half shr 10) and 0x1F
+        val mantissa = half and 0x3FF
+        val value =
+            when {
+                exponent == 0 -> (mantissa / 1024f) * 0.00006097555f // 2^-14 subnormal scale
+                exponent == 31 -> if (mantissa == 0) Float.POSITIVE_INFINITY else Float.NaN
+                else -> {
+                    val scale = Math.pow(2.0, (exponent - 15).toDouble()).toFloat()
+                    (1f + mantissa / 1024f) * scale
+                }
+            }
+        return if (sign == 1) -value else value
+    }
+
+    /** Unpacks little-endian RGBA16F bytes to float texels. */
+    public fun unpackRgba16f(bytes: ByteArray): FloatArray {
+        require(bytes.size % 2 == 0) { "RGBA16F byte count must be even" }
+        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        return FloatArray(bytes.size / 2) { halfToFloat(buffer.short.toInt() and 0xFFFF) }
+    }
+
     /** Packs an HDR image as little-endian RGBA16F bytes. */
     public fun packRgba16f(image: HdrImage): ByteArray {
         val buffer =
