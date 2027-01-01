@@ -226,11 +226,27 @@ public class VulkanSceneResources private constructor(
         aspect: Float,
         encodeSrgbInShader: Boolean,
     ) {
+        updateUniforms(frameSlot, scene, aspect, encodeSrgbInShader)
+    }
+
+    /**
+     * Writes uniforms from [currentScene] instead of the upload-time
+     * scene: camera, lights, ambient, exposure and clear colour may
+     * change every frame (editor orbit) without re-uploading meshes.
+     * Instance data still comes from the uploaded scene, so callers must
+     * keep the same instances for a given revision.
+     */
+    public fun updateUniforms(
+        frameSlot: Int,
+        currentScene: PbrScene,
+        aspect: Float,
+        encodeSrgbInShader: Boolean,
+    ) {
         require(frameSlot in uniformBuffers.indices) { "frameSlot $frameSlot out of range" }
         backend.writeBuffer(
             uniformBuffers[frameSlot],
             0,
-            VulkanUniformPacking.packScene(scene, aspect, encodeSrgbInShader),
+            VulkanUniformPacking.packScene(currentScene, aspect, encodeSrgbInShader),
         )
     }
 
