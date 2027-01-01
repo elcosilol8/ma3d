@@ -54,3 +54,15 @@ include(
     "samples:arena-game",
     "samples:puzzle-game",
 )
+
+// KMP Android gate: AGP must be applied to kmp-core BEFORE its build
+// script applies Kotlin Multiplatform, or the KMP plugin cannot infer
+// the AGP version. Applying it here (only with the gate property set,
+// CI android job) keeps no-SDK builds untouched.
+gradle.beforeProject {
+    if (name == "kmp-core" &&
+        gradle.startParameter.projectProperties["ma3d.kmp.androidTargets"] == "true"
+    ) {
+        pluginManager.apply("com.android.library")
+    }
+}
