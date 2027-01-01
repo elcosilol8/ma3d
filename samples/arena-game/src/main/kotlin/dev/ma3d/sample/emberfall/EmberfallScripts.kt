@@ -29,7 +29,7 @@ public val EMBERFALL_TUNING_SCRIPT: String =
     var difficulty = 1.0
     var bossEnrages = 0
 
-    fn enemyHealth(kind: Int, level: Int) -> Float {
+    fun enemyHealth(kind: Int, level: Int): Float {
         var base = 34.0
         if (kind == 3) { base = 52.0 }
         if (kind == 4) { base = 40.0 }
@@ -38,7 +38,7 @@ public val EMBERFALL_TUNING_SCRIPT: String =
         return base * (1.0 + (level - 1) * 0.24) * difficulty
     }
 
-    fn enemyDamage(kind: Int, level: Int) -> Float {
+    fun enemyDamage(kind: Int, level: Int): Float {
         var base = 7.0
         if (kind == 3) { base = 9.0 }
         if (kind == 4) { base = 12.0 }
@@ -47,7 +47,7 @@ public val EMBERFALL_TUNING_SCRIPT: String =
         return base * (1.0 + (level - 1) * 0.15) * difficulty
     }
 
-    fn enemySpeed(kind: Int) -> Float {
+    fun enemySpeed(kind: Int): Float {
         var speed = 2.6
         if (kind == 3) { speed = 2.2 }
         if (kind == 4) { speed = 3.9 }
@@ -56,14 +56,14 @@ public val EMBERFALL_TUNING_SCRIPT: String =
         return speed
     }
 
-    fn enemyArmor(kind: Int) -> Float {
+    fun enemyArmor(kind: Int): Float {
         var armor = 4.0
         if (kind == 5) { armor = 38.0 }
         if (kind == 6) { armor = 55.0 }
         return armor
     }
 
-    fn xpReward(kind: Int, level: Int) -> Int {
+    fun xpReward(kind: Int, level: Int): Int {
         var base = 14
         if (kind == 3) { base = 20 }
         if (kind == 4) { base = 24 }
@@ -72,21 +72,21 @@ public val EMBERFALL_TUNING_SCRIPT: String =
         return base + (level - 1) * 4
     }
 
-    fn goldReward(kind: Int, level: Int) -> Int {
+    fun goldReward(kind: Int, level: Int): Int {
         var base = 4
         if (kind == 5) { base = 30 }
         if (kind == 6) { base = 250 }
         return base + level * 2
     }
 
-    fn lootChance(kind: Int) -> Float {
+    fun lootChance(kind: Int): Float {
         var chance = 0.30
         if (kind == 5) { chance = 0.85 }
         if (kind == 6) { chance = 1.0 }
         return chance
     }
 
-    fn questRewardGold(questIndex: Int) -> Int {
+    fun questRewardGold(questIndex: Int): Int {
         var gold = 40
         if (questIndex == 1) { gold = 70 }
         if (questIndex == 2) { gold = 120 }
@@ -94,7 +94,7 @@ public val EMBERFALL_TUNING_SCRIPT: String =
         return gold
     }
 
-    fn questRewardXp(questIndex: Int) -> Int {
+    fun questRewardXp(questIndex: Int): Int {
         var xp = 60
         if (questIndex == 1) { xp = 110 }
         if (questIndex == 2) { xp = 180 }
@@ -102,35 +102,35 @@ public val EMBERFALL_TUNING_SCRIPT: String =
         return xp
     }
 
-    fn bossPhase(healthFraction: Float) -> Int {
+    fun bossPhase(healthFraction: Float): Int {
         if (healthFraction > 0.66) { return 1 }
         if (healthFraction > 0.33) { return 2 }
         return 3
     }
 
-    fn bossSpeedMultiplier(phase: Int) -> Float {
+    fun bossSpeedMultiplier(phase: Int): Float {
         return curveSample([1.0, 1.0, 2.0, 1.25, 3.0, 1.55], phase * 1.0)
     }
 
-    fn boltDamage(level: Int, distance: Float) -> Float {
+    fun boltDamage(level: Int, distance: Float): Float {
         var base = 24.0 + (level - 1) * 3.0
         return base * damageFalloff(distance, 9.0, 28.0, 0.35)
     }
 
-    fn meleeDamage(level: Int, combo: Int) -> Float {
+    fun meleeDamage(level: Int, combo: Int): Float {
         var base = 17.0 + (level - 1) * 2.2
         return base * comboMultiplier(combo * 1.0, 0.08, 1.8)
     }
 
-    fn heroXpForLevel(level: Int) -> Float {
+    fun heroXpForLevel(level: Int): Float {
         return xpForLevel(level * 1.0, 90.0, 1.45)
     }
 
-    fn nightBudget(night: Int) -> Float {
+    fun nightBudget(night: Int): Float {
         return waveBudget(night * 1.0, 7.0, 3.0, 3.0, 6.0, 30.0)
     }
 
-    fn threatOf(damageDealt: Float, proximity: Float, healthFraction: Float) -> Float {
+    fun threatOf(damageDealt: Float, proximity: Float, healthFraction: Float): Float {
         return threatScore(damageDealt, proximity, healthFraction)
     }
     """.trimIndent()

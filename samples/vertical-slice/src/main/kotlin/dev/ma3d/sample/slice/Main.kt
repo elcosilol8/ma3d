@@ -61,13 +61,13 @@ public data class SliceReport(
 
 public fun scriptSource(walkSpeed: Double): String =
     """
-    let walkSpeed = $walkSpeed
-    let spinSpeed = 120.0
+    val walkSpeed = $walkSpeed
+    val spinSpeed = 120.0
     var pickupAngle = 0.0
     var pickups = 0
     var hudScore = 0
-    fn speed() -> Float { return walkSpeed }
-    fn tickPickup(dt: Float, touching: Bool) -> Float {
+    fun speed(): Float { return walkSpeed }
+    fun tickPickup(dt: Float, touching: Bool): Float {
         pickupAngle = (pickupAngle + spinSpeed * dt) % 360.0
         if (touching) {
             pickups += 1
@@ -76,7 +76,7 @@ public fun scriptSource(walkSpeed: Double): String =
         }
         return pickupAngle
     }
-    fn hud() -> Int { return hudScore }
+    fun hud(): Int { return hudScore }
     """.trimIndent()
 
 private fun floatValue(result: VmResult): Double =
