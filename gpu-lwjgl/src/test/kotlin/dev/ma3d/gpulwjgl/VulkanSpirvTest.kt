@@ -77,19 +77,22 @@ public class VulkanSpirvTest {
         assertTrue(VulkanShaderLayout.OFFSET_MISC in offsets)
         assertTrue(VulkanShaderLayout.PUSH_OFFSET_ALBEDO in offsets)
         assertTrue(VulkanShaderLayout.PUSH_OFFSET_EMISSIVE in offsets)
-        // MatrixStride + ColMajor on both matrix members (uniform + push).
+        // MatrixStride + ColMajor on the matrix members: view-projection,
+        // view, shadow matrices (uniform) and model (push).
         val matrixStrides = memberDecorations.filter { it[2] == 7 }
-        assertEquals(2, matrixStrides.size)
+        assertEquals(4, matrixStrides.size)
         assertTrue(matrixStrides.all { it[3] == 16 })
-        assertEquals(2, memberDecorations.count { it[2] == 5 })
-        // Block decoration on both structs, ArrayStride on the light arrays.
+        assertEquals(4, memberDecorations.count { it[2] == 5 })
+        // Block decoration on uniform, push and both cluster SSBOs;
+        // ArrayStride on the light arrays.
         val decorations = decorations(words)
-        assertEquals(2, decorations.count { it.second == SpirvEnum.DECORATION_BLOCK })
+        assertEquals(4, decorations.count { it.second == SpirvEnum.DECORATION_BLOCK })
         assertTrue(decorations.any { it.second == 6 && it.third == listOf(16) })
-        // Descriptor set/binding for uniform block and sampler.
+        // Descriptor bindings: uniform, texture, cluster lights SSBO,
+        // cluster indices SSBO and shadow atlas sampler.
         val bindings =
             decorations.filter { it.second == SpirvEnum.DECORATION_BINDING }.map { it.third.first() }
-        assertEquals(setOf(0, 1), bindings.toSet())
+        assertEquals(setOf(0, 1, 2, 3, 4), bindings.toSet())
         val sets =
             decorations.filter { it.second == SpirvEnum.DECORATION_DESCRIPTOR_SET }.map { it.third.first() }
         assertTrue(sets.all { it == 0 })
