@@ -38,6 +38,10 @@ val skikoRuntime: Provider<MinimalExternalModuleDependency> =
 
 dependencies {
     implementation(project(":editor"))
+    // Real GPU viewport: the frame source adapter renders through the
+    // LWJGL Vulkan/GL offscreen renderer and falls back to the software
+    // rasterizer when no device exists (headless CI, captures).
+    implementation(project(":gpu-lwjgl"))
     implementation(libs.compose.ui.desktop)
     implementation(libs.compose.foundation.desktop)
     implementation(libs.compose.runtime.desktop)
