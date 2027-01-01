@@ -72,3 +72,11 @@ python3 tools/count-lines.py
 - **Line budget**: the ~700,000-line envelope was not approached; actuals
   are printed by `tools/count-lines.py` and recorded per phase in the
   registry. No padding was added to close the gap.
+
+## License
+
+Ma3d — engine, Rotlang, Ma3d Studio and the Ma3d Toolchain — is
+licensed under the **Apache License 2.0** (see `LICENSE` and
+`NOTICE`). Open model, no royalties; you can build and ship games,
+including commercial ones, without owing Ma3d anything. The Ma3d name
+and brand belong to Emanuel.
