@@ -1,6 +1,8 @@
 package dev.ma3d.rotlang.aot
 
 import dev.ma3d.rotlang.HostRegistry
+import dev.ma3d.rotlang.vm.CompileOptions
+import dev.ma3d.rotlang.vm.InMemoryModuleSource
 import dev.ma3d.rotlang.vm.LoadResult
 import dev.ma3d.rotlang.vm.ScriptModule
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -50,6 +52,7 @@ class AotRustExecutionTest {
         val module = ScriptModule(HostRegistry())
         val load = module.load(source)
         if (load !is LoadResult.Ok) fail("VM load failed: $load")
+        module.coroutines?.runUntilIdle()
         return module.output
     }
 
@@ -102,6 +105,66 @@ class AotRustExecutionTest {
             val nativeOutput = compileAndRun(rustc!!, name, generated.rustSource)
             assertEquals(vmOutput(source), nativeOutput, "output mismatch for $name")
         }
+    }
+
+    @Test fun `native coroutine binaries match vm scheduler output`() {
+        val rustc = rustc()
+        assumeTrue(rustc != null, "no Rust toolchain (rustc) available; AOT execution test skipped")
+        for ((name, source) in AotPrograms.coroutinePrograms) {
+            val generated =
+                when (val result = RotlangAot.generate(source, AotOptions(entry = AotEntry.INITIALIZER_ONLY))) {
+                    is AotResult.Ok -> result.output
+                    is AotResult.Failed -> fail("AOT generation failed for $name: ${result.diagnostics}")
+                }
+            val nativeOutput = compileAndRun(rustc!!, name, generated.rustSource)
+            assertEquals(vmOutput(source), nativeOutput, "output mismatch for $name")
+        }
+    }
+
+    @Test fun `linked suspend modules execute natively like the vm`() {
+        val rustc = rustc()
+        assumeTrue(rustc != null, "no Rust toolchain (rustc) available; AOT execution test skipped")
+        val modules =
+            InMemoryModuleSource(
+                mapOf(
+                    "ai/patrol" to
+                        """
+                        export suspend fun patrol(id: Int) {
+                            print("start" + str(id))
+                            delayTicks(2)
+                            print("end" + str(id))
+                        }
+                        """.trimIndent(),
+                ),
+            )
+        val source =
+            """
+            import { patrol } from "ai/patrol"
+            launch { patrol(1) }
+            launch { patrol(2) }
+            """.trimIndent()
+        val generated =
+            when (
+                val result =
+                    RotlangAot.generateLinked(
+                        source,
+                        modules,
+                        AotOptions(entry = AotEntry.INITIALIZER_ONLY),
+                    )
+            ) {
+                is AotResult.Ok -> result.output
+                is AotResult.Failed -> fail("linked AOT generation failed: ${result.diagnostics}")
+            }
+        val nativeOutput = compileAndRun(rustc!!, "linked-patrol", generated.rustSource)
+        val module =
+            ScriptModule(
+                HostRegistry(),
+                compileOptions = CompileOptions(moduleSource = modules),
+            )
+        val load = module.load(source)
+        if (load !is LoadResult.Ok) fail("VM load failed: $load")
+        module.coroutines?.runUntilIdle()
+        assertEquals(module.output, nativeOutput)
     }
 
     @Test fun `initializer and main entry prints main result`() {

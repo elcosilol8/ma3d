@@ -687,7 +687,120 @@ public class RotVm(
                 ),
             )
 
-        /** Invokes a function value (closure/host/builtin/composed), returning its result. */
+        /**
+         * Named-argument call through a function value: the names resolve
+         * against the callee's declared parameter names (lambda/user
+         * function parameters minus captures, host/builtin signature
+         * names). Every parameter must be supplied, except a builtin's
+         * optional trailing parameters; defaults belong to direct calls
+         * because a function value does not carry them. Errors are the
+         * same typed [VmError]s the checker reports statically when the
+         * names are known at compile time.
+         */
+        private fun invokeValueNamed(
+            callee: RotValue,
+            arguments: List<RotValue>,
+            argumentNames: List<String?>,
+            span: SourceSpan,
+        ): RotValue {
+            val function =
+                callee as? RotValue.FunctionValue
+                    ?: fail(
+                        VmError.TypeError("Value of type ${callee.typeName} is not callable"),
+                        span,
+                    )
+            val name = function.functionName
+            val (parameterNames, requiredCount) =
+                when {
+                    name == "@compose" || name == "@constant" ->
+                        listOf("value") to 1
+                    name.startsWith("@host:") -> {
+                        val signature = host.signature(name.removePrefix("@host:"))
+                        val names = signature?.parameters?.map { it.name } ?: emptyList()
+                        names to names.size
+                    }
+                    name.startsWith("@builtin:") -> {
+                        val signature = Builtins.signature(name.removePrefix("@builtin:"))
+                        (signature?.parameterNames ?: emptyList()) to
+                            (signature?.minArgs ?: 0)
+                    }
+                    else -> {
+                        val target =
+                            functionByName[name]
+                                ?: fail(VmError.UnknownFunction(name), span)
+                        val names = target.parameterNames.drop(function.captures.size)
+                        names to names.size
+                    }
+                }
+            val resolved = arrayOfNulls<RotValue>(parameterNames.size)
+            var positional = 0
+            var seenNamed = false
+            arguments.forEachIndexed { index, argument ->
+                val argName = argumentNames.getOrNull(index)
+                if (argName == null) {
+                    if (seenNamed) {
+                        fail(
+                            VmError.TypeError(
+                                "Positional argument after named argument in call to '$name'",
+                            ),
+                            span,
+                        )
+                    }
+                    if (positional >= parameterNames.size) {
+                        fail(
+                            VmError.ArityMismatch(name, parameterNames.size, arguments.size),
+                            span,
+                        )
+                    }
+                    resolved[positional++] = argument
+                } else {
+                    seenNamed = true
+                    val paramIndex = parameterNames.indexOf(argName)
+                    when {
+                        paramIndex < 0 ->
+                            fail(
+                                VmError.TypeError(
+                                    "Function '$name' has no parameter named '$argName'",
+                                ),
+                                span,
+                            )
+                        resolved[paramIndex] != null ->
+                            fail(
+                                VmError.TypeError(
+                                    "Argument '$argName' given twice in call to '$name'",
+                                ),
+                                span,
+                            )
+                        else -> resolved[paramIndex] = argument
+                    }
+                }
+            }
+            for (index in parameterNames.indices) {
+                if (resolved[index] == null) {
+                    when {
+                        index < requiredCount ->
+                            fail(
+                                VmError.TypeError(
+                                    "Function '$name' is missing argument " +
+                                        "'${parameterNames[index]}' (defaults are not " +
+                                        "available through a function value; pass it explicitly)",
+                                ),
+                                span,
+                            )
+                        (index + 1 until parameterNames.size).any { resolved[it] != null } ->
+                            fail(
+                                VmError.TypeError(
+                                    "Function '$name' cannot omit optional argument " +
+                                        "'${parameterNames[index]}' while a later argument is given",
+                                ),
+                                span,
+                            )
+                    }
+                }
+            }
+            return invokeValue(callee, resolved.filterNotNull(), span)
+        }
+
         private fun invokeValue(
             callee: RotValue,
             arguments: List<RotValue>,
@@ -1236,6 +1349,15 @@ public class RotVm(
                     val args = popArguments(instr.operand)
                     val callee = pop(instr.span)
                     push(invokeValue(callee, args, instr.span), instr.span)
+                }
+                Op.CALL_VALUE_NAMED -> {
+                    val args = popArguments(instr.operand)
+                    val callee = pop(instr.span)
+                    val encoded =
+                        (function.constants[instr.operand2] as RotValue.StringValue).value
+                    val names =
+                        encoded.split(",").map { it.ifEmpty { null } }
+                    push(invokeValueNamed(callee, args, names, instr.span), instr.span)
                 }
                 Op.SETUP_HANDLER -> handlers += Handler(frames.size - 1, instr.operand, stack.size)
                 Op.POP_HANDLER -> {

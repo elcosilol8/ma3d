@@ -29,11 +29,20 @@ public sealed interface TypeExpr {
         public val members: List<TypeExpr>,
     ) : TypeExpr
 
-    /** `(Int) -> Bool`, or `suspend (Int) -> Bool` when [suspend] is set. */
+    /**
+     * `(Int) -> Bool`, or `suspend (Int) -> Bool` when [suspend] is set.
+     * [parameterNames] carries the declared parameter names when they are
+     * known statically (lambda literals, function references); it is empty
+     * for types written as annotations, where named-argument calls are
+     * resolved against the actual closure at runtime instead. Names are
+     * not part of assignability: a callable fits a slot by shape, and the
+     * names only decide how a named call at that slot is checked.
+     */
     public data class FunctionType(
         public val parameters: List<TypeExpr>,
         public val returnType: TypeExpr,
         public val suspend: Boolean = false,
+        public val parameterNames: List<String> = emptyList(),
     ) : TypeExpr
 
     public data class Variable(
@@ -71,7 +80,13 @@ public sealed interface TypeExpr {
             is Union -> members.joinToString(" | ") { it.render() }
             is FunctionType ->
                 (if (suspend) "suspend " else "") +
-                    "(${parameters.joinToString(", ") { it.render() }}) -> ${returnType.render()}"
+                    "(${
+                        parameters
+                            .mapIndexed { index, type ->
+                                val paramName = parameterNames.getOrNull(index)
+                                if (paramName != null) "$paramName: ${type.render()}" else type.render()
+                            }.joinToString(", ")
+                    }) -> ${returnType.render()}"
             is Variable -> name
         }
 
@@ -99,6 +114,7 @@ public sealed interface TypeExpr {
                     parameters.map { it.substitute(bindings) },
                     returnType.substitute(bindings),
                     suspend,
+                    parameterNames,
                 )
             is Named -> this
         }

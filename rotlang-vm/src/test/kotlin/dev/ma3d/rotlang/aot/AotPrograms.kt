@@ -328,4 +328,222 @@ internal object AotPrograms {
                 print(21.doubled())
                 """.trimIndent(),
         )
+
+    /**
+     * Coroutine/named-argument conformance: the VM side drains the
+     * scheduler with runUntilIdle, the native binary drains its own
+     * after the initializer; outputs must match line for line.
+     */
+    public val coroutinePrograms: List<Pair<String, String>> =
+        listOf(
+            "coroutine-patrol-order" to
+                """
+                suspend fun patrol(id: Int) {
+                    print("start" + str(id))
+                    delayTicks(2)
+                    print("mid" + str(id))
+                    delayTicks(1)
+                    print("end" + str(id))
+                }
+                launch { patrol(1) }
+                launch { patrol(2) }
+                """.trimIndent(),
+            "coroutine-async-await" to
+                """
+                suspend fun compute(n: Int): Int {
+                    delayTicks(n)
+                    return n * n
+                }
+                suspend fun main2() {
+                    val a = async { compute(3) }
+                    val b = async { compute(1) }
+                    print(await(b))
+                    print(await(a))
+                    print(joinAll([async { compute(2) }, async { compute(4) }]))
+                    val failing = async { throw {kind: "Boom", message: "nope"} }
+                    val result = awaitResult(failing)
+                    print(result.ok)
+                    print(result.error.kind)
+                }
+                launch { main2() }
+                """.trimIndent(),
+            "coroutine-channels" to
+                """
+                suspend fun producer(ch: Int) {
+                    for (i in 1..3) {
+                        send(ch, i * 10)
+                    }
+                    closeChannel(ch)
+                }
+                suspend fun consumer(ch: Int) {
+                    var open = true
+                    while (open) {
+                        try {
+                            print(receive(ch))
+                        } catch (e) {
+                            print(e.kind)
+                            open = false
+                        }
+                    }
+                }
+                val ch = channel(1)
+                launch { producer(ch) }
+                launch { consumer(ch) }
+                """.trimIndent(),
+            "coroutine-cancellation" to
+                """
+                suspend fun worker() {
+                    try {
+                        delayTicks(10)
+                        print("worker finished")
+                    } catch (e) {
+                        print("worker caught " + e.kind)
+                    }
+                }
+                suspend fun boss() {
+                    val task = launch { worker() }
+                    delayTicks(2)
+                    print(cancelTask(task))
+                    print(taskState(task))
+                }
+                launch { boss() }
+                """.trimIndent(),
+            "coroutine-scope-timeout" to
+                """
+                suspend fun slow(): Int {
+                    delayTicks(5)
+                    return 99
+                }
+                suspend fun run() {
+                    val scoped = coroutineScope {
+                        val inner = async { slow() }
+                        await(inner) + 1
+                    }
+                    print(scoped)
+                    print(withTimeout(2) { slow() })
+                    print(withTimeout(10) { slow() })
+                }
+                launch { run() }
+                """.trimIndent(),
+            "coroutine-structured-children" to
+                """
+                suspend fun child(name: String, ticks: Int) {
+                    delayTicks(ticks)
+                    print("child " + name)
+                }
+                suspend fun parent() {
+                    launch { child("a", 2) }
+                    launch { child("b", 1) }
+                    print("parent body done")
+                }
+                launch { parent() }
+                """.trimIndent(),
+            "named-arguments-everywhere" to
+                """
+                print(clamp(value = 15, low = 0, high = 10))
+                print(clamp(high = 10, value = -3, low = 0))
+                print(substring(text = "rotlang", start = 3))
+                print(substring(end = 3, text = "rotlang", start = 0))
+                val add = { a, b -> a + b }
+                print(add(b = 2, a = 40))
+                print(reduce(list = [1, 2, 3], initial = 100) { acc, n -> acc + n })
+                print(join(parts = ["a", "b"], separator = "-"))
+                fun greet(name: String = "world", punct: String = "!"): String {
+                    return "hi " + name + punct
+                }
+                val greeter = greet
+                print(greet(punct = "?"))
+                print(greeter(name = "rot", punct = "."))
+                """.trimIndent(),
+            "coroutine-supervisor" to
+                """
+                suspend fun failing() {
+                    delayTicks(1)
+                    throw "child boom"
+                }
+                suspend fun parent() {
+                    supervisorLaunch { failing() }
+                    delayTicks(3)
+                    print("parent alive")
+                }
+                launch { parent() }
+                """.trimIndent(),
+            "coroutine-rendezvous-channel" to
+                """
+                suspend fun sender(ch: Int) {
+                    print("before send")
+                    send(ch, 7)
+                    print("after send")
+                }
+                suspend fun receiver(ch: Int) {
+                    delayTicks(2)
+                    print(receive(ch))
+                    print(tryReceive(ch))
+                    print(trySend(ch, 9))
+                    print(tryReceive(ch))
+                }
+                val ch = channel(0)
+                launch { sender(ch) }
+                launch { receiver(ch) }
+                """.trimIndent(),
+            "coroutine-match-elvis" to
+                """
+                suspend fun classify(n: Int): String {
+                    delayTicks(1)
+                    return when (n) {
+                        0 -> "zero"
+                        1 -> "one"
+                        else -> "many"
+                    }
+                }
+                suspend fun run() {
+                    for (n in [0, 1, 5]) {
+                        print(classify(n))
+                    }
+                    val maybe: Int? = null
+                    print(maybe ?: classify(1))
+                    print(if (true) classify(0) else "no")
+                }
+                launch { run() }
+                """.trimIndent(),
+            "coroutine-joinall-error" to
+                """
+                suspend fun okTask(): Int {
+                    delayTicks(1)
+                    return 1
+                }
+                suspend fun badTask(): Int {
+                    delayTicks(2)
+                    throw {kind: "Bad", message: "broken"}
+                }
+                suspend fun run() {
+                    try {
+                        print(joinAll([async { okTask() }, async { badTask() }]))
+                    } catch (e) {
+                        print("caught " + e.kind)
+                    }
+                    print(currentTask())
+                }
+                launch { run() }
+                """.trimIndent(),
+            "coroutine-try-loop-break" to
+                """
+                suspend fun ticker() {
+                    var i = 0
+                    while (true) {
+                        i += 1
+                        try {
+                            if (i == 3) { throw "stop" }
+                            print("tick " + str(i))
+                        } catch (e) {
+                            print("caught " + str(e))
+                            break
+                        }
+                        delayTicks(1)
+                    }
+                    print("done")
+                }
+                launch { ticker() }
+                """.trimIndent(),
+        )
 }
