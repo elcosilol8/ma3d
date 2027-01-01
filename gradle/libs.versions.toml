@@ -32,6 +32,12 @@ detekt = "1.23.8"
 lwjgl = "3.3.6"
 compose = "1.7.3"
 skiko = "0.8.18"
+# Android GameActivity (ADR-0009), android-app standalone build.
+# GameActivity extends AppCompatActivity but the games-activity POM
+# declares no dependencies, so appcompat is explicit; 1.7.0 is the
+# newest release allowing compileSdk 34.
+androidx-games-activity = "3.0.5"
+androidx-appcompat = "1.7.0"
 
 [libraries]
 kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
@@ -55,6 +61,9 @@ skiko-awt-runtime-linux-x64 = { module = "org.jetbrains.skiko:skiko-awt-runtime-
 skiko-awt-runtime-windows-x64 = { module = "org.jetbrains.skiko:skiko-awt-runtime-windows-x64", version.ref = "skiko" }
 skiko-awt-runtime-macos-x64 = { module = "org.jetbrains.skiko:skiko-awt-runtime-macos-x64", version.ref = "skiko" }
 skiko-awt-runtime-macos-arm64 = { module = "org.jetbrains.skiko:skiko-awt-runtime-macos-arm64", version.ref = "skiko" }
+
+androidx-games-activity = { module = "androidx.games:games-activity", version.ref = "androidx-games-activity" }
+androidx-appcompat = { module = "androidx.appcompat:appcompat", version.ref = "androidx-appcompat" }
 
 [bundles]
 test = ["kotlin-test", "junit-jupiter"]

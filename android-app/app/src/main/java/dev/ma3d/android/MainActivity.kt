@@ -11,7 +11,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import androidx.games.activity.GameActivity
+import com.google.androidgamesdk.GameActivity
 
 /**
  * Ma3d Android runtime activity, built on AndroidX Jetpack
@@ -21,8 +21,10 @@ import androidx.games.activity.GameActivity
  * and input events the way native games expect; this subclass drives
  * the Kotlin runtime on top of it:
  *
- * - surface callbacks ([onSurfaceCreated]/[onSurfaceChanged]/
- *   [onSurfaceDestroyed]/[onSurfaceRedrawNeeded]) feed [AndroidRuntime],
+ * - surface callbacks ([surfaceCreated]/[surfaceChanged]/
+ *   [surfaceDestroyed]/[surfaceRedrawNeeded], the
+ *   `SurfaceHolder.Callback2` methods GameActivity implements) feed
+ *   [AndroidRuntime],
  * - a [Choreographer] frame loop steps the simulation at a fixed
  *   timestep ([FrameClock]) and renders through [SoftwareRenderer]
  *   until the GPU presenter lands,
@@ -31,10 +33,18 @@ import androidx.games.activity.GameActivity
  * - immersive mode, keep-screen-on and refresh-rate preference come
  *   from [DisplayPolicy].
  *
- * No native library is declared (`android.app.lib_name` absent):
- * GameActivity runs the surface/lifecycle/input plumbing and the
- * engine logic is Kotlin. When the native renderer arrives, adding
- * the meta-data and the `.so` is the only manifest change needed.
+ * The Java class lives in `com.google.androidgamesdk` (the Maven
+ * artifact is `androidx.games:games-activity`, but it does not ship
+ * an `androidx.games.*` class), and it extends `AppCompatActivity`,
+ * which the artifact's POM does not declare: appcompat is an explicit
+ * dependency and the manifest theme is an AppCompat theme.
+ *
+ * GameActivity also requires a native library: its `onCreate` loads
+ * `libmain.so` (`android.app.lib_name`) and calls into it, throwing
+ * `UnsatisfiedLinkError` when it is missing. `app/src/main/cpp`
+ * builds that library from a minimal `android_main` linked against
+ * the prefab `game-activity_static` module; the engine logic itself
+ * is Kotlin until the native renderer lands in the same library.
  */
 public class MainActivity :
     GameActivity(),
@@ -101,8 +111,8 @@ public class MainActivity :
 
     // -- GameActivity surface callbacks -----------------------------------
 
-    public override fun onSurfaceCreated(holder: SurfaceHolder) {
-        super.onSurfaceCreated(holder)
+    public override fun surfaceCreated(holder: SurfaceHolder) {
+        super.surfaceCreated(holder)
         surfaceHolder = holder
         val frame = holder.surfaceFrame
         runtime.onSurfaceCreated(frame.width(), frame.height())
@@ -110,28 +120,28 @@ public class MainActivity :
         startFrameLoop()
     }
 
-    public override fun onSurfaceChanged(
+    public override fun surfaceChanged(
         holder: SurfaceHolder,
         format: Int,
         width: Int,
         height: Int,
     ) {
-        super.onSurfaceChanged(holder, format, width, height)
+        super.surfaceChanged(holder, format, width, height)
         surfaceHolder = holder
         runtime.onSurfaceChanged(format, width, height)
         scene.resize(width, height)
     }
 
-    public override fun onSurfaceRedrawNeeded(holder: SurfaceHolder) {
-        super.onSurfaceRedrawNeeded(holder)
+    public override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
+        super.surfaceRedrawNeeded(holder)
         surfaceHolder = holder
         drawFrame()
     }
 
-    public override fun onSurfaceDestroyed(holder: SurfaceHolder) {
+    public override fun surfaceDestroyed(holder: SurfaceHolder) {
         runtime.onSurfaceDestroyed()
         if (surfaceHolder === holder) surfaceHolder = null
-        super.onSurfaceDestroyed(holder)
+        super.surfaceDestroyed(holder)
     }
 
     // -- Frame loop ---------------------------------------------------------
