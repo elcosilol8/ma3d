@@ -232,20 +232,7 @@ public object KotlinTranspiler {
                         "${name(statement.name)} = RotKt.indexSet(${name(statement.name)}, " +
                             "${RotJson.quote(statement.field)}, ${expr(statement.value, level)})"
                     is Stmt.Expression -> expr(statement.expr, level)
-                    is Stmt.If ->
-                        buildString {
-                            append("if (RotKt.bool(${expr(statement.condition, level)})) ")
-                            append(block(statement.thenBody, level))
-                            if (statement.elseBody.isNotEmpty()) {
-                                append(" else ")
-                                val single = statement.elseBody.singleOrNull()
-                                if (single is Stmt.If) {
-                                    append(statement(single, level).trimStart())
-                                } else {
-                                    append(block(statement.elseBody, level))
-                                }
-                            }
-                        }
+                    is Stmt.If -> ifStatement(statement, level)
                     is Stmt.While ->
                         "while (RotKt.bool(${expr(statement.condition, level)})) " +
                             block(statement.body, level)
@@ -264,31 +251,54 @@ public object KotlinTranspiler {
                     is Stmt.Break -> "break"
                     is Stmt.Continue -> "continue"
                     is Stmt.Block -> "run ${block(statement.body, level)}"
-                    is Stmt.TryCatch ->
-                        buildString {
-                            append("try ").append(block(statement.body, level))
-                            append(" catch (__error: RotKt.RotThrow) ")
-                            val catchBody =
-                                if (statement.catchName != null) {
-                                    listOf(
-                                        Stmt.Declare(
-                                            statement.catchName,
-                                            false,
-                                            null,
-                                            Expr.Variable("__error.value", statement.span),
-                                            statement.span,
-                                        ),
-                                    ) + statement.catchBody
-                                } else {
-                                    statement.catchBody
-                                }
-                            append(block(catchBody, level))
-                        }
+                    is Stmt.TryCatch -> tryCatchStatement(statement, level)
                     is Stmt.Throw -> "throw RotKt.RotThrow(${expr(statement.value, level)})"
                     is Stmt.Yield -> "__yielded.add(${expr(statement.value, level)})"
                     is Stmt.Match -> printMatch(statement.subject, statement.branches, level, false)
                 }
         }
+
+        private fun ifStatement(
+            statement: Stmt.If,
+            level: Int,
+        ): String =
+            buildString {
+                append("if (RotKt.bool(${expr(statement.condition, level)})) ")
+                append(block(statement.thenBody, level))
+                if (statement.elseBody.isNotEmpty()) {
+                    append(" else ")
+                    val single = statement.elseBody.singleOrNull()
+                    if (single is Stmt.If) {
+                        append(statement(single, level).trimStart())
+                    } else {
+                        append(block(statement.elseBody, level))
+                    }
+                }
+            }
+
+        private fun tryCatchStatement(
+            statement: Stmt.TryCatch,
+            level: Int,
+        ): String =
+            buildString {
+                append("try ").append(block(statement.body, level))
+                append(" catch (__error: RotKt.RotThrow) ")
+                val catchBody =
+                    if (statement.catchName != null) {
+                        listOf(
+                            Stmt.Declare(
+                                statement.catchName,
+                                false,
+                                null,
+                                Expr.Variable("__error.value", statement.span),
+                                statement.span,
+                            ),
+                        ) + statement.catchBody
+                    } else {
+                        statement.catchBody
+                    }
+                append(block(catchBody, level))
+            }
 
         private fun printMatch(
             subject: Expr,

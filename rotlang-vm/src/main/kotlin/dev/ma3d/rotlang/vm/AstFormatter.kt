@@ -378,20 +378,7 @@ public object AstFormatter {
                     is Stmt.AssignField ->
                         "${name(statement.name)}.${statement.field} = ${expr(statement.value, 0, level)}"
                     is Stmt.Expression -> expr(statement.expr, 0, level)
-                    is Stmt.If ->
-                        buildString {
-                            append("if ").append(expr(statement.condition, 0, level)).append(" ")
-                            append(printBlock(statement.thenBody, level))
-                            if (statement.elseBody.isNotEmpty()) {
-                                append(" else ")
-                                val single = statement.elseBody.singleOrNull()
-                                if (single is Stmt.If) {
-                                    append(printStatement(single, level).trimStart())
-                                } else {
-                                    append(printBlock(statement.elseBody, level))
-                                }
-                            }
-                        }
+                    is Stmt.If -> printIf(statement, level)
                     is Stmt.While ->
                         "while ${expr(statement.condition, 0, level)} ${printBlock(statement.body, level)}"
                     is Stmt.DoWhile ->
@@ -404,18 +391,41 @@ public object AstFormatter {
                     is Stmt.Break -> "break"
                     is Stmt.Continue -> "continue"
                     is Stmt.Block -> printBlock(statement.body, level)
-                    is Stmt.TryCatch ->
-                        buildString {
-                            append("try ").append(printBlock(statement.body, level))
-                            append(" catch")
-                            statement.catchName?.let { append(" (").append(name(it)).append(")") }
-                            append(" ").append(printBlock(statement.catchBody, level))
-                        }
+                    is Stmt.TryCatch -> printTryCatch(statement, level)
                     is Stmt.Throw -> "throw ${expr(statement.value, 0, level)}"
                     is Stmt.Yield -> "yield ${expr(statement.value, 0, level)}"
                     is Stmt.Match -> printMatch(statement.subject, statement.branches, level)
                 }
         }
+
+        private fun printIf(
+            statement: Stmt.If,
+            level: Int,
+        ): String =
+            buildString {
+                append("if ").append(expr(statement.condition, 0, level)).append(" ")
+                append(printBlock(statement.thenBody, level))
+                if (statement.elseBody.isNotEmpty()) {
+                    append(" else ")
+                    val single = statement.elseBody.singleOrNull()
+                    if (single is Stmt.If) {
+                        append(printStatement(single, level).trimStart())
+                    } else {
+                        append(printBlock(statement.elseBody, level))
+                    }
+                }
+            }
+
+        private fun printTryCatch(
+            statement: Stmt.TryCatch,
+            level: Int,
+        ): String =
+            buildString {
+                append("try ").append(printBlock(statement.body, level))
+                append(" catch")
+                statement.catchName?.let { append(" (").append(name(it)).append(")") }
+                append(" ").append(printBlock(statement.catchBody, level))
+            }
 
         private fun printMatch(
             subject: Expr,

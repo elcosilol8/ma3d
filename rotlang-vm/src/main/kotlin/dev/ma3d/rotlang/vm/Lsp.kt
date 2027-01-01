@@ -495,6 +495,17 @@ public class RotlangLanguageServer(
                     val signature = Builtins.signature(token.lexeme)!!
                     "```rotlang\n${signature.render()}\n```\n${signature.summary}"
                 }
+                SuspendIntrinsics.named(token.lexeme) != null -> {
+                    val intrinsic = SuspendIntrinsics.named(token.lexeme)!!
+                    val suspendNote =
+                        if (intrinsic.suspendOnly) {
+                            "\nSuspends: only inside a suspend context."
+                        } else {
+                            ""
+                        }
+                    "```rotlang\n${intrinsic.signature}\n```\n" +
+                        "${intrinsic.summary}$suspendNote"
+                }
                 host.signature(token.lexeme) != null -> {
                     val signature = host.signature(token.lexeme)!!
                     val params =
@@ -613,6 +624,22 @@ public class RotlangLanguageServer(
             index--
         }
         val name = callName?.takeIf { it.isNotEmpty() } ?: return null
+        // Named argument at the cursor (`clamp(value = |`) selects its
+        // parameter directly, ahead of comma counting.
+        val namedAtCursor =
+            Regex("""([A-Za-z_][A-Za-z0-9_]*)\s*=[^=]*$""")
+                .find(before.substringAfterLast(',').substringAfterLast('('))
+                ?.groupValues
+                ?.get(1)
+
+        fun activeFor(parameterNames: List<String>): Int {
+            val namedIndex = namedAtCursor?.let { parameterNames.indexOf(it) } ?: -1
+            return if (namedIndex >= 0) {
+                namedIndex
+            } else {
+                minOf(commas, maxOf(parameterNames.size - 1, 0))
+            }
+        }
         val program = parse(uri)
         val userFunction = program?.functions?.firstOrNull { it.name == name }
         return when {
@@ -625,14 +652,25 @@ public class RotlangLanguageServer(
                         userFunction.parameters.map {
                             "${it.name}: ${it.richType?.render() ?: "Any"}"
                         },
-                    activeParameter = minOf(commas, maxOf(userFunction.parameters.size - 1, 0)),
+                    activeParameter = activeFor(userFunction.parameters.map { it.name }),
                 )
             Builtins.signature(name) != null -> {
                 val signature = Builtins.signature(name)!!
                 LspSignatureHelp(
                     label = signature.render(),
-                    parameters = signature.parameterTypes.map { it.render() },
-                    activeParameter = minOf(commas, maxOf(signature.parameterTypes.size - 1, 0)),
+                    parameters =
+                        signature.parameterNames.zip(signature.parameterTypes) { paramName, type ->
+                            "$paramName: ${type.render()}"
+                        },
+                    activeParameter = activeFor(signature.parameterNames),
+                )
+            }
+            SuspendIntrinsics.named(name) != null -> {
+                val intrinsic = SuspendIntrinsics.named(name)!!
+                LspSignatureHelp(
+                    label = intrinsic.signature,
+                    parameters = intrinsic.parameterNames,
+                    activeParameter = activeFor(intrinsic.parameterNames),
                 )
             }
             host.signature(name) != null -> {
@@ -642,7 +680,7 @@ public class RotlangLanguageServer(
                         "${it.name}: ${it.typeName}"
                     }}) -> ${signature.returnTypeName}",
                     parameters = signature.parameters.map { "${it.name}: ${it.typeName}" },
-                    activeParameter = minOf(commas, maxOf(signature.parameters.size - 1, 0)),
+                    activeParameter = activeFor(signature.parameters.map { it.name }),
                 )
             }
             else -> null

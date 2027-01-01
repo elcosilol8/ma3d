@@ -60,6 +60,8 @@ public object SuspendIntrinsics {
         public val suspendOnly: Boolean,
         public val summary: String,
         public val signature: String,
+        /** Declared parameter names; named arguments resolve against them. */
+        public val parameterNames: List<String> = emptyList(),
     )
 
     public val ALL: List<Intrinsic> =
@@ -71,6 +73,7 @@ public object SuspendIntrinsics {
                 suspendOnly = false,
                 "Starts a child coroutine; failure cancels siblings and fails the parent",
                 "launch(block: suspend () -> Any) -> Int",
+                parameterNames = listOf("block"),
             ),
             Intrinsic(
                 "async",
@@ -79,6 +82,7 @@ public object SuspendIntrinsics {
                 suspendOnly = false,
                 "Starts a child coroutine whose result/failure is delivered by await",
                 "async(block: suspend () -> Any) -> Int",
+                parameterNames = listOf("block"),
             ),
             Intrinsic(
                 "supervisorLaunch",
@@ -87,6 +91,7 @@ public object SuspendIntrinsics {
                 suspendOnly = false,
                 "Starts a child coroutine whose failure never propagates to the parent",
                 "supervisorLaunch(block: suspend () -> Any) -> Int",
+                parameterNames = listOf("block"),
             ),
             Intrinsic(
                 "delayTicks",
@@ -95,6 +100,7 @@ public object SuspendIntrinsics {
                 suspendOnly = true,
                 "Suspends for the given number of scheduler ticks (0 yields)",
                 "delayTicks(ticks: Int) -> Unit",
+                parameterNames = listOf("ticks"),
             ),
             Intrinsic(
                 "yieldNow",
@@ -103,6 +109,7 @@ public object SuspendIntrinsics {
                 suspendOnly = true,
                 "Suspends and re-queues behind other ready coroutines",
                 "yieldNow() -> Unit",
+                parameterNames = listOf(),
             ),
             Intrinsic(
                 "await",
@@ -111,6 +118,7 @@ public object SuspendIntrinsics {
                 suspendOnly = true,
                 "Suspends until a task completes; returns its value or rethrows its failure",
                 "await(task: Int) -> Any",
+                parameterNames = listOf("task"),
             ),
             Intrinsic(
                 "awaitResult",
@@ -119,6 +127,7 @@ public object SuspendIntrinsics {
                 suspendOnly = true,
                 "Like await but returns a typed result map and never throws for task failure",
                 "awaitResult(task: Int) -> Map<String, Any>",
+                parameterNames = listOf("task"),
             ),
             Intrinsic(
                 "joinAll",
@@ -127,6 +136,7 @@ public object SuspendIntrinsics {
                 suspendOnly = true,
                 "Suspends until every listed task completes; returns their values in order",
                 "joinAll(tasks: List<Int>) -> List<Any>",
+                parameterNames = listOf("tasks"),
             ),
             Intrinsic(
                 "coroutineScope",
@@ -135,6 +145,7 @@ public object SuspendIntrinsics {
                 suspendOnly = true,
                 "Runs a block as a structured child and suspends until it and its children finish",
                 "coroutineScope(block: suspend () -> Any) -> Any",
+                parameterNames = listOf("block"),
             ),
             Intrinsic(
                 "withTimeout",
@@ -143,6 +154,7 @@ public object SuspendIntrinsics {
                 suspendOnly = true,
                 "Runs a block as a child; returns null (cancelling it) after the tick budget",
                 "withTimeout(ticks: Int, block: suspend () -> Any) -> Any",
+                parameterNames = listOf("ticks", "block"),
             ),
             Intrinsic(
                 "cancelTask",
@@ -151,6 +163,7 @@ public object SuspendIntrinsics {
                 suspendOnly = false,
                 "Cancels a task and its children; true when it was still active",
                 "cancelTask(task: Int) -> Bool",
+                parameterNames = listOf("task"),
             ),
             Intrinsic(
                 "currentTask",
@@ -159,6 +172,7 @@ public object SuspendIntrinsics {
                 suspendOnly = false,
                 "Id of the running coroutine, or 0 outside one",
                 "currentTask() -> Int",
+                parameterNames = listOf(),
             ),
             Intrinsic(
                 "taskState",
@@ -167,6 +181,7 @@ public object SuspendIntrinsics {
                 suspendOnly = false,
                 "Lifecycle state name of a task (ready, waiting, completed, ...)",
                 "taskState(task: Int) -> String",
+                parameterNames = listOf("task"),
             ),
             Intrinsic(
                 "channel",
@@ -175,6 +190,7 @@ public object SuspendIntrinsics {
                 suspendOnly = false,
                 "Creates a channel with the given buffer capacity (0 = rendezvous)",
                 "channel(capacity: Int) -> Int",
+                parameterNames = listOf("capacity"),
             ),
             Intrinsic(
                 "send",
@@ -183,6 +199,7 @@ public object SuspendIntrinsics {
                 suspendOnly = true,
                 "Sends a value, suspending while the channel buffer is full",
                 "send(channel: Int, value: Any) -> Unit",
+                parameterNames = listOf("channel", "value"),
             ),
             Intrinsic(
                 "receive",
@@ -191,6 +208,7 @@ public object SuspendIntrinsics {
                 suspendOnly = true,
                 "Receives a value, suspending while the channel is empty",
                 "receive(channel: Int) -> Any",
+                parameterNames = listOf("channel"),
             ),
             Intrinsic(
                 "trySend",
@@ -199,6 +217,7 @@ public object SuspendIntrinsics {
                 suspendOnly = false,
                 "Sends without suspending; false when the buffer is full or closed",
                 "trySend(channel: Int, value: Any) -> Bool",
+                parameterNames = listOf("channel", "value"),
             ),
             Intrinsic(
                 "tryReceive",
@@ -207,6 +226,7 @@ public object SuspendIntrinsics {
                 suspendOnly = false,
                 "Receives without suspending; {ok, value} typed result map",
                 "tryReceive(channel: Int) -> Map<String, Any>",
+                parameterNames = listOf("channel"),
             ),
             Intrinsic(
                 "closeChannel",
@@ -215,6 +235,7 @@ public object SuspendIntrinsics {
                 suspendOnly = false,
                 "Closes a channel; buffered values remain receivable, then receive throws",
                 "closeChannel(channel: Int) -> Bool",
+                parameterNames = listOf("channel"),
             ),
         )
 

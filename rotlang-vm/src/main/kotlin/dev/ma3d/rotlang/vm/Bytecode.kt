@@ -94,6 +94,13 @@ public enum class Op {
     SPAWN_COROUTINE,
     SPAWN_AWAIT,
     SCHEDULER_CALL,
+
+    // Named-argument call through a function value (wave 7): operand is
+    // argc, operand2 the constant-pool index of the comma-joined argument
+    // names (empty entry = positional). The VM resolves the names against
+    // the callee's declared parameter names at runtime, because a closure
+    // value is the only place those names survive.
+    CALL_VALUE_NAMED,
 }
 
 /** One bytecode instruction with its source span for runtime diagnostics. */
@@ -169,6 +176,12 @@ public data class CompiledFunction(
                         ).append(" argc=")
                         .append(instr.operand2)
                 Op.CALL_VALUE -> builder.append(" argc=").append(instr.operand)
+                Op.CALL_VALUE_NAMED ->
+                    builder
+                        .append(" argc=")
+                        .append(instr.operand)
+                        .append(" names=")
+                        .append(constants.getOrNull(instr.operand2))
                 Op.STORE_GLOBAL, Op.INIT_GLOBAL, Op.STORE_LOCAL ->
                     builder
                         .append(" ")
@@ -452,19 +465,7 @@ internal class Compiler(
                     compileExpr(statement.expr)
                     emit(Op.POP, 0, 0, statement.span)
                 }
-                is Stmt.If -> {
-                    compileExpr(statement.condition)
-                    val jumpElse = emit(Op.JUMP_IF_FALSE, -1, 0, statement.span)
-                    compileBlock(statement.thenBody)
-                    if (statement.elseBody.isEmpty()) {
-                        patchJump(jumpElse, code.size)
-                    } else {
-                        val jumpEnd = emit(Op.JUMP, -1, 0, statement.span)
-                        patchJump(jumpElse, code.size)
-                        compileBlock(statement.elseBody)
-                        patchJump(jumpEnd, code.size)
-                    }
-                }
+                is Stmt.If -> compileIf(statement)
                 is Stmt.While -> {
                     val loopStart = code.size
                     compileExpr(statement.condition)
@@ -492,16 +493,8 @@ internal class Compiler(
                 }
                 is Stmt.For -> compileFor(statement)
                 is Stmt.Return -> compileReturn(statement)
-                is Stmt.Break -> {
-                    popHandlersToLoop(statement.span)
-                    val at = emit(Op.JUMP, -1, 0, statement.span)
-                    loops.lastOrNull()?.breakJumps?.add(at)
-                }
-                is Stmt.Continue -> {
-                    popHandlersToLoop(statement.span)
-                    val at = emit(Op.JUMP, -1, 0, statement.span)
-                    loops.lastOrNull()?.continueJumps?.add(at)
-                }
+                is Stmt.Break -> compileLoopJump(statement.span, isBreak = true)
+                is Stmt.Continue -> compileLoopJump(statement.span, isBreak = false)
                 is Stmt.Block -> compileBlock(statement.body)
                 is Stmt.TryCatch -> compileTryCatch(statement)
                 is Stmt.Throw -> {
@@ -514,6 +507,30 @@ internal class Compiler(
                 }
                 is Stmt.Match -> compileMatch(statement.subject, statement.branches, statement.span, asValue = false)
             }
+        }
+
+        private fun compileIf(statement: Stmt.If) {
+            compileExpr(statement.condition)
+            val jumpElse = emit(Op.JUMP_IF_FALSE, -1, 0, statement.span)
+            compileBlock(statement.thenBody)
+            if (statement.elseBody.isEmpty()) {
+                patchJump(jumpElse, code.size)
+            } else {
+                val jumpEnd = emit(Op.JUMP, -1, 0, statement.span)
+                patchJump(jumpElse, code.size)
+                compileBlock(statement.elseBody)
+                patchJump(jumpEnd, code.size)
+            }
+        }
+
+        private fun compileLoopJump(
+            span: SourceSpan,
+            isBreak: Boolean,
+        ) {
+            popHandlersToLoop(span)
+            val at = emit(Op.JUMP, -1, 0, span)
+            val context = loops.lastOrNull() ?: return
+            if (isBreak) context.breakJumps.add(at) else context.continueJumps.add(at)
         }
 
         private fun popHandlersToLoop(span: SourceSpan) {
@@ -748,35 +765,14 @@ internal class Compiler(
                 is Expr.ListLiteral -> compileListLiteral(expr)
                 is Expr.Spread -> error("Spread reached the compiler outside a literal")
                 is Expr.MapLiteral -> compileMapLiteral(expr)
-                is Expr.Range -> {
-                    compileExpr(expr.start)
-                    compileExpr(expr.end)
-                    emit(
-                        if (expr.inclusive) Op.BUILD_RANGE else Op.BUILD_RANGE_EXCLUSIVE,
-                        0,
-                        0,
-                        expr.span,
-                    )
-                }
-                is Expr.Unary -> {
-                    compileExpr(expr.operand)
-                    emit(
-                        when (expr.op) {
-                            UnaryOp.NEG -> Op.NEG
-                            UnaryOp.NOT -> Op.NOT
-                            UnaryOp.BIT_NOT -> Op.BIT_NOT
-                        },
-                        0,
-                        0,
-                        expr.span,
-                    )
-                }
+                is Expr.Range -> compileRange(expr)
+                is Expr.Unary -> compileUnary(expr)
                 is Expr.Binary -> compileBinary(expr)
                 is Expr.Call -> compileCall(expr)
                 is Expr.CallValue -> {
                     compileExpr(expr.callee)
                     expr.arguments.forEach { compileExpr(it) }
-                    emit(Op.CALL_VALUE, expr.arguments.size, 0, expr.span)
+                    emitCallValue(expr.arguments.size, expr.argumentNames, expr.span)
                 }
                 is Expr.Index -> {
                     compileExpr(expr.target)
@@ -804,43 +800,74 @@ internal class Compiler(
                     emit(Op.FIELD, constant(RotValue.StringValue(expr.name)), 0, expr.span)
                     patchJump(jumpEnd, code.size)
                 }
-                is Expr.Ternary -> {
-                    compileExpr(expr.condition)
-                    val jumpElse = emit(Op.JUMP_IF_FALSE, -1, 0, expr.span)
-                    compileExpr(expr.thenExpr)
-                    val jumpEnd = emit(Op.JUMP, -1, 0, expr.span)
-                    patchJump(jumpElse, code.size)
-                    compileExpr(expr.elseExpr)
-                    patchJump(jumpEnd, code.size)
-                }
-                is Expr.Elvis -> {
-                    compileExpr(expr.left)
-                    emit(Op.DUP, 0, 0, expr.span)
-                    emit(Op.IS_NULL, 0, 0, expr.span)
-                    val jumpEnd = emit(Op.JUMP_IF_FALSE, -1, 0, expr.span)
-                    emit(Op.POP, 0, 0, expr.span)
-                    compileExpr(expr.right)
-                    patchJump(jumpEnd, code.size)
-                }
+                is Expr.Ternary -> compileTernary(expr)
+                is Expr.Elvis -> compileElvis(expr)
                 is Expr.IsType -> {
                     compileExpr(expr.target)
                     emit(Op.TYPE_TEST, typeIndex(expr.type), 0, expr.span)
                 }
-                is Expr.Lambda -> {
-                    val captures = checked.lambdaCaptures[expr] ?: emptyList()
-                    for (capture in captures) {
-                        loadVariable(capture, expr.span)
-                    }
-                    val hiddenName = checked.lambdaNames.getValue(expr)
-                    emit(
-                        Op.MAKE_CLOSURE,
-                        functionIndex.getValue(hiddenName),
-                        captures.size,
-                        expr.span,
-                    )
-                }
+                is Expr.Lambda -> compileLambda(expr)
                 is Expr.Match -> compileMatch(expr.subject, expr.branches, expr.span, asValue = true)
             }
+        }
+
+        private fun compileRange(expr: Expr.Range) {
+            compileExpr(expr.start)
+            compileExpr(expr.end)
+            emit(
+                if (expr.inclusive) Op.BUILD_RANGE else Op.BUILD_RANGE_EXCLUSIVE,
+                0,
+                0,
+                expr.span,
+            )
+        }
+
+        private fun compileUnary(expr: Expr.Unary) {
+            compileExpr(expr.operand)
+            emit(
+                when (expr.op) {
+                    UnaryOp.NEG -> Op.NEG
+                    UnaryOp.NOT -> Op.NOT
+                    UnaryOp.BIT_NOT -> Op.BIT_NOT
+                },
+                0,
+                0,
+                expr.span,
+            )
+        }
+
+        private fun compileTernary(expr: Expr.Ternary) {
+            compileExpr(expr.condition)
+            val jumpElse = emit(Op.JUMP_IF_FALSE, -1, 0, expr.span)
+            compileExpr(expr.thenExpr)
+            val jumpEnd = emit(Op.JUMP, -1, 0, expr.span)
+            patchJump(jumpElse, code.size)
+            compileExpr(expr.elseExpr)
+            patchJump(jumpEnd, code.size)
+        }
+
+        private fun compileElvis(expr: Expr.Elvis) {
+            compileExpr(expr.left)
+            emit(Op.DUP, 0, 0, expr.span)
+            emit(Op.IS_NULL, 0, 0, expr.span)
+            val jumpEnd = emit(Op.JUMP_IF_FALSE, -1, 0, expr.span)
+            emit(Op.POP, 0, 0, expr.span)
+            compileExpr(expr.right)
+            patchJump(jumpEnd, code.size)
+        }
+
+        private fun compileLambda(expr: Expr.Lambda) {
+            val captures = checked.lambdaCaptures[expr] ?: emptyList()
+            for (capture in captures) {
+                loadVariable(capture, expr.span)
+            }
+            val hiddenName = checked.lambdaNames.getValue(expr)
+            emit(
+                Op.MAKE_CLOSURE,
+                functionIndex.getValue(hiddenName),
+                captures.size,
+                expr.span,
+            )
         }
 
         private fun compileVariable(expr: Expr.Variable) {
@@ -989,6 +1016,70 @@ internal class Compiler(
             }
         }
 
+        /**
+         * Arguments in parameter order for a named call against known
+         * parameter names (builtin/intrinsic). Omitted optional trailing
+         * parameters simply do not compile; the checker already rejected
+         * holes. Positional calls pass through unchanged.
+         */
+        private fun orderedArguments(
+            expr: Expr.Call,
+            parameterNames: List<String>,
+        ): List<Expr> {
+            if (expr.argumentNames.all { it == null }) return expr.arguments
+            val resolved = arrayOfNulls<Expr>(parameterNames.size)
+            var positional = 0
+            var seenNamed = false
+            expr.arguments.forEachIndexed { index, argument ->
+                val argName = expr.argumentNames.getOrNull(index)
+                if (argName == null) {
+                    // Trailing lambda after named arguments fills the
+                    // last unfilled parameter (checker rule).
+                    val target =
+                        if (seenNamed &&
+                            index == expr.arguments.lastIndex &&
+                            argument is Expr.Lambda
+                        ) {
+                            resolved.indices.lastOrNull { resolved[it] == null } ?: -1
+                        } else {
+                            while (positional < resolved.size && resolved[positional] != null) {
+                                positional++
+                            }
+                            positional
+                        }
+                    if (target in resolved.indices) {
+                        resolved[target] = argument
+                        positional = target + 1
+                    }
+                } else {
+                    seenNamed = true
+                    val paramIndex = parameterNames.indexOf(argName)
+                    if (paramIndex >= 0) resolved[paramIndex] = argument
+                }
+            }
+            return resolved.filterNotNull()
+        }
+
+        /** CALL_VALUE, or CALL_VALUE_NAMED when any argument is named. */
+        private fun emitCallValue(
+            argc: Int,
+            argumentNames: List<String?>,
+            span: SourceSpan,
+        ) {
+            if (argumentNames.any { it != null }) {
+                val encoded =
+                    (0 until argc).joinToString(",") { argumentNames.getOrNull(it) ?: "" }
+                emit(
+                    Op.CALL_VALUE_NAMED,
+                    argc,
+                    constant(RotValue.StringValue(encoded)),
+                    span,
+                )
+            } else {
+                emit(Op.CALL_VALUE, argc, 0, span)
+            }
+        }
+
         private fun compileCall(expr: Expr.Call) {
             val local = lookupLocal(expr.name)
             val userIndex = functionIndex[expr.name]
@@ -997,7 +1088,7 @@ internal class Compiler(
                 local != null || expr.name in globalIndex -> {
                     loadVariable(expr.name, expr.span)
                     expr.arguments.forEach { compileExpr(it) }
-                    emit(Op.CALL_VALUE, expr.arguments.size, 0, expr.span)
+                    emitCallValue(expr.arguments.size, expr.argumentNames, expr.span)
                 }
                 userIndex != null -> {
                     val signature = checked.functions.getValue(expr.name)
@@ -1031,8 +1122,9 @@ internal class Compiler(
                     )
                 }
                 builtin != null -> {
-                    expr.arguments.forEach { compileExpr(it) }
-                    emit(Op.CALL_BUILTIN, builtin.builtin.ordinal, expr.arguments.size, expr.span)
+                    val ordered = orderedArguments(expr, builtin.parameterNames)
+                    ordered.forEach { compileExpr(it) }
+                    emit(Op.CALL_BUILTIN, builtin.builtin.ordinal, ordered.size, expr.span)
                 }
                 SuspendIntrinsics.isIntrinsic(expr.name) -> compileIntrinsicCall(expr)
                 else ->
@@ -1047,7 +1139,14 @@ internal class Compiler(
          * source order; the VM pops them in reverse (see Op docs).
          */
         private fun compileIntrinsicCall(expr: Expr.Call) {
-            expr.arguments.forEach { compileExpr(it) }
+            val intrinsic = SuspendIntrinsics.named(expr.name)
+            val ordered =
+                if (intrinsic != null) {
+                    orderedArguments(expr, intrinsic.parameterNames)
+                } else {
+                    expr.arguments
+                }
+            ordered.forEach { compileExpr(it) }
             when (expr.name) {
                 "launch" -> emit(Op.SPAWN_COROUTINE, 0, 0, expr.span)
                 "async" -> emit(Op.SPAWN_COROUTINE, 1, 0, expr.span)

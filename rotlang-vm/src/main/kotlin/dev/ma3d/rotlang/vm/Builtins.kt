@@ -161,11 +161,28 @@ public data class BuiltinSignature(
     public val maxArgs: Int
         get() = parameterTypes.size
 
+    /**
+     * Declared parameter names, parallel to [parameterTypes]. Named
+     * arguments on builtin calls resolve against these names, exactly as
+     * on user and host functions (see [BuiltinParameterNames]).
+     */
+    public val parameterNames: List<String>
+        get() = BuiltinParameterNames.of(name)
+
     /** Erased parameter types, for callers that only need [RotType]. */
     public val erasedParameterTypes: List<RotType>
         get() = parameterTypes.map { it.erased() }
 
-    public fun render(): String = "$name(${parameterTypes.joinToString(", ") { it.render() }}) -> ${returnType.render()}"
+    public fun render(): String {
+        val names = parameterNames
+        val params =
+            parameterTypes
+                .mapIndexed { index, type ->
+                    val paramName = names.getOrNull(index)
+                    if (paramName != null) "$paramName: ${type.render()}" else type.render()
+                }.joinToString(", ")
+        return "$name($params) -> ${returnType.render()}"
+    }
 }
 
 private fun t(name: String): TypeExpr = TypeExpr.Named(name)

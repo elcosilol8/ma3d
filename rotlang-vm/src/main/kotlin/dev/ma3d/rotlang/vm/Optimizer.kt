@@ -215,16 +215,7 @@ public object RotlangOptimizer {
                     is Expr.Literal, is Expr.Variable -> expr
                     is Expr.ListLiteral -> expr.copy(elements = expr.elements.map { optimizeExpr(it) })
                     is Expr.Spread -> expr.copy(expr = optimizeExpr(expr.expr))
-                    is Expr.MapLiteral ->
-                        expr.copy(
-                            entries =
-                                expr.entries.map { entry ->
-                                    entry.copy(
-                                        keyExpr = entry.keyExpr?.let { optimizeExpr(it) },
-                                        value = optimizeExpr(entry.value),
-                                    )
-                                },
-                        )
+                    is Expr.MapLiteral -> optimizeMapLiteral(expr)
                     is Expr.Range ->
                         expr.copy(
                             start = optimizeExpr(expr.start),
@@ -281,21 +272,34 @@ public object RotlangOptimizer {
                     }
                     is Expr.IsType -> expr.copy(target = optimizeExpr(expr.target))
                     is Expr.Lambda -> expr.copy(body = optimizeBlock(expr.body, topLevel = false))
-                    is Expr.Match ->
-                        expr.copy(
-                            subject = optimizeExpr(expr.subject),
-                            branches =
-                                expr.branches.map { branch ->
-                                    branch.copy(
-                                        guard = branch.guard?.let { optimizeExpr(it) },
-                                        body = optimizeBlock(branch.body, topLevel = false),
-                                        value = branch.value?.let { optimizeExpr(it) },
-                                    )
-                                },
-                        )
+                    is Expr.Match -> optimizeMatch(expr)
                 }
             return fold(rebuilt)
         }
+
+        private fun optimizeMapLiteral(expr: Expr.MapLiteral): Expr =
+            expr.copy(
+                entries =
+                    expr.entries.map { entry ->
+                        entry.copy(
+                            keyExpr = entry.keyExpr?.let { optimizeExpr(it) },
+                            value = optimizeExpr(entry.value),
+                        )
+                    },
+            )
+
+        private fun optimizeMatch(expr: Expr.Match): Expr =
+            expr.copy(
+                subject = optimizeExpr(expr.subject),
+                branches =
+                    expr.branches.map { branch ->
+                        branch.copy(
+                            guard = branch.guard?.let { optimizeExpr(it) },
+                            body = optimizeBlock(branch.body, topLevel = false),
+                            value = branch.value?.let { optimizeExpr(it) },
+                        )
+                    },
+            )
 
         /** True when evaluating [expr] cannot throw or cause side effects. */
         private fun isPure(expr: Expr): Boolean =
@@ -659,6 +663,16 @@ public object RotlangOptimizer {
             val threaded = threadJumps(code)
             return threaded to 0
         }
+        return compactPeephole(code, removed, replacements, removedCount)
+    }
+
+    /** Compacts [code] after a peephole pass, remapping jump targets. */
+    private fun compactPeephole(
+        code: List<Instr>,
+        removed: BooleanArray,
+        replacements: Map<Int, Instr>,
+        removedCount: Int,
+    ): Pair<List<Instr>, Int> {
         // Remap indices: newIndex[old] = position in the compacted code.
         // A jump to a removed instruction lands on the next surviving one.
         val newIndex = IntArray(code.size + 1)
