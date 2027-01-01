@@ -1,0 +1,614 @@
+{
+ "system": "jobs",
+ "kotlinSource": "core/src/main/kotlin/dev/ma3d/core/DeterministicJobs.kt",
+ "rustCrate": "ma3d-jobs",
+ "comparison": "exact",
+ "tasks": [
+  {
+   "id": "input",
+   "dependencies": [],
+   "priority": 0,
+   "estimatedCost": 2
+  },
+  {
+   "id": "physics",
+   "dependencies": [
+    "input"
+   ],
+   "priority": 0,
+   "estimatedCost": 10
+  },
+  {
+   "id": "animation",
+   "dependencies": [
+    "input"
+   ],
+   "priority": 1,
+   "estimatedCost": 4
+  },
+  {
+   "id": "render",
+   "dependencies": [
+    "physics",
+    "animation"
+   ],
+   "priority": 0,
+   "estimatedCost": 6
+  },
+  {
+   "id": "audio",
+   "dependencies": [],
+   "priority": 2,
+   "estimatedCost": 3
+  },
+  {
+   "id": "ai",
+   "dependencies": [
+    "input"
+   ],
+   "priority": 0,
+   "estimatedCost": 7
+  }
+ ],
+ "plans": [
+  {
+   "laneCount": 1,
+   "scheduled": [
+    {
+     "id": "input",
+     "wave": 0,
+     "lane": 0,
+     "startCost": 0,
+     "estimatedCost": 2
+    },
+    {
+     "id": "audio",
+     "wave": 0,
+     "lane": 0,
+     "startCost": 2,
+     "estimatedCost": 3
+    },
+    {
+     "id": "ai",
+     "wave": 1,
+     "lane": 0,
+     "startCost": 5,
+     "estimatedCost": 7
+    },
+    {
+     "id": "physics",
+     "wave": 1,
+     "lane": 0,
+     "startCost": 12,
+     "estimatedCost": 10
+    },
+    {
+     "id": "animation",
+     "wave": 1,
+     "lane": 0,
+     "startCost": 22,
+     "estimatedCost": 4
+    },
+    {
+     "id": "render",
+     "wave": 2,
+     "lane": 0,
+     "startCost": 26,
+     "estimatedCost": 6
+    }
+   ],
+   "makespan": 32,
+   "criticalPathCost": 18
+  },
+  {
+   "laneCount": 2,
+   "scheduled": [
+    {
+     "id": "input",
+     "wave": 0,
+     "lane": 0,
+     "startCost": 0,
+     "estimatedCost": 2
+    },
+    {
+     "id": "audio",
+     "wave": 0,
+     "lane": 1,
+     "startCost": 0,
+     "estimatedCost": 3
+    },
+    {
+     "id": "ai",
+     "wave": 1,
+     "lane": 0,
+     "startCost": 2,
+     "estimatedCost": 7
+    },
+    {
+     "id": "physics",
+     "wave": 1,
+     "lane": 1,
+     "startCost": 3,
+     "estimatedCost": 10
+    },
+    {
+     "id": "animation",
+     "wave": 1,
+     "lane": 0,
+     "startCost": 9,
+     "estimatedCost": 4
+    },
+    {
+     "id": "render",
+     "wave": 2,
+     "lane": 0,
+     "startCost": 13,
+     "estimatedCost": 6
+    }
+   ],
+   "makespan": 19,
+   "criticalPathCost": 18
+  },
+  {
+   "laneCount": 4,
+   "scheduled": [
+    {
+     "id": "input",
+     "wave": 0,
+     "lane": 0,
+     "startCost": 0,
+     "estimatedCost": 2
+    },
+    {
+     "id": "audio",
+     "wave": 0,
+     "lane": 1,
+     "startCost": 0,
+     "estimatedCost": 3
+    },
+    {
+     "id": "ai",
+     "wave": 1,
+     "lane": 2,
+     "startCost": 2,
+     "estimatedCost": 7
+    },
+    {
+     "id": "physics",
+     "wave": 1,
+     "lane": 3,
+     "startCost": 2,
+     "estimatedCost": 10
+    },
+    {
+     "id": "animation",
+     "wave": 1,
+     "lane": 0,
+     "startCost": 2,
+     "estimatedCost": 4
+    },
+    {
+     "id": "render",
+     "wave": 2,
+     "lane": 1,
+     "startCost": 12,
+     "estimatedCost": 6
+    }
+   ],
+   "makespan": 18,
+   "criticalPathCost": 18
+  }
+ ],
+ "partitions": [
+  {
+   "itemCount": 10,
+   "laneCount": 3,
+   "strategy": "static",
+   "fixedChunkSize": 256,
+   "expected": [
+    [
+     0,
+     4
+    ],
+    [
+     4,
+     7
+    ],
+    [
+     7,
+     10
+    ]
+   ]
+  },
+  {
+   "itemCount": 100,
+   "laneCount": 2,
+   "strategy": "guided",
+   "fixedChunkSize": 256,
+   "expected": [
+    [
+     0,
+     25
+    ],
+    [
+     25,
+     43
+    ],
+    [
+     43,
+     57
+    ],
+    [
+     57,
+     67
+    ],
+    [
+     67,
+     75
+    ],
+    [
+     75,
+     81
+    ],
+    [
+     81,
+     85
+    ],
+    [
+     85,
+     88
+    ],
+    [
+     88,
+     91
+    ],
+    [
+     91,
+     93
+    ],
+    [
+     93,
+     94
+    ],
+    [
+     94,
+     95
+    ],
+    [
+     95,
+     96
+    ],
+    [
+     96,
+     97
+    ],
+    [
+     97,
+     98
+    ],
+    [
+     98,
+     99
+    ],
+    [
+     99,
+     100
+    ]
+   ]
+  },
+  {
+   "itemCount": 10,
+   "laneCount": 8,
+   "strategy": "fixed",
+   "fixedChunkSize": 3,
+   "expected": [
+    [
+     0,
+     3
+    ],
+    [
+     3,
+     6
+    ],
+    [
+     6,
+     9
+    ],
+    [
+     9,
+     10
+    ]
+   ]
+  },
+  {
+   "itemCount": 0,
+   "laneCount": 4,
+   "strategy": "static",
+   "fixedChunkSize": 256,
+   "expected": []
+  },
+  {
+   "itemCount": 7,
+   "laneCount": 7,
+   "strategy": "static",
+   "fixedChunkSize": 256,
+   "expected": [
+    [
+     0,
+     1
+    ],
+    [
+     1,
+     2
+    ],
+    [
+     2,
+     3
+    ],
+    [
+     3,
+     4
+    ],
+    [
+     4,
+     5
+    ],
+    [
+     5,
+     6
+    ],
+    [
+     6,
+     7
+    ]
+   ]
+  },
+  {
+   "itemCount": 1000,
+   "laneCount": 4,
+   "strategy": "guided",
+   "fixedChunkSize": 256,
+   "expected": [
+    [
+     0,
+     125
+    ],
+    [
+     125,
+     234
+    ],
+    [
+     234,
+     329
+    ],
+    [
+     329,
+     412
+    ],
+    [
+     412,
+     485
+    ],
+    [
+     485,
+     549
+    ],
+    [
+     549,
+     605
+    ],
+    [
+     605,
+     654
+    ],
+    [
+     654,
+     697
+    ],
+    [
+     697,
+     734
+    ],
+    [
+     734,
+     767
+    ],
+    [
+     767,
+     796
+    ],
+    [
+     796,
+     821
+    ],
+    [
+     821,
+     843
+    ],
+    [
+     843,
+     862
+    ],
+    [
+     862,
+     879
+    ],
+    [
+     879,
+     894
+    ],
+    [
+     894,
+     907
+    ],
+    [
+     907,
+     918
+    ],
+    [
+     918,
+     928
+    ],
+    [
+     928,
+     937
+    ],
+    [
+     937,
+     944
+    ],
+    [
+     944,
+     951
+    ],
+    [
+     951,
+     957
+    ],
+    [
+     957,
+     962
+    ],
+    [
+     962,
+     966
+    ],
+    [
+     966,
+     970
+    ],
+    [
+     970,
+     973
+    ],
+    [
+     973,
+     976
+    ],
+    [
+     976,
+     979
+    ],
+    [
+     979,
+     981
+    ],
+    [
+     981,
+     983
+    ],
+    [
+     983,
+     985
+    ],
+    [
+     985,
+     986
+    ],
+    [
+     986,
+     987
+    ],
+    [
+     987,
+     988
+    ],
+    [
+     988,
+     989
+    ],
+    [
+     989,
+     990
+    ],
+    [
+     990,
+     991
+    ],
+    [
+     991,
+     992
+    ],
+    [
+     992,
+     993
+    ],
+    [
+     993,
+     994
+    ],
+    [
+     994,
+     995
+    ],
+    [
+     995,
+     996
+    ],
+    [
+     996,
+     997
+    ],
+    [
+     997,
+     998
+    ],
+    [
+     998,
+     999
+    ],
+    [
+     999,
+     1000
+    ]
+   ]
+  }
+ ],
+ "retry": {
+  "maxAttempts": 5,
+  "initialBackoffTicks": 3,
+  "backoffMultiplier": 2,
+  "maxBackoffTicks": 20,
+  "expectedBackoff": [
+   0,
+   3,
+   6,
+   12,
+   20
+  ]
+ },
+ "frameBudget": {
+  "budgetCostPerFrame": 10,
+  "agingFramesPerPriorityStep": 10,
+  "enqueue": [
+   {
+    "id": "low",
+    "priority": 5,
+    "estimatedCost": 6,
+    "frame": 0
+   },
+   {
+    "id": "high",
+    "priority": 0,
+    "estimatedCost": 6,
+    "frame": 0
+   },
+   {
+    "id": "mid",
+    "priority": 2,
+    "estimatedCost": 4,
+    "frame": 0
+   }
+  ],
+  "admitAtFrame0": {
+   "admitted": [
+    "high",
+    "mid"
+   ],
+   "deferred": [
+    "low"
+   ],
+   "spentCost": 10
+  }
+ }
+}

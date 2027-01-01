@@ -1,0 +1,162 @@
+{
+ "system": "render",
+ "kotlinSource": "render/ (draw-list contract; CPU reference in Rust)",
+ "rustCrate": "ma3d-render-core",
+ "comparison": "exact entity order for the fixed camera scene",
+ "camera": {
+  "eye": [
+   0.0,
+   0.0,
+   0.0
+  ],
+  "target": [
+   0.0,
+   0.0,
+   -1.0
+  ],
+  "fovYDegrees": 60.0,
+  "aspect": 1.7777777777777777,
+  "near": 0.1,
+  "far": 100.0,
+  "vulkanDepth": true
+ },
+ "items": [
+  {
+   "entity": 1,
+   "meshId": 1,
+   "materialId": 1,
+   "queue": "opaque",
+   "center": [
+    0.0,
+    0.0,
+    -20.0
+   ],
+   "halfExtents": [
+    0.5,
+    0.5,
+    0.5
+   ]
+  },
+  {
+   "entity": 2,
+   "meshId": 1,
+   "materialId": 1,
+   "queue": "opaque",
+   "center": [
+    0.0,
+    0.0,
+    -5.0
+   ],
+   "halfExtents": [
+    0.5,
+    0.5,
+    0.5
+   ]
+  },
+  {
+   "entity": 3,
+   "meshId": 1,
+   "materialId": 1,
+   "queue": "opaque",
+   "center": [
+    0.0,
+    0.0,
+    5.0
+   ],
+   "halfExtents": [
+    0.5,
+    0.5,
+    0.5
+   ]
+  },
+  {
+   "entity": 4,
+   "meshId": 2,
+   "materialId": 2,
+   "queue": "transparent",
+   "center": [
+    1.0,
+    0.0,
+    -8.0
+   ],
+   "halfExtents": [
+    0.5,
+    0.5,
+    0.5
+   ]
+  },
+  {
+   "entity": 5,
+   "meshId": 2,
+   "materialId": 2,
+   "queue": "transparent",
+   "center": [
+    -1.0,
+    0.0,
+    -15.0
+   ],
+   "halfExtents": [
+    0.5,
+    0.5,
+    0.5
+   ]
+  },
+  {
+   "entity": 6,
+   "meshId": 1,
+   "materialId": 1,
+   "queue": "opaque",
+   "center": [
+    100.0,
+    0.0,
+    -10.0
+   ],
+   "halfExtents": [
+    0.5,
+    0.5,
+    0.5
+   ]
+  }
+ ],
+ "expected": {
+  "drawOrder": [
+   2,
+   1,
+   5,
+   4
+  ],
+  "submitted": 6,
+  "frustumCulled": 2,
+  "drawn": 4
+ },
+ "lod": {
+  "ratios": [
+   10.0,
+   20.0,
+   40.0
+  ],
+  "cullRatio": 100.0,
+  "cases": [
+   {
+    "distance": 5.0,
+    "radius": 1.0,
+    "expected": 0
+   },
+   {
+    "distance": 15.0,
+    "radius": 1.0,
+    "expected": 1
+   },
+   {
+    "distance": 50.0,
+    "radius": 1.0,
+    "expected": 3
+   },
+   {
+    "distance": 500.0,
+    "radius": 1.0,
+    "expected": null
+   }
+  ]
+ }
+}
