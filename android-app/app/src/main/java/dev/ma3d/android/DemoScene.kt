@@ -65,6 +65,10 @@ public class DemoScene(
     public var tapCount: Int = 0
         private set
 
+    /** Camera pan from gyroscope aim, in surface pixels. */
+    public var gyroPan: Vec2 = Vec2.ZERO
+        private set
+
     init {
         require(bodyCount > 0) { "bodyCount must be positive" }
         repeat(bodyCount) { index ->
@@ -105,6 +109,17 @@ public class DemoScene(
         }
     }
 
+    /** Gyro aim pans the camera; degrees map to pixels at a fixed rate. */
+    public fun applyGyroAim(deltaDegrees: Vec2) {
+        val maxPanX = width / 2f
+        val maxPanY = height / 2f
+        gyroPan =
+            Vec2(
+                (gyroPan.x + deltaDegrees.x * GYRO_PIXELS_PER_DEGREE).coerceIn(-maxPanX, maxPanX),
+                (gyroPan.y - deltaDegrees.y * GYRO_PIXELS_PER_DEGREE).coerceIn(-maxPanY, maxPanY),
+            )
+    }
+
     /** One fixed simulation step. */
     public fun step(dtSeconds: Double) {
         stepCount++
@@ -142,8 +157,8 @@ public class DemoScene(
     public fun drawList(): List<DrawCommand> {
         val commands = mutableListOf<DrawCommand>()
         commands += DrawCommand.Clear(BACKGROUND_ARGB)
-        val centerX = width / 2f
-        val centerY = height / 2f
+        val centerX = width / 2f + gyroPan.x
+        val centerY = height / 2f + gyroPan.y
         for (body in bodies) {
             val screen =
                 Vec2(
@@ -256,6 +271,7 @@ public class DemoScene(
         private const val BOUNCE_RESTITUTION: Float = 0.82f
         private const val MIN_ZOOM: Float = 0.4f
         private const val MAX_ZOOM: Float = 3f
+        private const val GYRO_PIXELS_PER_DEGREE: Float = 6f
         private const val GOLDEN_GAMMA: Long = -7046029254386353131L
         private const val MIX_A: Long = -4658895280553007687L
         private const val MIX_B: Long = -7723592293110705685L

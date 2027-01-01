@@ -34,6 +34,7 @@ public class AndroidRuntime(
     public val clock: FrameClock = FrameClock(),
     public val gestures: GestureRecognizer = GestureRecognizer(),
     public val gamepad: GamepadState = GamepadState(),
+    public val gyroAim: GyroAim = GyroAim(),
 ) {
     public var lifecycle: LifecycleState = LifecycleState.CREATED
         private set
