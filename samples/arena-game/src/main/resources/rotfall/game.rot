@@ -1,0 +1,594 @@
+// Rotfall — a complete arena game written in Rotlang.
+//
+// This file is the game: player, enemies, pickups, waves, HUD, scenes,
+// save data, audio cues and camera work. Kotlin only hosts the systems
+// (entities, physics, draw list, audio events, input, RNG, saves) and
+// feeds one input frame per tick. There is no second gameplay language
+// and no Kotlin extension path: if it is gameplay, it lives here.
+//
+// Rotlang reads Kotlin-inspired — fun/val, lambdas, when, data/sealed/
+// enum, extensions, delegates — with its own game-first twists: `scene`
+// and `archetype` declarations, receiver-lambda entity DSLs, and a flat
+// deterministic host API (spawnEntity, physicsStep, drawBar, ...).
+
+// ---------------------------------------------------------------------------
+// Types: tuning as data, not code scattered through Kotlin.
+// ---------------------------------------------------------------------------
+
+enum class Kind(val hp: Float, val speed: Float, val score: Int, val sprite: String, val size: Float) {
+    BAT(20.0, 95.0, 10, "bat", 24.0),
+    BRUTE(90.0, 45.0, 50, "brute", 40.0),
+    SPITTER(35.0, 55.0, 30, "spitter", 28.0),
+    BOSS(600.0, 38.0, 500, "boss", 72.0);
+
+    fun isBoss(): Bool = this == Kind.BOSS
+}
+
+sealed class Effect {
+    data class Heal(val amount: Float) : Effect
+    data class Score(val points: Int) : Effect
+    object DashReset : Effect
+}
+
+data class Vec2(val x: Float, val y: Float)
+
+operator fun Vec2.plus(other: Vec2): Vec2 = Vec2(x + other.x, y + other.y)
+operator fun Vec2.times(scale: Float): Vec2 = Vec2(x * scale, y * scale)
+
+archetype player { hp = 100.0; speed = 210.0; sprite = "hero"; size = 26.0 }
+archetype bolt { speed = 520.0; damage = 20.0; sprite = "bolt"; size = 8.0 }
+archetype heart { sprite = "heart"; size = 18.0 }
+archetype star { sprite = "star"; size = 18.0 }
+
+object Palette {
+    val background: String = "#101018"
+    val panel: String = "#1b1b2a"
+    val text: String = "#f2f2f2"
+    val accent: String = "#ffd24d"
+    val health: String = "#5aff8a"
+    val danger: String = "#ff5a5a"
+}
+
+// Lazy config: computed on first read, then cached by the delegate.
+val config by lazy {
+    arenaWidth: 960.0,
+    arenaHeight: 640.0,
+    waveSeconds: 14.0,
+    bossEveryWaves: 5
+}
+
+// Observable setting: writing it drives the audio system immediately.
+var masterVolume by observable(0.8) { old, new ->
+    setMasterVolume(new)
+}
+
+// ---------------------------------------------------------------------------
+// Game state. `var` globals survive hot reload; edit tuning above and
+// reload mid-run without losing the run.
+// ---------------------------------------------------------------------------
+
+var playerId = -1
+var score = 0
+var highScore = 0
+var wave = 0
+var kills = 0
+var gamesPlayed = 0
+var spawnCooldown = 0.0
+var shootCooldown = 0.0
+var dashCooldown = 0.0
+var hurtFlash = 0.0
+var facingX = 1.0
+var facingY = 0.0
+var bossId = -1
+
+// ---------------------------------------------------------------------------
+// Small extension helpers: entity ids read like objects in gameplay code.
+// ---------------------------------------------------------------------------
+
+fun Int.isAlive(): Bool = entityAlive(this) && entityHealth(this) > 0.0
+
+fun Int.healthFraction(): Float {
+    if (!entityAlive(this)) { return 0.0 }
+    return entityHealth(this) / max(1.0, entityMaxHealth(this))
+}
+
+infix fun Int.distanceTo(other: Int): Float = entityDistance(this, other)
+
+fun Int.tune(kind: Kind) {
+    setMaxHealth(this, kind.hp, true)
+    setSprite(this, kind.sprite)
+    setTag(this, kind.name)
+    setEntityData(this, "kind", kind.name)
+    setEntityData(this, "speed", kind.speed)
+    setEntityData(this, "score", kind.score)
+    setEntityData(this, "shootTimer", rngRange(1.0, 2.5, "ai"))
+}
+
+// ---------------------------------------------------------------------------
+// Spawning DSLs: receiver lambdas configure the fresh entity.
+// ---------------------------------------------------------------------------
+
+fun enemy(kind: Kind, at: Vec2, build: Int.() -> Any): Int {
+    val id = spawnEntity("enemy", at.x, at.y, kind.size, kind.size)
+    id.tune(kind)
+    build(id)
+    return id
+}
+
+fun pickup(effectName: String, at: Vec2, build: Int.() -> Any): Int {
+    val tuning = archetype(effectName)
+    val id = spawnEntity("pickup", at.x, at.y, tuning.size, tuning.size)
+    setSprite(id, tuning.sprite)
+    setEntityData(id, "effect", effectName)
+    build(id)
+    return id
+}
+
+fun projectile(origin: Vec2, direction: Vec2, friendly: Bool): Int {
+    val tuning = archetype("bolt")
+    val kind = if (friendly) { "bolt" } else { "spit" }
+    val id = spawnEntity(kind, origin.x, origin.y, tuning.size, tuning.size)
+    setSprite(id, tuning.sprite)
+    setVelocity(id, direction.x * tuning.speed, direction.y * tuning.speed)
+    setEntityData(id, "damage", tuning.damage)
+    setEntityData(id, "life", 1.4)
+    return id
+}
+
+fun randomEdgePoint(): Vec2 {
+    val side = rngInt(4, "spawn")
+    val width = config.arenaWidth
+    val height = config.arenaHeight
+    return when (side) {
+        0 -> Vec2(rngRange(40.0, width - 40.0, "spawn"), 40.0)
+        1 -> Vec2(rngRange(40.0, width - 40.0, "spawn"), height - 40.0)
+        2 -> Vec2(40.0, rngRange(40.0, height - 40.0, "spawn"))
+        else -> Vec2(width - 40.0, rngRange(40.0, height - 40.0, "spawn"))
+    }
+}
+
+fun kindForWave(): Kind {
+    val roll = rngFloat("spawn")
+    return when {
+        wave >= 3 && roll < 0.18 -> Kind.SPITTER
+        wave >= 2 && roll < 0.42 -> Kind.BRUTE
+        else -> Kind.BAT
+    }
+}
+
+fun spawnWave() {
+    wave += 1
+    emitEvent("wave", wave)
+    playSound("wave-horn", 0.7, 1.0)
+    if (wave % config.bossEveryWaves == 0) {
+        bossId = enemy(Kind.BOSS, Vec2(config.arenaWidth / 2.0, 90.0)) {
+            setTag(it, "boss")
+        }
+        emitEvent("boss", wave)
+        playSound("boss-roar", 0.9, 0.8)
+        return
+    }
+    val budget = int(waveBudget(wave * 1.0, 4.0, 2.0, 3.0, 4.0, 26.0))
+    for (i in 0 until budget) {
+        val kind = kindForWave()
+        enemy(kind, randomEdgePoint()) {
+            setEntityData(it, "wave", wave)
+        }
+    }
+}
+
+fun dropPickup(at: Vec2) {
+    if (!rngChance(0.22, "loot")) { return }
+    val effectName = if (rngChance(0.55, "loot")) { "heart" } else { "star" }
+    pickup(effectName, at) {
+        setEntityData(it, "life", 12.0)
+    }
+}
+
+fun applyEffect(effect: Effect) {
+    when (effect) {
+        is Heal -> {
+            healEntity(playerId, effect.amount)
+            playSound("heal", 0.8, 1.1)
+            emitEvent("heal", effect.amount)
+        }
+        is Score -> {
+            score += effect.points
+            playSound("star", 0.8, 1.3)
+            emitEvent("score", score)
+        }
+        is DashReset -> {
+            dashCooldown = 0.0
+            playSound("dash-ready", 0.6, 1.4)
+        }
+    }
+}
+
+fun effectOf(pickupId: Int): Effect {
+    return when (entityData(pickupId, "effect")) {
+        "heart" -> Heal(25.0)
+        "star" -> Score(50)
+        else -> DashReset
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Combat
+// ---------------------------------------------------------------------------
+
+fun killEnemy(id: Int) {
+    val points = int(entityData(id, "score") ?: 10)
+    val at = Vec2(entityX(id), entityY(id))
+    val wasBoss = hasTag(id, "boss")
+    despawnEntity(id)
+    kills += 1
+    score += points
+    emitEvent("kill", score)
+    playSound("enemy-down", 0.75, rngRange(0.9, 1.15, "audio"))
+    if (wasBoss) {
+        bossId = -1
+        score += 250
+        screenShake(10.0)
+        emitEvent("boss-down", score)
+        dropPickup(at + Vec2(-30.0, 0.0))
+        dropPickup(at + Vec2(30.0, 0.0))
+    } else {
+        dropPickup(at)
+    }
+}
+
+fun damageEnemy(id: Int, amount: Float) {
+    val remaining = damageEntity(id, amount)
+    playSound("hit", 0.65, rngRange(0.95, 1.1, "audio"))
+    if (remaining <= 0.0) {
+        killEnemy(id)
+    } else if (hasTag(id, "boss") && remaining < entityMaxHealth(id) * 0.33) {
+        // Boss enrage: faster below a third of its health.
+        setEntityData(id, "speed", Kind.BOSS.speed * 1.6)
+        setSprite(id, "boss-enraged")
+    }
+}
+
+fun hurtPlayer(amount: Float) {
+    if (!playerId.isAlive()) { return }
+    val remaining = damageEntity(playerId, amount)
+    hurtFlash = 0.25
+    screenShake(5.0)
+    playSound("player-hurt", 0.85, 0.9)
+    emitEvent("hurt", remaining)
+    if (remaining <= 0.0) {
+        gameOver()
+    }
+}
+
+fun shoot() {
+    val origin = Vec2(entityX(playerId), entityY(playerId))
+    val direction = Vec2(facingX, facingY)
+    projectile(origin + direction * 20.0, direction, true)
+    shootCooldown = 0.22
+    playSound("shoot", 0.55, rngRange(0.95, 1.08, "audio"))
+}
+
+fun enemyShoot(id: Int) {
+    val origin = Vec2(entityX(id), entityY(id))
+    val dx = entityX(playerId) - origin.x
+    val dy = entityY(playerId) - origin.y
+    val dist = max(1.0, sqrt(dx * dx + dy * dy))
+    // Line of sight: only spit when the ray reaches the player first.
+    val sight = raycast(origin.x, origin.y, dx / dist, dy / dist, dist, id, "")
+    if (sight.hit && sight.entity != playerId) { return }
+    projectile(origin, Vec2(dx / dist, dy / dist), false)
+    playSound("spit", 0.45, 0.85)
+}
+
+// ---------------------------------------------------------------------------
+// Per-tick gameplay
+// ---------------------------------------------------------------------------
+
+fun updatePlayer(dt: Float) {
+    val moveX = axis("moveX", "left", "right")
+    val moveY = axis("moveY", "up", "down")
+    if (moveX != 0.0 || moveY != 0.0) {
+        val length = max(1.0, sqrt(moveX * moveX + moveY * moveY))
+        facingX = moveX / length
+        facingY = moveY / length
+    }
+    var speed = archetype("player").speed
+    dashCooldown = max(0.0, dashCooldown - dt)
+    if (keyPressed("shift") && dashCooldown <= 0.0) {
+        speed = speed * 3.2
+        dashCooldown = 1.6
+        playSound("dash", 0.7, 1.2)
+        emitEvent("dash", tickCount())
+    }
+    setVelocity(playerId, moveX * speed, moveY * speed)
+    shootCooldown = max(0.0, shootCooldown - dt)
+    if ((keyDown("space") || mouseDown(0)) && shootCooldown <= 0.0) {
+        shoot()
+    }
+    hurtFlash = max(0.0, hurtFlash - dt)
+}
+
+fun updateEnemies(dt: Float) {
+    for (id in queryEntities("enemy")) {
+        val dx = entityX(playerId) - entityX(id)
+        val dy = entityY(playerId) - entityY(id)
+        val dist = max(1.0, sqrt(dx * dx + dy * dy))
+        val speed = float(entityData(id, "speed") ?: 60.0)
+        val kindName = entityData(id, "kind")
+        if (kindName == "SPITTER" && dist < 260.0) {
+            // Spitters keep their distance and lob projectiles.
+            setVelocity(id, -dx / dist * speed * 0.6, -dy / dist * speed * 0.6)
+            var timer = float(entityData(id, "shootTimer") ?: 2.0) - dt
+            if (timer <= 0.0) {
+                enemyShoot(id)
+                timer = rngRange(1.8, 2.8, "ai")
+            }
+            setEntityData(id, "shootTimer", timer)
+        } else {
+            setVelocity(id, dx / dist * speed, dy / dist * speed)
+        }
+    }
+}
+
+fun updateProjectiles(dt: Float) {
+    for (kind in ["bolt", "spit"]) {
+        for (id in queryEntities(kind)) {
+            val life = float(entityData(id, "life") ?: 0.0) - dt
+            setEntityData(id, "life", life)
+            if (life <= 0.0) {
+                despawnEntity(id)
+            }
+        }
+    }
+    for (id in queryEntities("pickup")) {
+        val life = float(entityData(id, "life") ?: 12.0) - dt
+        setEntityData(id, "life", life)
+        if (life <= 0.0) {
+            despawnEntity(id)
+        }
+    }
+}
+
+fun resolveContacts() {
+    for (bolt in queryEntities("bolt")) {
+        for (contact in contactsOf(bolt)) {
+            if (entityKind(contact) == "enemy" && entityAlive(bolt)) {
+                damageEnemy(contact, float(entityData(bolt, "damage") ?: 20.0))
+                despawnEntity(bolt)
+            }
+        }
+    }
+    for (spit in queryEntities("spit")) {
+        if (overlaps(spit, playerId)) {
+            despawnEntity(spit)
+            hurtPlayer(12.0)
+        }
+    }
+    for (contact in contactsOf(playerId)) {
+        when (entityKind(contact)) {
+            "enemy" -> {
+                val damage = if (hasTag(contact, "boss")) { 25.0 } else { 10.0 }
+                despawnEntity(contact)
+                if (bossId == contact) { bossId = -1 }
+                hurtPlayer(damage)
+            }
+            "pickup" -> {
+                applyEffect(effectOf(contact))
+                despawnEntity(contact)
+            }
+        }
+    }
+}
+
+fun updateWaves(dt: Float) {
+    spawnCooldown -= dt
+    if (entityCount("enemy") == 0 && spawnCooldown <= 0.0) {
+        spawnWave()
+        spawnCooldown = config.waveSeconds
+    }
+    if (timerFired("autosave")) {
+        saveGame()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HUD / drawing: the draw list is data, so HUD logic is testable headless.
+// ---------------------------------------------------------------------------
+
+fun drawHud() {
+    drawBar(20.0, 18.0, 240.0, 16.0, playerId.healthFraction(),
+        Palette.health, Palette.panel, 20)
+    drawText(20.0, 58.0, "SCORE $score", 22.0, Palette.text, 20)
+    drawText(20.0, 84.0, "WAVE $wave   KILLS $kills", 18.0, Palette.accent, 20)
+    drawText(760.0, 40.0, "BEST $highScore", 18.0, Palette.text, 20)
+    val dashFraction = 1.0 - dashCooldown / 1.6
+    drawBar(20.0, 96.0, 120.0, 8.0, dashFraction, Palette.accent, Palette.panel, 20)
+    if (bossId.isAlive()) {
+        drawText(380.0, 36.0, "BOSS", 20.0, Palette.danger, 20)
+        drawBar(280.0, 46.0, 400.0, 14.0, bossId.healthFraction(),
+            Palette.danger, Palette.panel, 20)
+    }
+    if (hurtFlash > 0.0) {
+        drawRect(0.0, 0.0, config.arenaWidth, config.arenaHeight, "#55ff2222", 30)
+    }
+}
+
+fun drawArena() {
+    drawRect(0.0, 0.0, config.arenaWidth, config.arenaHeight, Palette.background, 0)
+    drawRect(8.0, 8.0, config.arenaWidth - 16.0, config.arenaHeight - 16.0,
+        Palette.panel, 1)
+    drawEntities(5)
+}
+
+// ---------------------------------------------------------------------------
+// Save data: versioned key-value, owned by the script.
+// ---------------------------------------------------------------------------
+
+fun saveGame(): String {
+    saveSetVersion(1)
+    if (score > highScore) { highScore = score }
+    saveSet("highScore", highScore)
+    saveSet("gamesPlayed", gamesPlayed)
+    saveSet("masterVolume", masterVolume)
+    persistSet("highScore", highScore)
+    return saveExport()
+}
+
+fun loadGame(text: String): Bool {
+    if (!saveImport(text)) { return false }
+    highScore = int(saveGet("highScore", 0))
+    gamesPlayed = int(saveGet("gamesPlayed", 0))
+    masterVolume = float(saveGet("masterVolume", 0.8))
+    persistSet("highScore", highScore)
+    return true
+}
+
+fun gameOver() {
+    emitEvent("game-over", score)
+    playSound("game-over", 0.9, 0.7)
+    stopMusic()
+    saveGame()
+    sceneGo("gameover")
+    sceneEnter("gameover")
+}
+
+fun startGame() {
+    clearEntities("")
+    score = 0
+    wave = 0
+    kills = 0
+    bossId = -1
+    spawnCooldown = 0.0
+    gamesPlayed += 1
+    sceneGo("game")
+    sceneEnter("game")
+}
+
+// ---------------------------------------------------------------------------
+// Scenes: menu / game / pause / game-over, declared in Rotlang.
+// ---------------------------------------------------------------------------
+
+scene menu {
+    enter {
+        clearEntities("")
+        highScore = int(persistGet("highScore", highScore))
+        playMusic("menu-theme", 0.5)
+        cameraSet(config.arenaWidth / 2.0, config.arenaHeight / 2.0, 1.0)
+    }
+    tick {
+        if (keyPressed("space") || keyPressed("enter")) {
+            startGame()
+        }
+        if (keyPressed("m")) {
+            masterVolume = if (masterVolume > 0.0) { 0.0 } else { 0.8 }
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, config.arenaWidth, config.arenaHeight, Palette.background, 0)
+        drawText(330.0, 220.0, "ROTFALL", 64.0, Palette.accent, 10)
+        drawText(300.0, 300.0, "SPACE / ENTER - play", 24.0, Palette.text, 10)
+        drawText(300.0, 340.0, "WASD move - SPACE shoot - SHIFT dash", 20.0, Palette.text, 10)
+        drawText(300.0, 380.0, "BEST $highScore", 20.0, Palette.text, 10)
+        drawText(300.0, 420.0, "M - mute", 18.0, Palette.text, 10)
+    }
+}
+
+scene game {
+    enter {
+        setGravity(0.0, 0.0)
+        setWorldBounds(0.0, 0.0, config.arenaWidth, config.arenaHeight)
+        setPhysicsSubsteps(2)
+        val tuning = archetype("player")
+        playerId = spawnEntity("player", config.arenaWidth / 2.0,
+            config.arenaHeight / 2.0, tuning.size, tuning.size)
+        setMaxHealth(playerId, tuning.hp, true)
+        setSprite(playerId, tuning.sprite)
+        setTag(playerId, "hero")
+        timerSet("autosave", 20.0, true)
+        playMusic("game-theme", 0.6)
+        emitEvent("game-start", gamesPlayed)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p")) {
+            scenePush("pause")
+            sceneEnter("pause")
+            return
+        }
+        updatePlayer(dt)
+        updateEnemies(dt)
+        updateProjectiles(dt)
+        physicsStep(dt)
+        resolveContacts()
+        if (sceneName() == "game") {
+            updateWaves(dt)
+            cameraFollow(entityX(playerId), entityY(playerId), 0.08)
+        }
+    }
+    draw {
+        drawArena()
+        drawHud()
+    }
+}
+
+scene pause {
+    enter {
+        playSound("pause", 0.6, 1.0)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p") || keyPressed("space")) {
+            scenePop()
+            playSound("resume", 0.6, 1.1)
+        }
+        if (keyPressed("q")) {
+            saveGame()
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawArena()
+        drawHud()
+        drawRect(280.0, 220.0, 400.0, 180.0, Palette.panel, 40)
+        drawText(410.0, 290.0, "PAUSED", 40.0, Palette.text, 41)
+        drawText(350.0, 340.0, "ESC resume - Q menu", 20.0, Palette.accent, 41)
+    }
+}
+
+scene gameover {
+    enter {
+        playMusic("gameover-theme", 0.45)
+    }
+    tick {
+        if (keyPressed("space") || keyPressed("enter")) {
+            startGame()
+        }
+        if (keyPressed("escape")) {
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawArena()
+        drawRect(240.0, 180.0, 480.0, 260.0, Palette.panel, 40)
+        drawText(330.0, 260.0, "GAME OVER", 48.0, Palette.danger, 41)
+        drawText(360.0, 320.0, "SCORE $score", 28.0, Palette.text, 41)
+        drawText(360.0, 356.0, "BEST $highScore", 22.0, Palette.accent, 41)
+        drawText(330.0, 400.0, "SPACE retry - ESC menu", 20.0, Palette.text, 41)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry points the Kotlin shell calls. Everything else is script-internal.
+// ---------------------------------------------------------------------------
+
+fun boot() {
+    saveSetVersion(1)
+    sceneGo("menu")
+    sceneEnter("menu")
+}
+
+fun onTick(dt: Float) {
+    sceneTick(sceneName(), dt)
+    sceneDraw(sceneName())
+}

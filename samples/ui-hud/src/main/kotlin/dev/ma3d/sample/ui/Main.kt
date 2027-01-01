@@ -31,10 +31,10 @@ public fun runUiSample(): UiReport {
     val script = ScriptModule(HostRegistry())
     val source =
         """
-        let pointsPerTap = 10
+        val pointsPerTap = 10
         var taps = 0
         var score = 0
-        fn tap() -> Int {
+        fun tap(): Int {
             taps += 1
             score += pointsPerTap
             if (taps % 5 == 0) { score += 50 }
