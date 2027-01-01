@@ -244,58 +244,70 @@ public class VersionRange private constructor(
             val partial = parsePartial(rest) ?: return null
             val floor = partial.floor()
             return when (op) {
-                "", "=" -> {
-                    val ceiling = partial.ceilingExclusive()
-                    when {
-                        partial.major == null -> emptyList()
-                        ceiling != null ->
-                            listOf(
-                                Comparator(">=", floor),
-                                Comparator("<", ceiling),
-                            )
-                        else -> listOf(Comparator("=", floor))
-                    }
-                }
-                "^" -> {
-                    if (partial.major == null) return emptyList()
-                    val ceiling =
-                        when {
-                            floor.major > 0 -> SemVer(floor.major + 1, 0, 0)
-                            floor.minor > 0 -> SemVer(0, floor.minor + 1, 0)
-                            partial.minor == null -> SemVer(1, 0, 0)
-                            partial.patch == null -> SemVer(0, floor.minor + 1, 0)
-                            else -> SemVer(0, 0, floor.patch + 1)
-                        }
-                    listOf(Comparator(">=", floor), Comparator("<", ceiling))
-                }
-                "~" -> {
-                    if (partial.major == null) return emptyList()
-                    val ceiling =
-                        if (partial.minor == null) {
-                            SemVer(floor.major + 1, 0, 0)
-                        } else {
-                            SemVer(floor.major, floor.minor + 1, 0)
-                        }
-                    listOf(Comparator(">=", floor), Comparator("<", ceiling))
-                }
-                ">" -> {
-                    val ceiling = partial.ceilingExclusive()
-                    if (ceiling != null && !partial.isFull) {
-                        listOf(Comparator(">=", ceiling))
-                    } else {
-                        listOf(Comparator(">", floor))
-                    }
-                }
-                "<=" -> {
-                    val ceiling = partial.ceilingExclusive()
-                    if (ceiling != null && !partial.isFull) {
-                        listOf(Comparator("<", ceiling))
-                    } else {
-                        listOf(Comparator("<=", floor))
-                    }
-                }
+                "", "=" -> exactComparators(partial, floor)
+                "^" -> caretComparators(partial, floor)
+                "~" -> tildeComparators(partial, floor)
+                ">" -> boundedComparators(partial, floor, ">=", ">")
+                "<=" -> boundedComparators(partial, floor, "<", "<=")
                 ">=", "<" -> listOf(Comparator(op, floor))
                 else -> null
+            }
+        }
+
+        private fun exactComparators(
+            partial: Partial,
+            floor: SemVer,
+        ): List<Comparator> {
+            val ceiling = partial.ceilingExclusive()
+            return when {
+                partial.major == null -> emptyList()
+                ceiling != null -> listOf(Comparator(">=", floor), Comparator("<", ceiling))
+                else -> listOf(Comparator("=", floor))
+            }
+        }
+
+        private fun caretComparators(
+            partial: Partial,
+            floor: SemVer,
+        ): List<Comparator> {
+            if (partial.major == null) return emptyList()
+            val ceiling =
+                when {
+                    floor.major > 0 -> SemVer(floor.major + 1, 0, 0)
+                    floor.minor > 0 -> SemVer(0, floor.minor + 1, 0)
+                    partial.minor == null -> SemVer(1, 0, 0)
+                    partial.patch == null -> SemVer(0, floor.minor + 1, 0)
+                    else -> SemVer(0, 0, floor.patch + 1)
+                }
+            return listOf(Comparator(">=", floor), Comparator("<", ceiling))
+        }
+
+        private fun tildeComparators(
+            partial: Partial,
+            floor: SemVer,
+        ): List<Comparator> {
+            if (partial.major == null) return emptyList()
+            val ceiling =
+                if (partial.minor == null) {
+                    SemVer(floor.major + 1, 0, 0)
+                } else {
+                    SemVer(floor.major, floor.minor + 1, 0)
+                }
+            return listOf(Comparator(">=", floor), Comparator("<", ceiling))
+        }
+
+        /** `>` / `<=` over a partial version widen to the next ceiling. */
+        private fun boundedComparators(
+            partial: Partial,
+            floor: SemVer,
+            widenedOp: String,
+            plainOp: String,
+        ): List<Comparator> {
+            val ceiling = partial.ceilingExclusive()
+            return if (ceiling != null && !partial.isFull) {
+                listOf(Comparator(widenedOp, ceiling))
+            } else {
+                listOf(Comparator(plainOp, floor))
             }
         }
     }
