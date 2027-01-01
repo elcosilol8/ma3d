@@ -37,6 +37,10 @@ skiko = "0.8.18"
 # declares no dependencies, so appcompat is explicit; 1.7.0 is the
 # newest release allowing compileSdk 34.
 androidx-games-activity = "3.0.5"
+# Ma3d's own Gradle plugin (build-logic, dev.ma3d). Prepared version
+# pin only: not published to the Plugin Portal/Maven yet (no domain),
+# consumed via composite build or local jar. See docs/adr/0042.
+ma3d-plugin = "0.1.0"
 androidx-appcompat = "1.7.0"
 
 [libraries]
@@ -80,3 +84,6 @@ detekt = { id = "io.gitlab.arturbosch.detekt", version.ref = "detekt" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 # Prepared, not applied: editor-gui uses explicit *-desktop artifacts.
 compose-multiplatform = { id = "org.jetbrains.compose", version.ref = "compose" }
+# Prepared, not published: the dev.ma3d game-project plugin lives in
+# build-logic; the version is ignored for composite-build use.
+ma3d = { id = "dev.ma3d", version.ref = "ma3d-plugin" }
