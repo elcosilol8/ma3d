@@ -55,7 +55,15 @@ public object Easing {
         t: Double,
     ): Double {
         val x = t.coerceIn(0.0, 1.0)
-        return when (kind) {
+        return applyPolynomial(kind, x) ?: applyTrigExpoCirc(kind, x) ?: applyBackElasticBounce(kind, x)
+    }
+
+    /** Linear through quintic families; null for the transcendental ones. */
+    private fun applyPolynomial(
+        kind: EaseKind,
+        x: Double,
+    ): Double? =
+        when (kind) {
             EaseKind.LINEAR -> x
             EaseKind.IN_QUAD -> x * x
             EaseKind.OUT_QUAD -> 1.0 - (1.0 - x) * (1.0 - x)
@@ -69,6 +77,15 @@ public object Easing {
             EaseKind.IN_QUINT -> x.pow(5)
             EaseKind.OUT_QUINT -> 1.0 - (1.0 - x).pow(5)
             EaseKind.IN_OUT_QUINT -> if (x < 0.5) 16.0 * x.pow(5) else 1.0 - (-2.0 * x + 2.0).pow(5) / 2.0
+            else -> null
+        }
+
+    /** Sine/expo/circ families; null for back/elastic/bounce. */
+    private fun applyTrigExpoCirc(
+        kind: EaseKind,
+        x: Double,
+    ): Double? =
+        when (kind) {
             EaseKind.IN_SINE -> 1.0 - cos(x * PI / 2.0)
             EaseKind.OUT_SINE -> sin(x * PI / 2.0)
             EaseKind.IN_OUT_SINE -> -(cos(PI * x) - 1.0) / 2.0
@@ -89,6 +106,15 @@ public object Easing {
                 } else {
                     (sqrt(1.0 - (-2.0 * x + 2.0).pow(2)) + 1.0) / 2.0
                 }
+            else -> null
+        }
+
+    /** Back/elastic/bounce families (may overshoot [0, 1] by design). */
+    private fun applyBackElasticBounce(
+        kind: EaseKind,
+        x: Double,
+    ): Double =
+        when (kind) {
             EaseKind.IN_BACK -> (BACK_S + 1.0) * x * x * x - BACK_S * x * x
             EaseKind.OUT_BACK -> 1.0 + (BACK_S + 1.0) * (x - 1.0).pow(3) + BACK_S * (x - 1.0).pow(2)
             EaseKind.IN_OUT_BACK ->
@@ -124,8 +150,8 @@ public object Easing {
                 } else {
                     (1.0 + outBounce(2.0 * x - 1.0)) / 2.0
                 }
+            else -> x
         }
-    }
 
     private fun outBounce(x: Double): Double {
         val n1 = 7.5625
