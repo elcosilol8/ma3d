@@ -1,0 +1,363 @@
+// Puzzle Platforms — HUD and menus in Rotlang.
+//
+// The 2D flagship's simulation (tile physics, autopilot, campaign) is the
+// Kotlin sample core; its presentation logic — title, level select, HUD,
+// pause, results, settings — lives here, in Rotlang, against the game host
+// draw API. The Kotlin shell feeds state through globals each tick
+// (screen, stars, timer, ...) and drains the events this script emits
+// (start-level, resume, quit...). Hot reload preserves `var` state such
+// as the level-select cursor, so designers can restyle menus mid-session.
+//
+// Screens: 0 title, 1 level HUD, 2 pause, 3 results, 4 level select,
+// 5 settings. The shell owns which screen is active; this script owns
+// how it looks and how menu keys move.
+
+val viewWidth = 1280.0
+val viewHeight = 720.0
+
+object Palette {
+    val panel: String = "#cc1b1628"
+    val panelEdge: String = "#ffb347"
+    val text: String = "#f4ead8"
+    val muted: String = "#a99bc4"
+    val accent: String = "#ffd24d"
+    val good: String = "#5aff8a"
+    val danger: String = "#ff5a5a"
+    val barBackground: String = "#2a2340"
+    val dim: String = "#aa000000"
+}
+
+// State fed by the shell (var so the shell can write them; they also
+// survive hot reload, which keeps the HUD stable across restyles).
+var screen = 0
+var levelName = "First Steps"
+var worldIndex = 1
+var stars = 0
+var starsTotal = 3
+var keysHeld = 0
+var deaths = 0
+var tickNow = 0
+var parTicks = 1200
+var hint = ""
+var doorOpen = 0
+var bridgeActive = 0
+var totalStars = 0
+var starsAvailable = 30
+var unlockedLevels = 1
+var levelCount = 12
+var completed = 0
+var beatPar = 0
+var masterVolume = 0.8
+var musicVolume = 0.6
+var highContrast = 0
+var reducedShake = 0
+var showGhost = 1
+
+// Script-owned menu state.
+var selected = 0
+var pulse = 0.0
+var toastText = ""
+var toastTimer = 0.0
+
+fun panel(x: Float, y: Float, width: Float, height: Float) {
+    drawRect(x, y, width, height, Palette.panel, 20)
+    drawRect(x, y, width, 4.0, Palette.panelEdge, 21)
+}
+
+fun centeredText(centerX: Float, y: Float, text: String, size: Float, color: String) {
+    // Rough advance estimate; the shell's text renderer centers exactly.
+    val width = len(text) * size * 0.58
+    drawText(centerX - width / 2.0, y, text, size, color, 22)
+}
+
+fun bar(x: Float, y: Float, width: Float, fraction: Float, color: String) {
+    drawRect(x, y, width, 12.0, Palette.barBackground, 21)
+    drawRect(x, y, width * clamp(fraction, 0.0, 1.0), 12.0, color, 22)
+}
+
+fun formatTicks(ticks: Int): String {
+    val totalSeconds = int(ticks / 60)
+    val minutes = int(totalSeconds / 60)
+    val seconds = totalSeconds - minutes * 60
+    val secondsText = if (seconds < 10) { "0" + toString(seconds) } else { toString(seconds) }
+    return toString(minutes) + ":" + secondsText
+}
+
+fun starFraction(): Float {
+    if (starsTotal <= 0) { return 1.0 }
+    return stars * 1.0 / (starsTotal * 1.0)
+}
+
+fun toast(text: String) {
+    toastText = text
+    toastTimer = 2.6
+}
+
+fun drawToast() {
+    if (toastTimer <= 0.0) { return }
+    panel(440.0, 620.0, 400.0, 52.0)
+    centeredText(640.0, 654.0, toastText, 20.0, Palette.accent)
+}
+
+// ---------------------------------------------------------------------------
+// Screens
+// ---------------------------------------------------------------------------
+
+fun drawTitle() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, "#66000000", 18)
+    panel(320.0, 130.0, 640.0, 460.0)
+    centeredText(640.0, 230.0, "PUZZLE PLATFORMS", 46.0, Palette.accent)
+    centeredText(640.0, 272.0, "The 2D flagship — twelve levels, three worlds",
+        19.0, Palette.muted)
+    drawRect(360.0, 300.0, 560.0, 2.0, Palette.muted, 21)
+    val summary = "Stars " + toString(totalStars) + "/" + toString(starsAvailable) +
+        "    Unlocked " + toString(unlockedLevels) + "/" + toString(levelCount)
+    centeredText(640.0, 348.0, summary, 21.0, Palette.text)
+    bar(460.0, 368.0, 360.0,
+        if (starsAvailable > 0) { totalStars * 1.0 / (starsAvailable * 1.0) } else { 0.0 },
+        Palette.good)
+    val pulseSize = 24.0 + sin(pulse * 3.0) * 2.0
+    centeredText(640.0, 448.0, "ENTER — play", pulseSize, Palette.text)
+    centeredText(640.0, 496.0, "L — level select     S — settings", 19.0, Palette.text)
+    centeredText(640.0, 544.0, "Arrows move, SPACE jumps. Coyote time included.",
+        16.0, Palette.muted)
+}
+
+fun drawLevelHud() {
+    panel(16.0, 16.0, 360.0, 132.0)
+    drawText(32.0, 48.0,
+        "WORLD " + toString(worldIndex) + " — " + levelName, 19.0, Palette.accent, 22)
+    val counters = "Stars " + toString(stars) + "/" + toString(starsTotal) +
+        "   Keys " + toString(keysHeld) + "   Deaths " + toString(deaths)
+    drawText(32.0, 80.0, counters, 18.0, Palette.text, 22)
+    bar(32.0, 94.0, 328.0, starFraction(), Palette.good)
+    val timer = "TIME " + formatTicks(tickNow) + "  PAR " + formatTicks(parTicks)
+    val timerColor = if (tickNow <= parTicks) { Palette.text } else { Palette.danger }
+    drawText(32.0, 134.0, timer, 16.0, timerColor, 22)
+    if (doorOpen == 1) {
+        drawText(16.0, 176.0, "DOOR OPEN", 17.0, Palette.good, 22)
+    }
+    if (bridgeActive == 1) {
+        drawText(16.0, 200.0, "BRIDGE ACTIVE", 17.0, Palette.good, 22)
+    }
+    panel(320.0, 652.0, 640.0, 52.0)
+    centeredText(640.0, 686.0, hint, 17.0, Palette.muted)
+}
+
+fun drawPause() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Palette.dim, 18)
+    panel(380.0, 190.0, 520.0, 340.0)
+    centeredText(640.0, 268.0, "PAUSED", 40.0, Palette.text)
+    centeredText(640.0, 308.0, levelName, 20.0, Palette.muted)
+    drawRect(420.0, 330.0, 440.0, 2.0, Palette.muted, 21)
+    val stats = "Time " + formatTicks(tickNow) + "   Deaths " + toString(deaths) +
+        "   Stars " + toString(stars) + "/" + toString(starsTotal)
+    centeredText(640.0, 376.0, stats, 19.0, Palette.text)
+    centeredText(640.0, 440.0, "ESC — resume", 21.0, Palette.accent)
+    centeredText(640.0, 482.0, "R — restart level     Q — quit to title", 18.0,
+        Palette.text)
+}
+
+fun drawResults() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Palette.dim, 18)
+    panel(340.0, 160.0, 600.0, 400.0)
+    if (completed == 1) {
+        centeredText(640.0, 240.0, "LEVEL COMPLETE", 38.0, Palette.good)
+    } else {
+        centeredText(640.0, 240.0, "LEVEL FAILED", 38.0, Palette.danger)
+    }
+    centeredText(640.0, 284.0, levelName, 21.0, Palette.muted)
+    drawRect(380.0, 306.0, 520.0, 2.0, Palette.muted, 21)
+    val counters = "Stars " + toString(stars) + "/" + toString(starsTotal) +
+        "   Deaths " + toString(deaths)
+    centeredText(640.0, 352.0, counters, 21.0, Palette.text)
+    var timeLine = "Time " + formatTicks(tickNow)
+    if (beatPar == 1) { timeLine = timeLine + "  — under par!" }
+    centeredText(640.0, 394.0, timeLine, 21.0, Palette.text)
+    bar(440.0, 420.0, 400.0, starFraction(), Palette.accent)
+    centeredText(640.0, 466.0, "TOTAL STARS " + toString(totalStars), 17.0,
+        Palette.muted)
+    centeredText(640.0, 524.0, "ENTER — next level     ESC — level select", 19.0,
+        Palette.accent)
+}
+
+fun levelDisplayName(index: Int): String = when (index) {
+    0 -> "First Steps"
+    1 -> "Switchback"
+    2 -> "The Vault"
+    3 -> "Crate Expectations"
+    4 -> "First Dark"
+    5 -> "Checkpoint Charlie"
+    6 -> "Twin Switches"
+    7 -> "The Long Fall"
+    8 -> "Ember Steps"
+    9 -> "Keymaster"
+    10 -> "Bridge Over Embers"
+    else -> "Dawn Gate"
+}
+
+fun drawLevelSelect() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Palette.dim, 18)
+    panel(210.0, 60.0, 860.0, 600.0)
+    centeredText(640.0, 118.0, "LEVEL SELECT", 34.0, Palette.accent)
+    drawRect(250.0, 138.0, 780.0, 2.0, Palette.muted, 21)
+    for (index in 0 until levelCount) {
+        val y = 178.0 + index * 36.0
+        val unlocked = index < unlockedLevels
+        val marker = if (index == selected) { ">" } else { " " }
+        val state = if (unlocked) { "" } else { "  [LOCKED]" }
+        val color = when {
+            index == selected -> Palette.accent
+            unlocked -> Palette.text
+            else -> Palette.muted
+        }
+        val line = marker + " " + toString(index + 1) + ". " +
+            levelDisplayName(index) + state
+        drawText(300.0, y, line, 20.0, color, 22)
+        if (index == selected) {
+            drawRect(280.0, y - 22.0, 720.0, 30.0, "#33ffd24d", 21)
+        }
+    }
+    centeredText(640.0, 640.0, "ENTER — play selected     ESC — back", 17.0,
+        Palette.muted)
+}
+
+fun onOff(flag: Int): String = if (flag == 1) { "ON" } else { "OFF" }
+
+fun drawSettings() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Palette.dim, 18)
+    panel(330.0, 110.0, 620.0, 500.0)
+    centeredText(640.0, 176.0, "SETTINGS", 34.0, Palette.accent)
+    drawRect(370.0, 196.0, 540.0, 2.0, Palette.muted, 21)
+    drawText(380.0, 240.0, "MASTER VOLUME", 16.0, Palette.muted, 22)
+    bar(380.0, 252.0, 520.0, masterVolume, Palette.accent)
+    drawText(380.0, 306.0, "MUSIC VOLUME", 16.0, Palette.muted, 22)
+    bar(380.0, 318.0, 520.0, musicVolume, Palette.accent)
+    drawText(380.0, 384.0, "High contrast: " + onOff(highContrast), 19.0,
+        Palette.text, 22)
+    drawText(380.0, 424.0, "Reduced shake: " + onOff(reducedShake), 19.0,
+        Palette.text, 22)
+    drawText(380.0, 464.0, "Show ghost: " + onOff(showGhost), 19.0,
+        Palette.text, 22)
+    centeredText(640.0, 560.0, "ESC — back (settings save automatically)", 16.0,
+        Palette.muted)
+}
+
+// ---------------------------------------------------------------------------
+// Menu input: cursor movement and confirm/back events for the shell.
+// ---------------------------------------------------------------------------
+
+fun updateMenus() {
+    when (screen) {
+        0 -> {
+            if (keyPressed("enter") || keyPressed("space")) {
+                playSound("menu-confirm", 0.7, 1.1)
+                emitEvent("play", selected)
+            }
+            if (keyPressed("l")) {
+                playSound("menu-open", 0.6, 1.0)
+                emitEvent("level-select", 0)
+            }
+            if (keyPressed("s")) {
+                playSound("menu-open", 0.6, 1.0)
+                emitEvent("settings", 0)
+            }
+        }
+        4 -> {
+            if (keyPressed("down") || keyPressed("s")) {
+                selected = (selected + 1) % levelCount
+                playSound("menu-move", 0.5, 1.0)
+            }
+            if (keyPressed("up") || keyPressed("w")) {
+                selected = (selected + levelCount - 1) % levelCount
+                playSound("menu-move", 0.5, 1.05)
+            }
+            if (keyPressed("enter") || keyPressed("space")) {
+                if (selected < unlockedLevels) {
+                    playSound("menu-confirm", 0.7, 1.1)
+                    emitEvent("start-level", selected)
+                } else {
+                    playSound("denied", 0.7, 0.8)
+                    toast("That level is still locked")
+                    emitEvent("locked-level", selected)
+                }
+            }
+            if (keyPressed("escape")) {
+                emitEvent("back", 0)
+            }
+        }
+        2 -> {
+            if (keyPressed("escape") || keyPressed("p")) {
+                emitEvent("resume", 0)
+            }
+            if (keyPressed("r")) {
+                emitEvent("restart", 0)
+            }
+            if (keyPressed("q")) {
+                emitEvent("quit-to-title", 0)
+            }
+        }
+        3 -> {
+            if (keyPressed("enter") || keyPressed("space")) {
+                emitEvent("next-level", 0)
+            }
+            if (keyPressed("escape")) {
+                emitEvent("level-select", 0)
+            }
+        }
+        5 -> {
+            if (keyPressed("escape")) {
+                emitEvent("back", 0)
+            }
+            if (keyPressed("left")) {
+                masterVolume = clamp(masterVolume - 0.1, 0.0, 1.0)
+                setMasterVolume(masterVolume)
+                emitEvent("volume", masterVolume)
+            }
+            if (keyPressed("right")) {
+                masterVolume = clamp(masterVolume + 0.1, 0.0, 1.0)
+                setMasterVolume(masterVolume)
+                emitEvent("volume", masterVolume)
+            }
+        }
+        else -> {
+            if (keyPressed("escape") || keyPressed("p")) {
+                emitEvent("pause", 0)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry points the Kotlin shell calls.
+// ---------------------------------------------------------------------------
+
+fun boot() {
+    saveSetVersion(2)
+    selected = 0
+    emitEvent("puzzle-ui-ready", 1)
+}
+
+fun onTick(dt: Float) {
+    pulse += dt
+    toastTimer = max(0.0, toastTimer - dt)
+    updateMenus()
+    when (screen) {
+        0 -> drawTitle()
+        1 -> drawLevelHud()
+        2 -> drawPause()
+        3 -> drawResults()
+        4 -> drawLevelSelect()
+        else -> drawSettings()
+    }
+    drawToast()
+}
+
+// Compact summary for the shell and tests.
+fun summary(): String {
+    return "screen=" + toString(screen) +
+        " selected=" + toString(selected) +
+        " level=" + levelName +
+        " stars=" + toString(stars) + "/" + toString(starsTotal) +
+        " tick=" + toString(tickNow)
+}
