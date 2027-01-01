@@ -44,6 +44,7 @@ public enum class EditorPanel(
     VisualScript("visualScript", "Visual Script", 420f, 260f),
     History("history", "History", 240f, 160f),
     DeepInspector("deepInspector", "Inspector+", 280f, 240f),
+    Preferences("preferences", "Preferences", 300f, 260f),
     ;
 
     public companion object {
@@ -283,7 +284,9 @@ public class GuiDockLayout(
         val side =
             when (panel) {
                 EditorPanel.Hierarchy, EditorPanel.Project, EditorPanel.Assets -> DockSide.LEFT
-                EditorPanel.Inspector, EditorPanel.Profiler, EditorPanel.DeepInspector -> DockSide.RIGHT
+                EditorPanel.Inspector, EditorPanel.Profiler, EditorPanel.DeepInspector,
+                EditorPanel.Preferences,
+                -> DockSide.RIGHT
                 EditorPanel.Console, EditorPanel.Timeline, EditorPanel.Material,
                 EditorPanel.FrameProfiler, EditorPanel.VisualScript, EditorPanel.History,
                 -> DockSide.BOTTOM

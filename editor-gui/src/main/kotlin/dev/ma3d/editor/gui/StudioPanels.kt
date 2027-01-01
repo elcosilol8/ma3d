@@ -1,5 +1,5 @@
 // Compose convention: @Composable functions are PascalCase, like types.
-@file:Suppress("ktlint:standard:function-naming")
+@file:Suppress("ktlint:standard:function-naming", "TooManyFunctions") // one cohesive Studio panel file
 
 package dev.ma3d.editor.gui
 
@@ -230,8 +230,11 @@ public fun PlayTransportBar(visual: VisualScriptGuiState) {
 // ----- live profiler -----
 
 /**
- * Live profiler: frame-graph bars against the budget line, scope costs,
- * memory/draw-call series and the hitch list.
+ * Live profiler fed by real measured frames (viewport renders and play
+ * steps through [dev.ma3d.editor.ProfilerRecorder]): frame-graph bars
+ * against the budget line, scope costs, memory/draw-call series, hitch
+ * list, worst-frame capture, pacing and A/B baseline comparison. An
+ * idle editor shows the empty state — no seeded window.
  */
 @Composable
 public fun LiveProfilerPanel(
@@ -251,6 +254,16 @@ public fun LiveProfilerPanel(
         showHeader = showHeader,
     ) {
         Column(modifier = Modifier.fillMaxSize().padding(10.dp)) {
+            ProfilerControlRow(state)
+            Spacer(Modifier.height(8.dp))
+            if (profiler.isEmpty) {
+                PanelEmptyState(
+                    title = visual.text("panel.profiler"),
+                    hint = visual.text("profiler.empty"),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+            }
             ProfilerBadgeRow(visual)
             Spacer(Modifier.height(8.dp))
             FrameGraph(visual, Modifier.fillMaxWidth().height(120.dp))
@@ -308,6 +321,7 @@ public fun LiveProfilerPanel(
                     )
                 }
             }
+            ProfilerInsightLines(state)
             BasicText(
                 text = profiler.summaryLine(),
                 style = EditorTextStyles.monoSmall,
@@ -316,6 +330,127 @@ public fun LiveProfilerPanel(
             )
         }
     }
+}
+
+/** Record/pause, clear, baseline and export controls for the profiler. */
+@Composable
+private fun ProfilerControlRow(state: EditorGuiState) {
+    val palette = LocalEditorPalette.current
+    val visual = state.visualScript
+    val recorder = visual.profilerRecorder
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        EditorButton(
+            text =
+                if (recorder.recording) {
+                    visual.text("action.pauseProfiler")
+                } else {
+                    visual.text("action.recordProfiler")
+                },
+            onClick = { state.setProfilerRecording(!recorder.recording) },
+            accent = recorder.recording,
+        )
+        Spacer(Modifier.width(6.dp))
+        EditorButton(
+            text = visual.text("action.clearProfiler"),
+            onClick = { state.clearProfiler() },
+        )
+        Spacer(Modifier.width(6.dp))
+        EditorButton(
+            text = visual.text("action.saveBaseline"),
+            onClick = { state.saveProfilerBaseline() },
+            enabled = !visual.liveProfiler.isEmpty,
+        )
+        Spacer(Modifier.width(6.dp))
+        EditorButton(
+            text = visual.text("action.exportProfiler"),
+            onClick = {
+                state.console.info(state.exportProfilerJson())
+                state.refresh()
+            },
+            enabled = !visual.liveProfiler.isEmpty,
+        )
+        Spacer(Modifier.weight(1f))
+        PanelBadge(
+            text =
+                if (recorder.recording) {
+                    visual.text("profiler.recording")
+                } else {
+                    visual.text("profiler.paused")
+                },
+            color = if (recorder.recording) palette.success else palette.warning,
+        )
+        Spacer(Modifier.width(6.dp))
+        PanelBadge(
+            text =
+                state.budgetAlert.state.name
+                    .lowercase(),
+            color =
+                when (state.budgetAlert.state) {
+                    dev.ma3d.editor.BudgetAlert.WITHIN -> palette.success
+                    dev.ma3d.editor.BudgetAlert.NEAR -> palette.warning
+                    dev.ma3d.editor.BudgetAlert.OVER -> palette.error
+                },
+        )
+    }
+}
+
+/** Worst-frame, pacing and baseline-comparison readouts. */
+@Composable
+private fun ProfilerInsightLines(state: EditorGuiState) {
+    val visual = state.visualScript
+    val recorder = visual.profilerRecorder
+    val worst = recorder.worstFrame()
+    if (worst != null) {
+        BasicText(
+            text =
+                visual.text(
+                    "profiler.worstFrame",
+                    mapOf("ms" to formatFloat(worst.sample.totalMs.toFloat())),
+                ) + (
+                    worst.hottestScope()?.let { hottest ->
+                        " · " +
+                            visual.text(
+                                "profiler.hottestScope",
+                                mapOf("scope" to hottest.name),
+                            )
+                    } ?: ""
+                ),
+            style = EditorTextStyles.monoSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    val intervals = recorder.pacingIntervalsMs()
+    if (intervals.size >= 2) {
+        val jitter =
+            dev.ma3d.editor.ProfilerAnalysis
+                .pacingJitterMs(intervals)
+        BasicText(
+            text =
+                visual.text(
+                    "profiler.pacing",
+                    mapOf("ms" to formatFloat(jitter.toFloat())),
+                ),
+            style = EditorTextStyles.monoSmall,
+            maxLines = 1,
+        )
+    }
+    val comparison = state.profilerComparison()
+    BasicText(
+        text =
+            if (comparison == null) {
+                visual.text("profiler.noBaseline")
+            } else {
+                visual.text(
+                    "profiler.baseline",
+                    mapOf("summary" to comparison.summaryLine()),
+                )
+            },
+        style = EditorTextStyles.monoSmall,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+    Spacer(Modifier.height(4.dp))
 }
 
 /** Frame-time / draw-call / memory badges plus budget selector. */
@@ -393,7 +528,13 @@ public fun FrameGraph(
             val barWidth = size.width / samples.size
             samples.forEachIndexed { index, sample ->
                 val heightFraction = (sample.totalMs / ceiling).coerceIn(0.0, 1.0).toFloat()
-                val barHeight = size.height * heightFraction
+                // Minimum visible tick: a very fast frame must still draw
+                // a bar instead of a sub-pixel sliver that disappears.
+                val barHeight =
+                    (size.height * heightFraction).coerceIn(
+                        minOf(2f, size.height),
+                        size.height,
+                    )
                 val color =
                     when {
                         sample.totalMs > profiler.budgetMs * 2 -> palette.error
@@ -502,12 +643,17 @@ public fun SeriesSparkline(
     }
 }
 
-// ----- deep inspector -----
+// ----- deep inspector (entity-bound) -----
 
 /**
- * Deep inspector panel: curve editor, gradient editor, HSV colour picker,
- * range slider and a multi-edit readout, all editing real models.
+ * Deep inspector bound to the real selected entity: header readout,
+ * component sections from the entity's component store, field editors
+ * per schema kind (curve/gradient/colour/range/enum/flags/refs), mixed
+ * multi-edit across the selection, add/remove component, and the
+ * Rotlang snippet that reproduces the entity. Every edit is an
+ * undoable session command.
  */
+@Suppress("LongMethod") // declarative Compose panel: header, sections and field rows in one layout
 @Composable
 public fun DeepInspectorPanel(
     state: EditorGuiState,
@@ -517,11 +663,35 @@ public fun DeepInspectorPanel(
     val visual = state.visualScript
     val revision = visual.revision
     check(revision >= 0)
+    val palette = LocalEditorPalette.current
+    val selection = state.selection()
+    val primary = state.primarySelection()
+    val binding = state.entityInspector
     EditorPanelChrome(
         title = visual.text("panel.deepInspector"),
         modifier = modifier,
         showHeader = showHeader,
+        headerActions = {
+            if (primary != null) {
+                PanelBadge(text = primary.name, color = palette.accent)
+            }
+        },
     ) {
+        if (primary == null) {
+            PanelEmptyState(
+                title = visual.text("panel.deepInspector"),
+                hint = visual.text("inspector.noSelection"),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            return@EditorPanelChrome
+        }
+        val inspectorState = state.session.inspectorFor(primary)
+        val readout =
+            dev.ma3d.editor.EntityReadout.of(
+                primary,
+                inspectorState.path,
+                state.componentStore,
+            )
         Column(
             modifier =
                 Modifier
@@ -530,91 +700,547 @@ public fun DeepInspectorPanel(
                     .padding(10.dp),
         ) {
             BasicText(
-                text = visual.text("inspector.curve").uppercase(),
-                style = EditorTextStyles.panelTitle,
+                text = readout.name,
+                style = EditorTextStyles.title.copy(color = palette.accent),
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            BasicText(
+                text = readout.path,
+                style = EditorTextStyles.monoSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(4.dp))
-            CurveEditor(visual, Modifier.fillMaxWidth().height(150.dp))
-            Spacer(Modifier.height(4.dp))
-            Row {
-                EditorButton(
-                    text = "Linear",
-                    onClick = {
-                        visual.setCurve(
-                            dev.ma3d.editor.InspectorCurve
-                                .linear(),
-                        )
-                    },
-                )
-                Spacer(Modifier.width(4.dp))
-                EditorButton(
-                    text = "Ease in-out",
-                    onClick = {
-                        visual.setCurve(
-                            dev.ma3d.editor.InspectorCurve
-                                .easeInOut(),
-                        )
-                    },
-                )
-                Spacer(Modifier.width(4.dp))
-                EditorButton(
-                    text = "Auto tangents",
-                    onClick = { visual.setCurve(visual.inspectorCurve.withAutoTangents()) },
-                )
-                Spacer(Modifier.weight(1f))
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 PanelBadge(
-                    text = "${visual.inspectorCurve.keys().size} keys",
-                    color = LocalEditorPalette.current.info,
+                    text =
+                        visual.text(
+                            "inspector.components",
+                            mapOf("count" to readout.componentCount),
+                        ),
+                    color = palette.info,
+                )
+                Spacer(Modifier.width(6.dp))
+                PanelBadge(
+                    text =
+                        visual.text(
+                            "inspector.overridden",
+                            mapOf("count" to readout.overriddenFieldCount),
+                        ),
+                    color = palette.warning,
+                )
+                Spacer(Modifier.width(6.dp))
+                PanelBadge(text = readout.entityLabel, color = palette.textSecondary)
+            }
+            Spacer(Modifier.height(4.dp))
+            BasicText(
+                text =
+                    "world ${readout.worldPositionText} · scale ${readout.localScaleText} · " +
+                        "${readout.childCount} children · ${readout.descendantCount} descendants",
+                style = EditorTextStyles.monoSmall,
+                maxLines = 2,
+            )
+            if (selection.size > 1) {
+                BasicText(
+                    text =
+                        visual.text(
+                            "inspector.presentOn",
+                            mapOf("present" to selection.size, "total" to selection.size),
+                        ) + " · " + visual.text("inspector.mixed"),
+                    style = EditorTextStyles.bodySmall.copy(color = palette.warning),
+                    maxLines = 1,
                 )
             }
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(modifier = Modifier.weight(1f)) {
+                    EditorSearchField(
+                        value = binding.query,
+                        onValueChange = { value ->
+                            binding.query = value
+                            state.refresh()
+                        },
+                        placeholder = visual.text("inspector.searchFields"),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                EditorCheckbox(
+                    label = visual.text("inspector.showAdvanced"),
+                    checked = binding.showAdvanced,
+                    onCheckedChange = { checked ->
+                        binding.showAdvanced = checked
+                        state.refresh()
+                    },
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            val sections = binding.sections(selection)
+            if (sections.isEmpty()) {
+                BasicText(
+                    text = visual.text("inspector.noComponents"),
+                    style = EditorTextStyles.secondary,
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+            for (section in sections) {
+                BoundComponentSection(state, section)
+                Spacer(Modifier.height(14.dp))
+            }
+            AddComponentSection(state)
             Spacer(Modifier.height(14.dp))
             BasicText(
-                text = visual.text("inspector.gradient").uppercase(),
+                text = visual.text("inspector.rotlang").uppercase(),
                 style = EditorTextStyles.panelTitle,
                 maxLines = 1,
             )
             Spacer(Modifier.height(4.dp))
-            GradientEditor(visual, Modifier.fillMaxWidth().height(64.dp))
-            Spacer(Modifier.height(4.dp))
-            Row {
-                EditorButton(
-                    text = "Reverse",
-                    onClick = { visual.setGradient(visual.inspectorGradient.reversed()) },
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .background(palette.insetBackground, RoundedCornerShape(4.dp))
+                        .border(1.dp, palette.fieldBorder, RoundedCornerShape(4.dp))
+                        .padding(8.dp),
+            ) {
+                BasicText(
+                    text = binding.rotlangFor(primary),
+                    style = EditorTextStyles.monoSmall.copy(color = palette.textPrimary),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoundComponentSection(
+    state: EditorGuiState,
+    section: dev.ma3d.editor.BoundComponent,
+) {
+    val palette = LocalEditorPalette.current
+    val visual = state.visualScript
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .background(palette.insetBackground, RoundedCornerShape(6.dp))
+                .border(1.dp, palette.fieldBorder, RoundedCornerShape(6.dp))
+                .padding(10.dp)
+                .semantics {
+                    contentDescription =
+                        visual.text(
+                            "a11y.component",
+                            mapOf(
+                                "title" to section.schema.title,
+                                "fields" to section.fields.size,
+                            ),
+                        )
+                },
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BasicText(
+                text = section.schema.title.uppercase(),
+                style = EditorTextStyles.panelTitle.copy(color = palette.accent),
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+            )
+            if (!section.presentOnAll) {
+                PanelBadge(
+                    text =
+                        visual.text(
+                            "inspector.presentOn",
+                            mapOf(
+                                "present" to section.presentCount,
+                                "total" to section.selectionCount,
+                            ),
+                        ),
+                    color = palette.warning,
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            if (section.overriddenCount > 0) {
+                PanelBadge(
+                    text = "${section.overriddenCount} ●",
+                    color = palette.warning,
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            EditorIconButton(
+                glyph = "×",
+                onClick = {
+                    runCatching {
+                        state.entityInspector.removeComponent(
+                            state.selection(),
+                            section.schema.name,
+                        )
+                    }.onFailure { error ->
+                        state.console.error("Remove component: ${error.message}")
+                    }
+                    state.refresh()
+                },
+            )
+        }
+        BasicText(
+            text = section.schema.description,
+            style = EditorTextStyles.monoSmall,
+            maxLines = 2,
+        )
+        Spacer(Modifier.height(8.dp))
+        for (field in section.fields) {
+            BoundFieldRow(state, field)
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+@Suppress("LongMethod") // exhaustive per-field-kind Compose editor dispatch
+@Composable
+private fun BoundFieldRow(
+    state: EditorGuiState,
+    field: dev.ma3d.editor.BoundField,
+) {
+    val palette = LocalEditorPalette.current
+    val visual = state.visualScript
+    val selection = state.selection()
+    val primary = state.primarySelection() ?: return
+    val binding = state.entityInspector
+    val schema = field.schema
+
+    fun apply(value: dev.ma3d.editor.PropertyValue) {
+        runCatching {
+            binding.setField(selection, field.componentName, schema.name, value)
+        }.onFailure { error ->
+            state.console.error("${schema.label}: ${error.message}")
+        }
+        state.refresh()
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BasicText(
+                text = schema.label,
+                style = EditorTextStyles.bodySmall,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (field.mixed) {
+                PanelBadge(
+                    text = visual.text("inspector.mixed"),
+                    color = palette.warning,
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            if (field.isOverridden) {
+                BasicText(
+                    text = "●",
+                    style = EditorTextStyles.bodySmall.copy(color = palette.warning),
+                    maxLines = 1,
                 )
                 Spacer(Modifier.width(4.dp))
                 EditorButton(
-                    text = "Add stop",
+                    text = visual.text("action.resetField"),
                     onClick = {
-                        visual.setGradient(
-                            visual.inspectorGradient.withStop(
-                                GradientStop(0.5f, visual.inspectorColor),
+                        runCatching {
+                            binding.resetField(
+                                selection,
+                                field.componentName,
+                                schema.name,
+                            )
+                        }
+                        state.refresh()
+                    },
+                )
+            }
+        }
+        Spacer(Modifier.height(3.dp))
+        when (schema.kind) {
+            dev.ma3d.editor.InspectorFieldKind.CURVE -> {
+                val curve = binding.curveField(primary, field.componentName, schema.name)
+                CurveEditor(
+                    curve = curve,
+                    onChange = { next ->
+                        apply(
+                            dev.ma3d.editor.PropertyValue
+                                .StringValue(next.encode()),
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth().height(130.dp),
+                )
+                Spacer(Modifier.height(4.dp))
+                Row {
+                    EditorButton(
+                        text = "Linear",
+                        onClick = {
+                            apply(
+                                dev.ma3d.editor.PropertyValue.StringValue(
+                                    dev.ma3d.editor.InspectorCurve
+                                        .linear()
+                                        .encode(),
+                                ),
+                            )
+                        },
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    EditorButton(
+                        text = "Ease in-out",
+                        onClick = {
+                            apply(
+                                dev.ma3d.editor.PropertyValue.StringValue(
+                                    dev.ma3d.editor.InspectorCurve
+                                        .easeInOut()
+                                        .encode(),
+                                ),
+                            )
+                        },
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    EditorButton(
+                        text = "Auto tangents",
+                        onClick = {
+                            apply(
+                                dev.ma3d.editor.PropertyValue.StringValue(
+                                    curve.withAutoTangents().encode(),
+                                ),
+                            )
+                        },
+                    )
+                    Spacer(Modifier.weight(1f))
+                    PanelBadge(
+                        text = "${curve.keys().size} keys",
+                        color = palette.info,
+                    )
+                }
+            }
+            dev.ma3d.editor.InspectorFieldKind.GRADIENT -> {
+                val gradient =
+                    binding.gradientField(
+                        primary,
+                        field.componentName,
+                        schema.name,
+                    )
+                GradientEditor(
+                    gradient = gradient,
+                    onChange = { next ->
+                        apply(
+                            dev.ma3d.editor.PropertyValue
+                                .StringValue(next.encode()),
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth().height(64.dp),
+                )
+                Spacer(Modifier.height(4.dp))
+                Row {
+                    EditorButton(
+                        text = "Reverse",
+                        onClick = {
+                            apply(
+                                dev.ma3d.editor.PropertyValue.StringValue(
+                                    gradient.reversed().encode(),
+                                ),
+                            )
+                        },
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    EditorButton(
+                        text = "Add stop",
+                        onClick = {
+                            apply(
+                                dev.ma3d.editor.PropertyValue.StringValue(
+                                    gradient
+                                        .withStop(
+                                            dev.ma3d.editor.GradientStop(
+                                                0.5f,
+                                                gradient.colorAt(0.5f),
+                                            ),
+                                        ).encode(),
+                                ),
+                            )
+                        },
+                    )
+                    Spacer(Modifier.weight(1f))
+                    PanelBadge(
+                        text = "${gradient.stops().size} stops",
+                        color = palette.info,
+                    )
+                }
+            }
+            dev.ma3d.editor.InspectorFieldKind.COLOR -> {
+                val color = binding.colorField(primary, field.componentName, schema.name)
+                ColorPicker(
+                    color = color,
+                    onChange = { next ->
+                        val rgb =
+                            ((next.r.coerceIn(0f, 1f) * 255f).toInt() shl 16) or
+                                ((next.g.coerceIn(0f, 1f) * 255f).toInt() shl 8) or
+                                (next.b.coerceIn(0f, 1f) * 255f).toInt()
+                        apply(
+                            dev.ma3d.editor.PropertyValue
+                                .ColorValue(rgb),
+                        )
+                    },
+                )
+            }
+            dev.ma3d.editor.InspectorFieldKind.RANGE -> {
+                val numeric =
+                    (field.value as? dev.ma3d.editor.PropertyValue.FloatValue)
+                        ?.value
+                        ?.toFloat() ?: schema.rangeMin
+                RangeSliderRow(
+                    label = schema.label,
+                    value =
+                        FloatRangeValue(
+                            numeric,
+                            schema.rangeMin,
+                            schema.rangeMax,
+                            step = schema.step,
+                        ),
+                    onChange = { next ->
+                        apply(
+                            dev.ma3d.editor.PropertyValue.FloatValue(
+                                next.value.toDouble(),
                             ),
                         )
                     },
                 )
-                Spacer(Modifier.weight(1f))
-                PanelBadge(
-                    text = "${visual.inspectorGradient.stops().size} stops",
-                    color = LocalEditorPalette.current.info,
+            }
+            dev.ma3d.editor.InspectorFieldKind.BOOL -> {
+                val checked =
+                    (field.value as? dev.ma3d.editor.PropertyValue.BoolValue)
+                        ?.value ?: false
+                EditorCheckbox(
+                    label = schema.label,
+                    checked = checked,
+                    onCheckedChange = { next ->
+                        apply(
+                            dev.ma3d.editor.PropertyValue
+                                .BoolValue(next),
+                        )
+                    },
                 )
             }
-            Spacer(Modifier.height(14.dp))
-            BasicText(
-                text = visual.text("inspector.color").uppercase(),
-                style = EditorTextStyles.panelTitle,
-                maxLines = 1,
-            )
-            Spacer(Modifier.height(4.dp))
-            ColorPicker(visual)
-            Spacer(Modifier.height(14.dp))
-            RangeSliderRow(
-                label = "Roughness",
-                value = FloatRangeValue(visual.inspectorRoughness, 0f, 1f, step = 0.01f),
-                onChange = { visual.setInspectorRoughness(it.value) },
-            )
-            Spacer(Modifier.height(10.dp))
-            MultiEditReadout(visual)
+            dev.ma3d.editor.InspectorFieldKind.ENUM -> {
+                Row {
+                    for (option in schema.enumOptions) {
+                        EditorChip(
+                            text = option,
+                            selected = field.displayValue == option && !field.mixed,
+                            onClick = {
+                                apply(
+                                    dev.ma3d.editor.PropertyValue
+                                        .EnumValue(option),
+                                )
+                            },
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                }
+            }
+            dev.ma3d.editor.InspectorFieldKind.FLAGS -> {
+                val mask =
+                    (field.value as? dev.ma3d.editor.PropertyValue.IntValue)
+                        ?.value
+                        ?.toInt() ?: 0
+                val flags =
+                    dev.ma3d.editor.FlagSet
+                        .fromMask(schema.enumOptions, mask)
+                Row {
+                    for (option in schema.enumOptions) {
+                        EditorChip(
+                            text = option,
+                            selected = flags.isOn(option),
+                            onClick = {
+                                apply(
+                                    dev.ma3d.editor.PropertyValue.IntValue(
+                                        flags.toggled(option).mask().toLong(),
+                                    ),
+                                )
+                            },
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                }
+            }
+            else -> {
+                EditorTextField(
+                    value = if (field.mixed) "" else field.displayValue,
+                    onCommit = { text ->
+                        runCatching {
+                            binding.setFieldFromText(
+                                selection,
+                                field.componentName,
+                                schema.name,
+                                text,
+                            )
+                        }.onFailure { error ->
+                            state.console.error("${schema.label}: ${error.message}")
+                        }
+                        state.refresh()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder =
+                        if (field.mixed) {
+                            visual.text("inspector.mixed")
+                        } else {
+                            schema.label
+                        },
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun AddComponentSection(state: EditorGuiState) {
+    val visual = state.visualScript
+    val addable = state.entityInspector.addableComponents(state.selection())
+    BasicText(
+        text = visual.text("action.addComponent").uppercase(),
+        style = EditorTextStyles.panelTitle,
+        maxLines = 1,
+    )
+    Spacer(Modifier.height(6.dp))
+    if (addable.isEmpty()) {
+        BasicText(
+            text = "All components attached.",
+            style = EditorTextStyles.secondary,
+            maxLines = 1,
+        )
+        return
+    }
+    for ((category, schemas) in dev.ma3d.editor.ComponentSchemas
+        .byCategory()) {
+        val available = schemas.filter { it in addable }
+        if (available.isEmpty()) continue
+        BasicText(
+            text = category,
+            style =
+                EditorTextStyles.monoSmall.copy(
+                    color = LocalEditorPalette.current.info,
+                ),
+            maxLines = 1,
+        )
+        Spacer(Modifier.height(3.dp))
+        Row {
+            for (schema in available) {
+                EditorButton(
+                    text = "+ ${schema.title}",
+                    onClick = {
+                        runCatching {
+                            state.entityInspector.addComponent(
+                                state.selection(),
+                                schema.name,
+                            )
+                        }.onFailure { error ->
+                            state.console.error("Add component: ${error.message}")
+                        }
+                        state.refresh()
+                    },
+                )
+                Spacer(Modifier.width(4.dp))
+            }
+        }
+        Spacer(Modifier.height(6.dp))
     }
 }

@@ -49,11 +49,11 @@ import dev.ma3d.editor.Rgba
 /** Curve canvas: grid, sampled curve, draggable keys, click to add. */
 @Composable
 public fun CurveEditor(
-    visual: VisualScriptGuiState,
+    curve: dev.ma3d.editor.InspectorCurve,
+    onChange: (dev.ma3d.editor.InspectorCurve) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalEditorPalette.current
-    val curve = visual.inspectorCurve
     Box(
         modifier =
             modifier
@@ -69,7 +69,7 @@ public fun CurveEditor(
                 Modifier
                     .fillMaxSize()
                     .padding(10.dp)
-                    .pointerInput(visual.revision) {
+                    .pointerInput(curve) {
                         var dragIndex: Int? = null
                         detectDragGestures(
                             onDragStart = { offset ->
@@ -77,7 +77,7 @@ public fun CurveEditor(
                                 val y = 1f - offset.y / size.height
                                 dragIndex = curve.keyNear(x, y, radius = 0.09f)
                                 if (dragIndex == null) {
-                                    visual.setCurve(
+                                    onChange(
                                         curve.withKey(CurveKey(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))),
                                     )
                                 }
@@ -87,7 +87,7 @@ public fun CurveEditor(
                                 val index = dragIndex ?: return@detectDragGestures
                                 val x = (change.position.x / size.width).coerceIn(0f, 1f)
                                 val y = (1f - change.position.y / size.height).coerceIn(0f, 1f)
-                                visual.setCurve(visual.inspectorCurve.movedKey(index, x, y))
+                                onChange(curve.movedKey(index, x, y))
                             },
                             onDragEnd = { dragIndex = null },
                         )
@@ -136,11 +136,11 @@ public fun CurveEditor(
 /** Gradient bar with stop handles; drag a handle, click bar to add. */
 @Composable
 public fun GradientEditor(
-    visual: VisualScriptGuiState,
+    gradient: dev.ma3d.editor.InspectorGradient,
+    onChange: (dev.ma3d.editor.InspectorGradient) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalEditorPalette.current
-    val gradient = visual.inspectorGradient
     val stops = gradient.stops()
     val brush =
         Brush.horizontalGradient(
@@ -158,10 +158,10 @@ public fun GradientEditor(
                     .height(34.dp)
                     .background(brush, RoundedCornerShape(4.dp))
                     .border(1.dp, palette.fieldBorder, RoundedCornerShape(4.dp))
-                    .pointerInput(visual.revision) {
+                    .pointerInput(gradient) {
                         detectTapGestures { offset ->
                             val position = (offset.x / size.width).coerceIn(0f, 1f)
-                            visual.setGradient(
+                            onChange(
                                 gradient.withStop(
                                     GradientStop(position, gradient.colorAt(position)),
                                 ),
@@ -176,7 +176,7 @@ public fun GradientEditor(
                 modifier =
                     Modifier
                         .fillMaxSize()
-                        .pointerInput(visual.revision) {
+                        .pointerInput(gradient) {
                             var dragIndex: Int? = null
                             detectDragGestures(
                                 onDragStart = { offset ->
@@ -194,9 +194,7 @@ public fun GradientEditor(
                                     val index = dragIndex ?: return@detectDragGestures
                                     val position =
                                         (change.position.x / size.width).coerceIn(0f, 1f)
-                                    visual.setGradient(
-                                        visual.inspectorGradient.movedStop(index, position),
-                                    )
+                                    onChange(gradient.movedStop(index, position))
                                 },
                                 onDragEnd = { dragIndex = null },
                             )
@@ -226,9 +224,11 @@ public fun GradientEditor(
 
 /** HSV sliders + hex field + swatch with contrast readout. */
 @Composable
-public fun ColorPicker(visual: VisualScriptGuiState) {
+public fun ColorPicker(
+    color: Rgba,
+    onChange: (Rgba) -> Unit,
+) {
     val palette = LocalEditorPalette.current
-    val color = visual.inspectorColor
     val hsv = ColorMath.toHsv(color)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
@@ -246,19 +246,19 @@ public fun ColorPicker(visual: VisualScriptGuiState) {
             RangeSliderRow(
                 label = "Hue",
                 value = FloatRangeValue(hsv.hue, 0f, 360f),
-                onChange = { visual.setInspectorColor(ColorMath.fromHsv(hsv.copy(hue = it.value))) },
+                onChange = { onChange(ColorMath.fromHsv(hsv.copy(hue = it.value))) },
             )
             RangeSliderRow(
                 label = "Saturation",
                 value = FloatRangeValue(hsv.saturation, 0f, 1f),
                 onChange = {
-                    visual.setInspectorColor(ColorMath.fromHsv(hsv.copy(saturation = it.value)))
+                    onChange(ColorMath.fromHsv(hsv.copy(saturation = it.value)))
                 },
             )
             RangeSliderRow(
                 label = "Value",
                 value = FloatRangeValue(hsv.value, 0f, 1f),
-                onChange = { visual.setInspectorColor(ColorMath.fromHsv(hsv.copy(value = it.value))) },
+                onChange = { onChange(ColorMath.fromHsv(hsv.copy(value = it.value))) },
             )
         }
         Spacer(Modifier.width(10.dp))
@@ -268,7 +268,7 @@ public fun ColorPicker(visual: VisualScriptGuiState) {
                 value = color.toHex(),
                 onCommit = { text ->
                     runCatching { ColorMath.fromHex(text) }
-                        .onSuccess { visual.setInspectorColor(it) }
+                        .onSuccess { onChange(it) }
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -284,6 +284,30 @@ public fun ColorPicker(visual: VisualScriptGuiState) {
             )
         }
     }
+}
+
+/** Legacy binding over the visual-script demo values. */
+@Composable
+public fun CurveEditor(
+    visual: VisualScriptGuiState,
+    modifier: Modifier = Modifier,
+) {
+    CurveEditor(visual.inspectorCurve, { visual.setCurve(it) }, modifier)
+}
+
+/** Legacy binding over the visual-script demo values. */
+@Composable
+public fun GradientEditor(
+    visual: VisualScriptGuiState,
+    modifier: Modifier = Modifier,
+) {
+    GradientEditor(visual.inspectorGradient, { visual.setGradient(it) }, modifier)
+}
+
+/** Legacy binding over the visual-script demo values. */
+@Composable
+public fun ColorPicker(visual: VisualScriptGuiState) {
+    ColorPicker(visual.inspectorColor, { visual.setInspectorColor(it) })
 }
 
 /** Label + draggable track + numeric field for a [FloatRangeValue]. */

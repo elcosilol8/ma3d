@@ -53,7 +53,7 @@ public fun EditorApp(
     host: EditorHost = NoOpEditorHost,
     modifier: Modifier = Modifier,
 ) {
-    EditorTheme {
+    EditorTheme(theme = state.theme()) {
         val palette = LocalEditorPalette.current
         var openMenu by remember { mutableStateOf<String?>(null) }
         val focusRequester = remember { FocusRequester() }
@@ -97,6 +97,9 @@ public fun EditorApp(
                 }
                 if (state.renameTarget != null) {
                     RenameOverlay(state)
+                }
+                if (state.commandPalette.isOpen) {
+                    CommandPaletteOverlay(state)
                 }
             }
             EditorDivider()
@@ -238,12 +241,13 @@ private fun PanelContent(
         EditorPanel.Timeline -> TimelinePanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.Material -> MaterialPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.Project -> ProjectPanel(state, Modifier.fillMaxSize(), showHeader)
-        EditorPanel.Profiler -> ProfilerPanel(state, Modifier.fillMaxSize(), showHeader)
-        EditorPanel.Assets -> AssetsPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.Profiler -> LiveProfilerPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.Assets -> AssetStudioPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.FrameProfiler -> FrameProfilerPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.VisualScript -> VisualScriptPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.History -> HistoryPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.DeepInspector -> DeepInspectorPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.Preferences -> PreferencesPanel(state, Modifier.fillMaxSize(), showHeader)
     }
 }
 
