@@ -1,0 +1,14 @@
+[package]
+name = "ma3d-codecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Ma3d native core: ma3d-codecs (ADR-0044)"
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
