@@ -96,13 +96,62 @@ internal object Help {
                     ),
             ),
             CommandHelp(
+                name = "export",
+                summary = "AOT export: Rotlang -> Rust -> native library (.so/.dll/.dylib)",
+                usage = "ma3d export [project-dir|file.rot] [--target host|linux|windows|macos]",
+                options = ExportCommand.specs,
+                details =
+                    listOf(
+                        "Generates a Rust crate from the entry script with the AOT",
+                        "backend (ADR-0013), compiles it with rustc into",
+                        "build/export/<target>/ (lib<name>.so, <name>.dll or",
+                        "lib<name>.dylib; --entry main makes a standalone binary),",
+                        "and writes the C header, EXPORT.md and export-report.json",
+                        "with hashes and the exact rustc command. Without rustc the",
+                        "crate is still generated and the command fails with E602",
+                        "plus install guidance; --emit-only generates without",
+                        "compiling (compile later with cargo, e.g. in CI). Cross",
+                        "targets need `rustup target add <triple>` first.",
+                        "`ma3d export --verify <dir>` re-hashes an export against",
+                        "its report (E604 on mismatch).",
+                    ),
+                examples =
+                    listOf(
+                        "ma3d export",
+                        "ma3d export my-game --target windows --profile release",
+                        "ma3d export scripts/main.rot --emit-only --output dist/aot",
+                    ),
+            ),
+            CommandHelp(
+                name = "lsp",
+                summary = "Rotlang language server over stdio (LSP for editors)",
+                usage = "ma3d lsp [--stdio] [--log-file <file>]",
+                options = LspCommand.specs,
+                details =
+                    listOf(
+                        "Speaks the Language Server Protocol on stdin/stdout:",
+                        "initialize, incremental didOpen/didChange/didClose with",
+                        "publishDiagnostics, completion, hover, definition,",
+                        "references, rename, formatting, document symbols,",
+                        "signature help, semantic tokens, folding, inlay hints",
+                        "and pull diagnostics. Point any LSP client at",
+                        "`ma3d lsp` for .rot files. Logs go to stderr (or",
+                        "--log-file), never stdout; everything is local, zero",
+                        "telemetry (ADR-0027). Also available as `ma3d rot lsp`.",
+                        "`--print-client-config vscode|neovim|helix|jetbrains`",
+                        "prints ready-to-paste editor configuration.",
+                    ),
+                examples = listOf("ma3d lsp", "ma3d lsp --log-file build/lsp.log"),
+            ),
+            CommandHelp(
                 name = "doctor",
                 summary = "check the environment: JDK, project, Android SDK, disk",
                 usage = "ma3d doctor [project-dir]",
                 options = emptyList(),
                 details =
                     listOf(
-                        "Reports [ok]/[warn]/[fail]/[info] per check. Fails (exit 1) only",
+                        "Reports [ok]/[warn]/[fail]/[info] per check, including rustc",
+                        "for `ma3d export` (a warning when missing). Fails (exit 1) only",
                         "on problems that block the toolchain; a missing Android SDK is a",
                         "warning because it only affects the android-app runtime build.",
                     ),
