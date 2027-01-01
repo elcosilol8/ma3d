@@ -772,7 +772,10 @@ public class Wave7NativeTest {
                                 nonBlack++
                             }
                         }
-                        assertTrue(nonBlack > width * height / 2, "composite mostly black")
+                        assertTrue(
+                            nonBlack > width * height / 2,
+                            "composite mostly black: $nonBlack/${width * height} non-black",
+                        )
                     }
                 } finally {
                     output.close()

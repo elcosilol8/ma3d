@@ -456,6 +456,30 @@ public object PostCompositeGraphics {
         return buffer.array()
     }
 
+    /** Clip = pos * scale - 1, pos in {0, 2}^2: overshoots to 3. */
+    public const val FULLSCREEN_CLIP_SCALE: Float = 2f
+
+    /**
+     * CPU mirror of [vertex]: (clip, uv) for gl_VertexIndex 0..2.
+     * The triangle must overshoot the viewport — clip corners
+     * (-1, -1), (3, -1), (-1, 3) — so the viewport is fully
+     * covered and uv interpolates over [0, 1] across it (vertex uv
+     * reaches 2 at the overshoot corners). Clip = pos - 1 instead
+     * would cover only the top-left half of the target: exactly
+     * 2016 of 4096 pixel centers at 64x64 under Vulkan's top-left
+     * fill rule (the diagonal is a bottom-right edge), which is
+     * what the lavapipe native test caught.
+     */
+    public fun fullscreenVertex(index: Int): Pair<Vec2, Vec2> {
+        require(index in 0..2) { "fullscreen triangle index $index out of range" }
+        val posX = ((index shl 1) and 2).toFloat()
+        val posY = (index and 2).toFloat()
+        val clip =
+            Vec2(posX * FULLSCREEN_CLIP_SCALE - 1f, posY * FULLSCREEN_CLIP_SCALE - 1f)
+        // Vulkan clip y is down: uv (0, 0) at the top-left corner.
+        return clip to Vec2(posX, posY)
+    }
+
     /** Fullscreen triangle from gl_VertexIndex; uv in [0, 1] top-left. */
     public fun vertex(apiVersion: VulkanVersion = VulkanVersion(1, 0, 0)): IntArray {
         val module = SpirvAssembler(VulkanShaderLayout.spirvVersionWord(apiVersion))
@@ -485,8 +509,20 @@ public object PostCompositeGraphics {
         val posYInt = function.binary(SpirvOp.BITWISE_AND, intType, index, module.constantInt(2))
         val posX = function.result(SpirvOp.CONVERT_S_TO_F, floatType, posXInt)
         val posY = function.result(SpirvOp.CONVERT_S_TO_F, floatType, posYInt)
-        val clipX = function.fSub(floatType, posX, module.constantFloat(1f))
-        val clipY = function.fSub(floatType, posY, module.constantFloat(1f))
+        // Overshoot: clip = pos * 2 - 1 in {-1, 3} (see
+        // fullscreenVertex); pos - 1 would cover half the target.
+        val clipX =
+            function.fSub(
+                floatType,
+                function.fMul(floatType, posX, module.constantFloat(FULLSCREEN_CLIP_SCALE)),
+                module.constantFloat(1f),
+            )
+        val clipY =
+            function.fSub(
+                floatType,
+                function.fMul(floatType, posY, module.constantFloat(FULLSCREEN_CLIP_SCALE)),
+                module.constantFloat(1f),
+            )
         function.store(
             glPosition,
             function.construct(
@@ -494,17 +530,9 @@ public object PostCompositeGraphics {
                 listOf(clipX, clipY, module.constantFloat(0f), module.constantFloat(1f)),
             ),
         )
-        // Vulkan clip y is down: uv v = posY / 2 gives 0 at the top.
-        function.store(
-            uvOut,
-            function.construct(
-                vec2Type,
-                listOf(
-                    function.fMul(floatType, posX, module.constantFloat(0.5f)),
-                    function.fMul(floatType, posY, module.constantFloat(0.5f)),
-                ),
-            ),
-        )
+        // uv = pos: interpolates over [0, 1] across the viewport,
+        // (0, 0) top-left (Vulkan clip y is down).
+        function.store(uvOut, function.construct(vec2Type, listOf(posX, posY)))
         function.returnVoid()
         function.finish()
         return module.build()

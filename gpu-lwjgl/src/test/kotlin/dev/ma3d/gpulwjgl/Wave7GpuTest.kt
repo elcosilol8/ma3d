@@ -75,6 +75,45 @@ public class Wave7GpuTest {
     }
 
     @Test
+    public fun compositeFullscreenTriangleCoversViewport() {
+        // Regression: clip = pos - 1 covered only the top-left half
+        // (2016/4096 pixel centers at 64x64 on lavapipe). The
+        // triangle must overshoot so every viewport corner is
+        // inside it and uv spans [0, 1] across the viewport.
+        val vertices = (0..2).map { PostCompositeGraphics.fullscreenVertex(it) }
+        assertEquals(
+            listOf(Vec2(-1f, -1f), Vec2(3f, -1f), Vec2(-1f, 3f)),
+            vertices.map { it.first },
+        )
+        assertEquals(
+            listOf(Vec2(0f, 0f), Vec2(2f, 0f), Vec2(0f, 2f)),
+            vertices.map { it.second },
+        )
+        // Barycentric uv at the viewport corners (clip y down):
+        // top-left (0,0), top-right (1,0), bottom-left (0,1),
+        // bottom-right (1,1) — the last is the centroid-weighted
+        // midpoint of the overshoot edge, inside the triangle.
+        fun uvAt(
+            clipX: Float,
+            clipY: Float,
+        ): Vec2 {
+            // Solve clip = a*v0 + b*v1 + c*v2, a + b + c = 1.
+            val b = (clipX + 1f) / 4f
+            val c = (clipY + 1f) / 4f
+            val a = 1f - b - c
+            assertTrue(a >= 0f && b >= 0f && c >= 0f, "corner ($clipX,$clipY) outside triangle")
+            return Vec2(
+                a * vertices[0].second.x + b * vertices[1].second.x + c * vertices[2].second.x,
+                a * vertices[0].second.y + b * vertices[1].second.y + c * vertices[2].second.y,
+            )
+        }
+        assertEquals(Vec2(0f, 0f), uvAt(-1f, -1f))
+        assertEquals(Vec2(1f, 0f), uvAt(1f, -1f))
+        assertEquals(Vec2(0f, 1f), uvAt(-1f, 1f))
+        assertEquals(Vec2(1f, 1f), uvAt(1f, 1f))
+    }
+
+    @Test
     public fun dispatchMathCoversExtents() {
         assertEquals(1, ComputeDispatch.groups1d(1, 64))
         assertEquals(1, ComputeDispatch.groups1d(64, 64))
