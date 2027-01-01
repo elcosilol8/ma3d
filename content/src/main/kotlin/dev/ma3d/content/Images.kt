@@ -1004,48 +1004,80 @@ public object ImageOps {
         val out = texture.rgba.copyOf()
         for (y in 0 until texture.height) {
             for (x in 0 until texture.width) {
-                val pixelIndex = y * texture.width + x
-                val r = work[pixelIndex * 3]
-                val g = work[pixelIndex * 3 + 1]
-                val b = work[pixelIndex * 3 + 2]
-                var best = palette[0]
-                var bestDistance = Float.MAX_VALUE
-                for (color in palette) {
-                    val dr = r - color[0]
-                    val dg = g - color[1]
-                    val db = b - color[2]
-                    val distance = dr * dr + dg * dg + db * db
-                    if (distance < bestDistance) {
-                        bestDistance = distance
-                        best = color
-                    }
-                }
-                out[pixelIndex * 4] = best[0].toByte()
-                out[pixelIndex * 4 + 1] = best[1].toByte()
-                out[pixelIndex * 4 + 2] = best[2].toByte()
-                if (dither) {
-                    val errors = floatArrayOf(r - best[0], g - best[1], b - best[2])
-                    val distribution =
-                        listOf(
-                            Triple(1, 0, 7f / 16f),
-                            Triple(-1, 1, 3f / 16f),
-                            Triple(0, 1, 5f / 16f),
-                            Triple(1, 1, 1f / 16f),
-                        )
-                    for ((dx, dy, factor) in distribution) {
-                        val nx = x + dx
-                        val ny = y + dy
-                        if (nx in 0 until texture.width && ny < texture.height) {
-                            val neighbor = ny * texture.width + nx
-                            for (channel in 0 until 3) {
-                                work[neighbor * 3 + channel] += errors[channel] * factor
-                            }
-                        }
-                    }
-                }
+                applyPalettePixel(texture, palette, dither, work, out, x, y)
             }
         }
         return TextureData(texture.width, texture.height, out)
+    }
+
+    private fun applyPalettePixel(
+        texture: TextureData,
+        palette: List<IntArray>,
+        dither: Boolean,
+        work: FloatArray,
+        out: ByteArray,
+        x: Int,
+        y: Int,
+    ) {
+        val pixelIndex = y * texture.width + x
+        val r = work[pixelIndex * 3]
+        val g = work[pixelIndex * 3 + 1]
+        val b = work[pixelIndex * 3 + 2]
+        val best = nearestPaletteColor(palette, r, g, b)
+        out[pixelIndex * 4] = best[0].toByte()
+        out[pixelIndex * 4 + 1] = best[1].toByte()
+        out[pixelIndex * 4 + 2] = best[2].toByte()
+        if (dither) {
+            diffusePaletteError(texture, work, x, y, floatArrayOf(r - best[0], g - best[1], b - best[2]))
+        }
+    }
+
+    private fun nearestPaletteColor(
+        palette: List<IntArray>,
+        r: Float,
+        g: Float,
+        b: Float,
+    ): IntArray {
+        var best = palette[0]
+        var bestDistance = Float.MAX_VALUE
+        for (color in palette) {
+            val dr = r - color[0]
+            val dg = g - color[1]
+            val db = b - color[2]
+            val distance = dr * dr + dg * dg + db * db
+            if (distance < bestDistance) {
+                bestDistance = distance
+                best = color
+            }
+        }
+        return best
+    }
+
+    /** Floyd-Steinberg error diffusion to the not-yet-visited neighbours. */
+    private fun diffusePaletteError(
+        texture: TextureData,
+        work: FloatArray,
+        x: Int,
+        y: Int,
+        errors: FloatArray,
+    ) {
+        val distribution =
+            listOf(
+                Triple(1, 0, 7f / 16f),
+                Triple(-1, 1, 3f / 16f),
+                Triple(0, 1, 5f / 16f),
+                Triple(1, 1, 1f / 16f),
+            )
+        for ((dx, dy, factor) in distribution) {
+            val nx = x + dx
+            val ny = y + dy
+            if (nx in 0 until texture.width && ny < texture.height) {
+                val neighbor = ny * texture.width + nx
+                for (channel in 0 until 3) {
+                    work[neighbor * 3 + channel] += errors[channel] * factor
+                }
+            }
+        }
     }
 
     /** Flood fill from a seed pixel with a color tolerance. Returns pixels changed. */
