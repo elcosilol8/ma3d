@@ -59,6 +59,7 @@ public object Doctor {
         checks += projectCheck(workingDir)
         checks += gradleWrapperCheck(workingDir)
         checks += androidSdkCheck(env)
+        checks += rustcCheck(env)
         checks += javaHomeCheck(env)
         checks += diskCheck(workingDir)
         return checks
@@ -208,6 +209,24 @@ public object Doctor {
                     "$sdk has no platform-tools/; install Android SDK Platform-Tools",
                 )
             else -> DoctorCheck("android-sdk", DoctorStatus.OK, sdk)
+        }
+    }
+
+    /**
+     * rustc is needed only for `ma3d export` (AOT); missing is a
+     * warning with the same guidance the export E602 diagnostic gives.
+     */
+    private fun rustcCheck(env: Map<String, String>): DoctorCheck {
+        val rustc = RustcLocator.locate(null, env)
+        return if (rustc != null) {
+            DoctorCheck("rustc", DoctorStatus.OK, "${rustc.path} (AOT export ready)")
+        } else {
+            DoctorCheck(
+                "rustc",
+                DoctorStatus.WARN,
+                "not found; only needed for `ma3d export` AOT " +
+                    "(install via rustup, or use `ma3d export --emit-only`)",
+            )
         }
     }
 
