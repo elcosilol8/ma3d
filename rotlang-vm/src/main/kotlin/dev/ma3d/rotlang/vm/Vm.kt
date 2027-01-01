@@ -204,23 +204,66 @@ public class RotVm(
         val stackSize: Int,
     )
 
-    /** Runs the module initializer. [preservedGlobals] keeps hot-reloaded state (see ScriptModule). */
+    /**
+     * Control-flow signal carrying a suspension request out of the
+     * interpreter loop. All interpreter state (frames, value stack,
+     * handlers) lives in [Execution] lists, so unwinding the Kotlin stack
+     * loses nothing: resuming pushes the wakeup value and re-enters the
+     * loop exactly after the suspension instruction.
+     */
+    private class SuspendSignal(
+        val request: SuspensionRequest,
+        val span: SourceSpan?,
+    ) : RuntimeException("suspended")
+
+    /** Outcome of one coroutine slice: finished, or suspended with a request. */
+    internal sealed interface ExecutionOutcome {
+        data class Completed(
+            val result: VmResult,
+        ) : ExecutionOutcome
+
+        data class Suspended(
+            val request: SuspensionRequest,
+            val span: SourceSpan?,
+        ) : ExecutionOutcome
+    }
+
+    internal fun newExecution(
+        module: CompiledModule,
+        globals: ScriptGlobals,
+        output: MutableList<String>,
+        scheduler: CoroutineScheduler?,
+        taskId: Long,
+    ): Execution = Execution(module, globals, output, emptySet(), scheduler, taskId)
+
+    /**
+     * Runs the module initializer. [preservedGlobals] keeps hot-reloaded
+     * state (see ScriptModule). With a [scheduler], top-level `launch`
+     * works in the initializer; the tasks run when the host advances it.
+     */
     public fun runInitializer(
         module: CompiledModule,
         globals: ScriptGlobals,
         output: MutableList<String>,
         preservedGlobals: Set<Int> = emptySet(),
+        scheduler: CoroutineScheduler? = null,
     ): VmResult =
-        Execution(module, globals, output, preservedGlobals)
+        Execution(module, globals, output, preservedGlobals, scheduler, 0)
             .runEntry(module.initializer, emptyList())
 
-    /** Calls a user function by name with already-marshalled host-boundary values. */
+    /**
+     * Calls a user function by name with already-marshalled host-boundary
+     * values. Suspend functions cannot be called this way (launch them
+     * through a [CoroutineScheduler]); with a [scheduler] a plain function
+     * may `launch`/`async` child coroutines that run on later advances.
+     */
     public fun call(
         module: CompiledModule,
         name: String,
         arguments: List<RotValue>,
         globals: ScriptGlobals,
         output: MutableList<String>,
+        scheduler: CoroutineScheduler? = null,
     ): VmResult {
         val function =
             module.function(name)
@@ -232,14 +275,27 @@ public class RotVm(
                 0,
             )
         }
-        return Execution(module, globals, output, emptySet()).runEntry(function, arguments)
+        if (function.isSuspend) {
+            return VmResult.Err(
+                VmError.TypeError(
+                    "'$name' is a suspend function; launch it through the coroutine " +
+                        "scheduler (ScriptModule.coroutines.launchFunction)",
+                ),
+                null,
+                0,
+            )
+        }
+        return Execution(module, globals, output, emptySet(), scheduler, 0)
+            .runEntry(function, arguments)
     }
 
-    private inner class Execution(
+    internal inner class Execution(
         private val module: CompiledModule,
         private val globals: ScriptGlobals,
         private val output: MutableList<String>,
         private val preservedGlobals: Set<Int>,
+        private val scheduler: CoroutineScheduler? = null,
+        private val taskId: Long = 0,
     ) {
         private val stack: MutableList<RotValue> = mutableListOf()
         private val frames: MutableList<Frame> = mutableListOf()
@@ -252,13 +308,100 @@ public class RotVm(
             entry: CompiledFunction,
             arguments: List<RotValue>,
         ): VmResult =
-            try {
-                frames += newFrame(entry, arguments, null)
-                val value = runUntil(0)
-                VmResult.Ok(value, executed)
-            } catch (failure: Failure) {
-                VmResult.Err(failure.error, failure.span, executed)
+            when (val outcome = startEntry(entry, arguments)) {
+                is ExecutionOutcome.Completed -> outcome.result
+                is ExecutionOutcome.Suspended ->
+                    VmResult.Err(
+                        VmError.TypeError(
+                            "Script suspended outside a coroutine; suspend functions " +
+                                "must run through the coroutine scheduler",
+                        ),
+                        outcome.span,
+                        executed,
+                    )
             }
+
+        private fun startEntry(
+            entry: CompiledFunction,
+            arguments: List<RotValue>,
+        ): ExecutionOutcome =
+            try {
+                executed = 0
+                frames += newFrame(entry, arguments, null)
+                ExecutionOutcome.Completed(VmResult.Ok(runUntil(0), executed))
+            } catch (signal: SuspendSignal) {
+                ExecutionOutcome.Suspended(signal.request, signal.span)
+            } catch (failure: Failure) {
+                ExecutionOutcome.Completed(
+                    VmResult.Err(failure.error, failure.span, executed),
+                )
+            }
+
+        /** Starts a coroutine whose entry is a named script function. */
+        fun startFunction(
+            name: String,
+            arguments: List<RotValue>,
+        ): ExecutionOutcome {
+            val function =
+                functionByName[name]
+                    ?: return ExecutionOutcome.Completed(
+                        VmResult.Err(VmError.UnknownFunction(name), null, 0),
+                    )
+            return startEntry(function, arguments)
+        }
+
+        /** Starts a coroutine whose entry is a closure value (`launch { }`). */
+        fun startClosure(closure: RotValue): ExecutionOutcome =
+            try {
+                executed = 0
+                val value = invokeValue(closure, emptyList(), ENTRY_SPAN)
+                ExecutionOutcome.Completed(VmResult.Ok(value, executed))
+            } catch (signal: SuspendSignal) {
+                ExecutionOutcome.Suspended(signal.request, signal.span)
+            } catch (failure: Failure) {
+                ExecutionOutcome.Completed(
+                    VmResult.Err(failure.error, failure.span, executed),
+                )
+            }
+
+        /** Resumes a suspended coroutine, delivering [value] at the suspension point. */
+        fun resume(value: RotValue): ExecutionOutcome =
+            try {
+                executed = 0
+                stack += value
+                ExecutionOutcome.Completed(VmResult.Ok(runUntil(0), executed))
+            } catch (signal: SuspendSignal) {
+                ExecutionOutcome.Suspended(signal.request, signal.span)
+            } catch (failure: Failure) {
+                ExecutionOutcome.Completed(
+                    VmResult.Err(failure.error, failure.span, executed),
+                )
+            }
+
+        /**
+         * Resumes a suspended coroutine by throwing [thrown] at the
+         * suspension point (cancellation, awaited failure, closed channel).
+         * A surrounding `try`/`catch` in the script observes it.
+         */
+        fun resumeThrowing(
+            thrown: RotValue,
+            span: SourceSpan?,
+        ): ExecutionOutcome {
+            executed = 0
+            val failure = Failure(VmError.Thrown(thrown), span, thrown = thrown)
+            if (!dispatch(failure, 0)) {
+                return ExecutionOutcome.Completed(
+                    VmResult.Err(failure.error, failure.span, executed),
+                )
+            }
+            return try {
+                ExecutionOutcome.Completed(VmResult.Ok(runUntil(0), executed))
+            } catch (signal: SuspendSignal) {
+                ExecutionOutcome.Suspended(signal.request, signal.span)
+            } catch (next: Failure) {
+                ExecutionOutcome.Completed(VmResult.Err(next.error, next.span, executed))
+            }
+        }
 
         private fun fail(
             error: VmError,
@@ -628,6 +771,177 @@ public class RotVm(
             }
         }
 
+        private fun isSuspendCallable(value: RotValue): Boolean {
+            val function = value as? RotValue.FunctionValue ?: return false
+            if (function.functionName == "@compose") {
+                return function.captures.any { isSuspendCallable(it) }
+            }
+            return functionByName[function.functionName]?.isSuspend == true
+        }
+
+        private fun requireScheduler(span: SourceSpan): CoroutineScheduler =
+            scheduler
+                ?: fail(
+                    VmError.TypeError(
+                        "Coroutine operation needs a scheduler; the host must run " +
+                            "this script through ScriptModule.coroutines and advance it per tick",
+                    ),
+                    span,
+                )
+
+        private fun intOperand(
+            value: RotValue,
+            what: String,
+            span: SourceSpan,
+        ): Long =
+            (value as? RotValue.IntValue)?.value
+                ?: fail(
+                    VmError.TypeError("$what expects Int, got ${value.typeName}"),
+                    span,
+                )
+
+        /** Executes one coroutine bytecode instruction (suspend/spawn/scheduler). */
+        @Suppress("LongMethod", "CyclomaticComplexMethod") // exhaustive coroutine opcode dispatch
+        private fun executeCoroutineInstruction(instr: Instr) {
+            val span = instr.span
+            when (instr.op) {
+                Op.SUSPEND -> {
+                    requireScheduler(span)
+                    if (taskId == 0L) {
+                        fail(
+                            VmError.TypeError(
+                                "Suspension point outside a coroutine; call this " +
+                                    "from a suspend function launched by the scheduler",
+                            ),
+                            span,
+                        )
+                    }
+                    val request =
+                        when (instr.operand) {
+                            0 ->
+                                SuspensionRequest.Delay(
+                                    intOperand(pop(span), "delayTicks", span),
+                                )
+                            1 -> SuspensionRequest.Yield
+                            2 ->
+                                SuspensionRequest.Await(
+                                    intOperand(pop(span), "await", span),
+                                    asResult = false,
+                                )
+                            3 ->
+                                SuspensionRequest.Await(
+                                    intOperand(pop(span), "awaitResult", span),
+                                    asResult = true,
+                                )
+                            4 -> {
+                                val list =
+                                    pop(span) as? RotValue.ListValue
+                                        ?: fail(
+                                            VmError.TypeError("joinAll expects a List<Int>"),
+                                            span,
+                                        )
+                                SuspensionRequest.JoinAll(
+                                    list.values.map { intOperand(it, "joinAll", span) },
+                                )
+                            }
+                            5 -> {
+                                val value = pop(span)
+                                val channel = intOperand(pop(span), "send", span)
+                                SuspensionRequest.Send(channel, value)
+                            }
+                            else ->
+                                SuspensionRequest.Receive(
+                                    intOperand(pop(span), "receive", span),
+                                )
+                        }
+                    throw SuspendSignal(request, span)
+                }
+                Op.SPAWN_COROUTINE -> {
+                    val active = requireScheduler(span)
+                    val closure = pop(span)
+                    val kind =
+                        when (instr.operand) {
+                            0 -> CoroutineKind.LAUNCH
+                            1 -> CoroutineKind.ASYNC
+                            else -> CoroutineKind.SUPERVISOR
+                        }
+                    push(
+                        RotValue.IntValue(active.spawnClosure(closure, taskId, kind)),
+                        span,
+                    )
+                }
+                Op.SPAWN_AWAIT -> {
+                    val active = requireScheduler(span)
+                    if (taskId == 0L) {
+                        fail(
+                            VmError.TypeError(
+                                "coroutineScope/withTimeout need a suspend context",
+                            ),
+                            span,
+                        )
+                    }
+                    val closure = pop(span)
+                    val deadline =
+                        if (instr.operand == 1) {
+                            intOperand(pop(span), "withTimeout", span)
+                        } else {
+                            null
+                        }
+                    val child =
+                        active.spawnClosure(closure, taskId, CoroutineKind.ASYNC)
+                    throw SuspendSignal(
+                        SuspensionRequest.Await(child, asResult = false, deadlineTicks = deadline),
+                        span,
+                    )
+                }
+                Op.SCHEDULER_CALL -> {
+                    val reply =
+                        when (instr.operand) {
+                            0 -> {
+                                val active = requireScheduler(span)
+                                SchedulerReply.Value(
+                                    RotValue.BoolValue(
+                                        active.cancelFromScript(
+                                            intOperand(pop(span), "cancelTask", span),
+                                        ),
+                                    ),
+                                )
+                            }
+                            1 -> SchedulerReply.Value(RotValue.IntValue(taskId))
+                            2 -> {
+                                val active = requireScheduler(span)
+                                SchedulerReply.Value(
+                                    RotValue.StringValue(
+                                        active.stateName(
+                                            intOperand(pop(span), "taskState", span),
+                                        ),
+                                    ),
+                                )
+                            }
+                            3 ->
+                                requireScheduler(span)
+                                    .newChannel(intOperand(pop(span), "channel", span))
+                            4 ->
+                                requireScheduler(span)
+                                    .closeChannel(intOperand(pop(span), "closeChannel", span))
+                            5 -> {
+                                val value = pop(span)
+                                val channel = intOperand(pop(span), "trySend", span)
+                                requireScheduler(span).trySend(channel, value)
+                            }
+                            else ->
+                                requireScheduler(span)
+                                    .tryReceive(intOperand(pop(span), "tryReceive", span))
+                        }
+                    when (reply) {
+                        is SchedulerReply.Value -> push(reply.value, span)
+                        is SchedulerReply.Error -> fail(VmError.TypeError(reply.message), span)
+                    }
+                }
+                else -> fail(VmError.TypeError("Not a coroutine instruction"), span)
+            }
+        }
+
         private fun executeBuiltinCall(
             builtin: Builtin,
             args: List<RotValue>,
@@ -645,6 +959,21 @@ public class RotVm(
                         )
                     }
                     fail(VmError.TypeError(failure.message ?: "Builtin failed"), span)
+                }
+            }
+
+            // A suspend callable cannot run inside a higher-order builtin:
+            // the builtin's Kotlin loop state would not survive suspension.
+            // The checker rejects this statically; this guards Any-typed code.
+            for (arg in args) {
+                if (isSuspendCallable(arg)) {
+                    fail(
+                        VmError.TypeError(
+                            "A suspend function cannot be passed to a higher-order " +
+                                "builtin; launch it and await the task instead",
+                        ),
+                        span,
+                    )
                 }
             }
 
@@ -1062,6 +1391,8 @@ public class RotVm(
                     val name = (function.constants[instr.operand] as RotValue.StringValue).value
                     push(fieldValue(pop(instr.span), name, instr.span), instr.span)
                 }
+                Op.SUSPEND, Op.SPAWN_COROUTINE, Op.SPAWN_AWAIT, Op.SCHEDULER_CALL ->
+                    executeCoroutineInstruction(instr)
             }
             return null
         }

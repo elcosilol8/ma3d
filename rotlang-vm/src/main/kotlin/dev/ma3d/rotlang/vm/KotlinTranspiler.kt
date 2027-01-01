@@ -135,7 +135,8 @@ public object KotlinTranspiler {
                 }
                 is TypeExpr.Union -> "Any?"
                 is TypeExpr.FunctionType ->
-                    "(${type.parameters.joinToString(", ") { kotlinType(it) }}) -> " +
+                    (if (type.suspend) "suspend " else "") +
+                        "(${type.parameters.joinToString(", ") { kotlinType(it) }}) -> " +
                         kotlinType(type.returnType)
                 is TypeExpr.Variable -> "Any?"
             }
@@ -146,7 +147,9 @@ public object KotlinTranspiler {
         ): String {
             val out = StringBuilder()
             val generator = containsYield(function.body)
-            out.append(indent(level)).append("public fun ").append(name(function.name))
+            out.append(indent(level)).append("public ")
+            if (function.suspend) out.append("suspend ")
+            out.append("fun ").append(name(function.name))
             out.append("(")
             out.append(
                 function.parameters.joinToString(", ") { parameter ->

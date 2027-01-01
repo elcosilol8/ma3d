@@ -210,5 +210,120 @@ internal object AotPrograms {
                 print(scaled)
                 print(map([1, 2]) { it * factor })
                 """.trimIndent(),
+            "generators" to
+                """
+                fun squares(n: Int) {
+                    for (i in 1..n) {
+                        yield i * i
+                    }
+                }
+                print(squares(5))
+                fun evens(limit: Int) {
+                    var i = 0
+                    while (true) {
+                        if (i > limit) { return }
+                        yield i
+                        i += 2
+                    }
+                }
+                print(evens(10))
+                fun withTry() {
+                    try {
+                        yield 1
+                        throw "stop"
+                    } catch (e) {
+                        yield 2
+                    }
+                    yield 3
+                }
+                print(withTry())
+                val gen = { yield 7; yield 8 }
+                print(gen(0))
+                print(sum(squares(4)))
+                """.trimIndent(),
+            "json-roundtrip" to
+                """
+                val doc = jsonParse("{\"name\": \"Ada\", \"hp\": 30, \"tags\": [\"a\", \"b\"], \"pos\": {\"x\": 1.5, \"y\": -2}, \"alive\": true, \"pet\": null}")
+                print(doc.name)
+                print(doc.hp + 1)
+                print(doc.tags)
+                print(doc.pos.x + doc.pos.y)
+                print(doc.alive)
+                print(doc.pet)
+                print(jsonStringify(doc))
+                print(jsonStringify([1, 2.5, "x\ny", true, null, {k: [3]}]))
+                print(jsonParse("[1, 2.0, 1e3, -0.5]"))
+                print(jsonParse("\"\\u0041\\u00e9\""))
+                try {
+                    jsonParse("{bad}")
+                    print("no error")
+                } catch (e) {
+                    print(e.kind)
+                }
+                try {
+                    jsonStringify({f: len})
+                    print("no error")
+                } catch (e) {
+                    print(e.kind)
+                }
+                """.trimIndent(),
+            "regex-builtins" to
+                """
+                print(regexMatch("[0-9]+", "12345"))
+                print(regexMatch("[0-9]+", "12a45"))
+                print(regexFind("[0-9]+", "abc123def456"))
+                print(regexFind("z+", "abc"))
+                print(regexReplace("[0-9]+", "a1b22c333", "#"))
+                print(regexReplace("(\\w+)@(\\w+)", "user@host", "$2.$1"))
+                print(regexReplace("(?<word>[a-z]+)", "hi there", "[$" + "word]"))
+                print(regexMatch("a{2,3}b?", "aab"))
+                print(regexMatch("(ab|cd)+", "abcdab"))
+                print(regexFind("\\b\\w{3}\\b", "a bb ccc dddd"))
+                print(regexReplace("\\s+", "a  b\tc", "-"))
+                print(regexMatch("[^0-9]*", "abc"))
+                print(regexFind("a+?", "aaa"))
+                try {
+                    regexMatch("(", "x")
+                    print("no error")
+                } catch (e) {
+                    print(e.kind)
+                }
+                """.trimIndent(),
+            "data-sealed-enum" to
+                """
+                data class Player(val name: String, var hp: Int)
+                sealed class Shape {
+                    data class Circle(val radius: Float) : Shape
+                    data class Rect(val w: Float, val h: Float) : Shape
+                    object Empty : Shape
+                }
+                enum class Dir { NORTH, SOUTH, EAST, WEST }
+                fun area(shape: Shape): Float {
+                    return when (shape) {
+                        is Circle -> 3.0 * shape.radius * shape.radius
+                        is Rect -> shape.w * shape.h
+                        is Empty -> 0.0
+                    }
+                }
+                val hero = Player("Ada", 30)
+                print(hero.name)
+                print(hero.hp)
+                print(area(Circle(2.0)))
+                print(area(Rect(3.0, 4.0)))
+                print(area(Empty))
+                print(Dir.NORTH)
+                print(Dir.SOUTH.ordinal)
+                """.trimIndent(),
+            "generics-and-extensions" to
+                """
+                fun <T> identityOf(value: T): T { return value }
+                fun <T> firstOf(items: List<T>): T { return items[0] }
+                print(identityOf(42))
+                print(identityOf("rot"))
+                print(firstOf([10, 20, 30]))
+                print(firstOf(["a", "b"]))
+                fun Int.doubled(): Int { return this * 2 }
+                print(21.doubled())
+                """.trimIndent(),
         )
 }

@@ -196,6 +196,7 @@ public class ScriptModule(
     private val vm: RotVm = RotVm(host, limits)
     private var module: CompiledModule? = null
     private var globals: ScriptGlobals? = null
+    private var scheduler: CoroutineScheduler? = null
     private var hash: String? = null
     private var file: Path? = null
     private var fileStamp: String? = null
@@ -214,6 +215,21 @@ public class ScriptModule(
 
     /** The currently running compiled module, for tooling/disassembly. */
     public fun compiledModule(): CompiledModule? = module
+
+    /**
+     * The deterministic coroutine scheduler bound to the loaded module, or
+     * null before load. The host advances it once per tick:
+     * `module.coroutines?.advance()` after calling the script tick function.
+     * Hot reload cancels every task and binds a fresh scheduler, so
+     * coroutines never observe a half-swapped module.
+     */
+    public val coroutines: CoroutineScheduler?
+        get() = scheduler
+
+    /** Advances coroutine time by [ticks] ticks; no-op report before load. */
+    public fun advanceCoroutines(ticks: Long = 1): SchedulerReport =
+        scheduler?.advance(ticks)
+            ?: SchedulerReport(0, 0, 0, 0, 0, 0, budgetExceeded = false)
 
     public fun functionNames(): List<String> = module?.functions?.map { it.name } ?: emptyList()
 
@@ -312,7 +328,7 @@ public class ScriptModule(
             module
                 ?: return VmResult.Err(VmError.NotLoaded("No script is loaded"), null, 0)
         val store = globals ?: return VmResult.Err(VmError.NotLoaded("No script is loaded"), null, 0)
-        return vm.call(current, name, arguments, store, outputLines)
+        return vm.call(current, name, arguments, store, outputLines, scheduler)
     }
 
     private fun install(
@@ -351,11 +367,27 @@ public class ScriptModule(
                 }
             }
         }
-        val result = vm.runInitializer(compiled, newGlobals, outputLines, preservedIndices)
+        // The scheduler exists before the initializer runs so top-level
+        // `launch { ... }` works; on failure it is discarded with the
+        // half-initialized module and the previous scheduler keeps running.
+        val newScheduler = CoroutineScheduler(vm, compiled, newGlobals, outputLines)
+        val result =
+            vm.runInitializer(compiled, newGlobals, outputLines, preservedIndices, newScheduler)
         return when (result) {
             is VmResult.Ok -> {
+                // Cancel old tasks and deliver cancellation so their
+                // cleanup runs before the swap; bounded rounds in case
+                // cleanup launches new work on the old scheduler.
+                scheduler?.let { old ->
+                    repeat(10) {
+                        if (old.activeCount() == 0) return@repeat
+                        old.cancelAll("hot reload")
+                        old.runReady()
+                    }
+                }
                 module = compiled
                 globals = newGlobals
+                scheduler = newScheduler
                 hash = Rotlang.sourceHash(source)
                 LoadResult.Ok(preservedNames)
             }

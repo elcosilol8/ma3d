@@ -83,9 +83,9 @@ class AotCodegenTest {
         val cases =
             listOf(
                 "import \"other\"\nprint(1)" to "import",
-                "fun gen() { yield 1 }\nprint(gen())" to "yield",
-                "print(jsonParse(\"{}\"))" to "jsonParse",
-                "print(regexMatch(\"a\", \"a\"))" to "regexMatch",
+                "suspend fun work() { delayTicks(1) }" to "suspend",
+                "fun main() { launch { delayTicks(1) } }" to "launch",
+                "val job = suspend { delayTicks(1) }" to "suspend",
                 "print(hostCall(1))" to "hostCall",
             )
         for ((source, needle) in cases) {
@@ -109,11 +109,14 @@ class AotCodegenTest {
         assertTrue(output.rustSource.contains("\\n"), "escaped newline in Rust literal")
     }
 
-    @Test fun `supported builtins exclude json and regex`() {
+    @Test fun `supported builtins include json and regex`() {
         assertTrue("map" in RotlangAot.supportedBuiltins)
         assertTrue("print" in RotlangAot.supportedBuiltins)
-        assertTrue("jsonParse" !in RotlangAot.supportedBuiltins)
-        assertTrue("regexMatch" !in RotlangAot.supportedBuiltins)
+        assertTrue("jsonParse" in RotlangAot.supportedBuiltins)
+        assertTrue("jsonStringify" in RotlangAot.supportedBuiltins)
+        assertTrue("regexMatch" in RotlangAot.supportedBuiltins)
+        assertTrue("regexFind" in RotlangAot.supportedBuiltins)
+        assertTrue("regexReplace" in RotlangAot.supportedBuiltins)
         assertTrue(RotlangAot.supportedBuiltins.size >= 100)
     }
 

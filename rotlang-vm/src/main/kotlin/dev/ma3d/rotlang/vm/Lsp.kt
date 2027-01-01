@@ -541,6 +541,15 @@ public class RotlangLanguageServer(
                     )
             }
         }
+        for (intrinsic in SuspendIntrinsics.ALL) {
+            items +=
+                LspCompletionItem(
+                    intrinsic.name,
+                    LspKinds.FUNCTION_COMPLETION,
+                    intrinsic.signature,
+                    intrinsic.summary,
+                )
+        }
         for (signature in Builtins.signatures) {
             items +=
                 LspCompletionItem(
@@ -1197,6 +1206,7 @@ public class RotlangLanguageServer(
                 "when",
                 "yield",
                 "is",
+                "suspend",
             )
         val SNIPPETS: List<LspCompletionItem> =
             listOf(
@@ -1205,6 +1215,18 @@ public class RotlangLanguageServer(
                     LspKinds.SNIPPET_COMPLETION,
                     "function",
                     insertText = "fun name() {\n    \n}",
+                ),
+                LspCompletionItem(
+                    "suspend fun",
+                    LspKinds.SNIPPET_COMPLETION,
+                    "suspend function",
+                    insertText = "suspend fun name() {\n    delayTicks(1)\n}",
+                ),
+                LspCompletionItem(
+                    "launch",
+                    LspKinds.SNIPPET_COMPLETION,
+                    "launch coroutine",
+                    insertText = "launch {\n    delayTicks(1)\n}",
                 ),
                 LspCompletionItem(
                     "data class",

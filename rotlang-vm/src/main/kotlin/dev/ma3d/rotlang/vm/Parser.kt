@@ -102,6 +102,10 @@ public class Parser(
     ) {
         when {
             check(TokenKind.FN) -> functions += parseFunction(exported = exported)
+            isIdent("suspend") && peekAt(1).kind == TokenKind.FN -> {
+                advance()
+                functions += parseFunction(exported = exported, suspend = true)
+            }
             isIdent("infix") && peekAt(1).kind == TokenKind.FN -> {
                 advance()
                 functions += parseFunction(exported = exported, infix = true)
@@ -153,7 +157,8 @@ public class Parser(
      * Token pre-scan for hoisted declaration names: extensions, infix and
      * operator functions, and type names. Contextual keywords (`data`,
      * `sealed`, `enum`, `object`, `scene`, `archetype`, `infix`, `operator`,
-     * `by`, `companion`) stay plain identifiers everywhere else, so existing
+     * `suspend`, `by`, `companion`) stay plain identifiers everywhere else,
+     * so existing
      * scripts using them as variable names keep working.
      */
     @Suppress("CyclomaticComplexMethod") // exhaustive syntax dispatch
@@ -303,6 +308,14 @@ public class Parser(
 
     @Suppress("CyclomaticComplexMethod") // exhaustive syntax dispatch
     private fun parsePrimaryType(): TypeExpr {
+        if (isIdent("suspend") &&
+            (peekAt(1).kind == TokenKind.LPAREN || peekAt(1).kind == TokenKind.IDENT)
+        ) {
+            advance() // suspend
+            val inner = parsePrimaryType()
+            if (inner is TypeExpr.FunctionType) return inner.copy(suspend = true)
+            fail("Only a function type can be 'suspend', as in 'suspend (Int) -> Unit'")
+        }
         if (check(TokenKind.LPAREN)) {
             advance()
             val params = mutableListOf<TypeExpr>()
@@ -424,6 +437,7 @@ public class Parser(
         exported: Boolean,
         infix: Boolean = false,
         operator: Boolean = false,
+        suspend: Boolean = false,
     ): FunctionDecl {
         val fnToken = advance() // fun (legacy fn)
         val leadingTypeParameters =
@@ -482,6 +496,7 @@ public class Parser(
             receiverType = receiverType?.render(),
             infix = infix,
             operator = operator,
+            suspend = suspend,
         )
     }
 
@@ -505,11 +520,16 @@ public class Parser(
             if (check(TokenKind.EOF)) fail("Expected '}' to close the block but found end of input")
             skipSemicolons()
             if (check(TokenKind.RBRACE)) break
-            if (check(TokenKind.FN) && peekAt(1).kind == TokenKind.IDENT) {
+            val localSuspend =
+                isIdent("suspend") &&
+                    peekAt(1).kind == TokenKind.FN &&
+                    peekAt(2).kind == TokenKind.IDENT
+            if ((check(TokenKind.FN) && peekAt(1).kind == TokenKind.IDENT) || localSuspend) {
                 // Local function: desugars to a val holding a lambda. It can
                 // capture enclosing locals by value; direct self-recursion
                 // needs a top-level fun (the name is not bound yet inside).
-                val local = parseFunction(exported = false)
+                if (localSuspend) advance() // suspend
+                val local = parseFunction(exported = false, suspend = localSuspend)
                 statements +=
                     Stmt.Declare(
                         local.name,
@@ -521,6 +541,7 @@ public class Parser(
                             local.body,
                             local.span,
                             local.richReturnType,
+                            suspend = local.suspend,
                         ),
                         local.span,
                     )
@@ -1681,7 +1702,7 @@ public class Parser(
         }
     }
 
-    private fun parseLambda(): Expr.Lambda {
+    private fun parseLambda(suspend: Boolean = false): Expr.Lambda {
         val token = advance() // fn
         val parameters = parseParameters()
         val richReturn = if (match(TokenKind.ARROW)) parseType() else null
@@ -1691,7 +1712,14 @@ public class Parser(
             } else {
                 parseBlock()
             }
-        return Expr.Lambda(parameters, richReturn?.erased(), body, token.span, richReturn)
+        return Expr.Lambda(
+            parameters,
+            richReturn?.erased(),
+            body,
+            token.span,
+            richReturn,
+            suspend = suspend,
+        )
     }
 
     /**
@@ -1750,7 +1778,7 @@ public class Parser(
      * `configure(id) { setSprite(it, "bat") }` over an entity id.
      * The last expression statement is the lambda's value.
      */
-    private fun parseBraceLambda(): Expr.Lambda {
+    private fun parseBraceLambda(suspend: Boolean = false): Expr.Lambda {
         // `{ hp: 30, sprite: "bat" }` in lambda position returns the map:
         // the DSL-scope shape. (In expression position it is a map literal.)
         if (looksLikeMapLiteral() && peekAt(1).kind != TokenKind.RBRACE) {
@@ -1762,6 +1790,7 @@ public class Parser(
                 listOf(Stmt.Return(map, token.span)),
                 token.span,
                 null,
+                suspend = suspend,
             )
         }
         val token = advance() // {
@@ -1802,7 +1831,7 @@ public class Parser(
         if (last is Stmt.Expression) {
             body[body.size - 1] = Stmt.Return(last.expr, last.span)
         }
-        return Expr.Lambda(parameters, null, body, token.span, null)
+        return Expr.Lambda(parameters, null, body, token.span, null, suspend = suspend)
     }
 
     /** Speculative check for `params ->` at the current position (after `{`). */
@@ -1903,8 +1932,19 @@ public class Parser(
                 Expr.Literal(RotValue.NullValue, token.span)
             }
             TokenKind.IDENT -> {
-                advance()
-                Expr.Variable(token.lexeme, token.span)
+                if (token.lexeme == "suspend" &&
+                    (peekAt(1).kind == TokenKind.LBRACE || peekAt(1).kind == TokenKind.FN)
+                ) {
+                    advance() // suspend
+                    if (check(TokenKind.FN)) {
+                        parseLambda(suspend = true)
+                    } else {
+                        parseBraceLambda(suspend = true)
+                    }
+                } else {
+                    advance()
+                    Expr.Variable(token.lexeme, token.span)
+                }
             }
             TokenKind.FN -> parseLambda()
             TokenKind.MATCH -> parseMatchExpression()
@@ -2187,8 +2227,10 @@ public class Parser(
             skipSemicolons()
             if (check(TokenKind.RBRACE)) break
             when {
-                check(TokenKind.FN) -> {
-                    val method = parseFunction(exported = false)
+                check(TokenKind.FN) || (isIdent("suspend") && peekAt(1).kind == TokenKind.FN) -> {
+                    val methodSuspend = isIdent("suspend")
+                    if (methodSuspend) advance()
+                    val method = parseFunction(exported = false, suspend = methodSuspend)
                     methods += method
                     methodNames += method.name
                     functions +=
@@ -2206,8 +2248,10 @@ public class Parser(
                     while (!check(TokenKind.RBRACE)) {
                         skipSemicolons()
                         if (check(TokenKind.RBRACE)) break
+                        val companionSuspend = isIdent("suspend") && peekAt(1).kind == TokenKind.FN
+                        if (companionSuspend) advance()
                         if (!check(TokenKind.FN)) fail("Only 'fun' declarations go in a companion object")
-                        val companion = parseFunction(exported = false)
+                        val companion = parseFunction(exported = false, suspend = companionSuspend)
                         companionMethods += companion
                         companionFunctions.getOrPut(typeName) { mutableSetOf() } += companion.name
                         functions +=
@@ -2355,7 +2399,7 @@ public class Parser(
      * as `Kind.BAT`; `Kind.values()` / `Kind.valueOf("BAT")` / `Kind.entries`
      * are generated. `when` over an enum is exhaustiveness-checked.
      */
-    @Suppress("CyclomaticComplexMethod") // exhaustive syntax dispatch
+    @Suppress("CyclomaticComplexMethod", "LongMethod") // exhaustive syntax dispatch
     private fun parseEnum(
         functions: MutableList<FunctionDecl>,
         body: MutableList<Stmt>,
@@ -2370,9 +2414,19 @@ public class Parser(
         expect(TokenKind.LBRACE, "'{' to start enum entries")
         val entryNames = mutableListOf<String>()
         val entryArgExprs = mutableListOf<List<Expr>>()
-        while (!check(TokenKind.RBRACE) && !check(TokenKind.FN) && !isIdent("companion")) {
+        while (!check(TokenKind.RBRACE) &&
+            !check(TokenKind.FN) &&
+            !isIdent("companion") &&
+            !(isIdent("suspend") && peekAt(1).kind == TokenKind.FN)
+        ) {
             skipSemicolons()
-            if (check(TokenKind.RBRACE) || check(TokenKind.FN) || isIdent("companion")) break
+            if (check(TokenKind.RBRACE) ||
+                check(TokenKind.FN) ||
+                isIdent("companion") ||
+                (isIdent("suspend") && peekAt(1).kind == TokenKind.FN)
+            ) {
+                break
+            }
             val entry = expect(TokenKind.IDENT, "an enum entry name")
             entryNames += entry.lexeme
             val args = mutableListOf<Expr>()
@@ -2401,8 +2455,11 @@ public class Parser(
                 skipSemicolons()
                 if (check(TokenKind.RBRACE)) break
                 when {
-                    check(TokenKind.FN) -> {
-                        val method = parseFunction(exported = false)
+                    check(TokenKind.FN) ||
+                        (isIdent("suspend") && peekAt(1).kind == TokenKind.FN) -> {
+                        val methodSuspend = isIdent("suspend")
+                        if (methodSuspend) advance()
+                        val method = parseFunction(exported = false, suspend = methodSuspend)
                         methods += method
                         methodNames += method.name
                         functions += methodFunction(name, method, fields)
@@ -2414,10 +2471,14 @@ public class Parser(
                         while (!check(TokenKind.RBRACE)) {
                             skipSemicolons()
                             if (check(TokenKind.RBRACE)) break
+                            val companionSuspend =
+                                isIdent("suspend") && peekAt(1).kind == TokenKind.FN
+                            if (companionSuspend) advance()
                             if (!check(TokenKind.FN)) {
                                 fail("Only 'fun' declarations go in a companion object")
                             }
-                            val companion = parseFunction(exported = false)
+                            val companion =
+                                parseFunction(exported = false, suspend = companionSuspend)
                             companionMethods += companion
                             companionFunctions.getOrPut(name) { mutableSetOf() } += companion.name
                             functions +=
