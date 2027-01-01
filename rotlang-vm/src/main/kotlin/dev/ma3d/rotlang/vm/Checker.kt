@@ -348,74 +348,87 @@ internal class Checker(
             if (typeParameters.size != function.typeParameters.size) {
                 error("Duplicate type parameter in function '${function.name}'", function.span)
             }
-            val seen = mutableSetOf<String>()
-            for (parameter in function.parameters) {
-                if (!seen.add(parameter.name)) {
+            validateFunctionParameters(function, typeParameters)
+            function.richReturnType?.let { validateType(it, function.span, typeParameters) }
+            val generator = containsYield(function.body)
+            functionSignatures[function.name] = validateAndBuildFunctionSignature(function, generator)
+        }
+    }
+
+    private fun validateFunctionParameters(
+        function: FunctionDecl,
+        typeParameters: Set<String>,
+    ) {
+        val seen = mutableSetOf<String>()
+        for (parameter in function.parameters) {
+            if (!seen.add(parameter.name)) {
+                error(
+                    "Duplicate parameter '${parameter.name}' in function '${function.name}'",
+                    parameter.span,
+                )
+            }
+            parameter.richType?.let { validateType(it, parameter.span, typeParameters) }
+            parameter.defaultValue?.let { default ->
+                if (!isConstantExpr(default)) {
                     error(
-                        "Duplicate parameter '${parameter.name}' in function '${function.name}'",
+                        "Default value for parameter '${parameter.name}' must be a constant expression",
                         parameter.span,
                     )
                 }
-                parameter.richType?.let { validateType(it, parameter.span, typeParameters) }
-                parameter.defaultValue?.let { default ->
-                    if (!isConstantExpr(default)) {
-                        error(
-                            "Default value for parameter '${parameter.name}' must be a constant expression",
-                            parameter.span,
-                        )
-                    }
-                }
             }
-            function.richReturnType?.let { validateType(it, function.span, typeParameters) }
-            val generator = containsYield(function.body)
-            if (generator && function.suspend) {
+        }
+    }
+
+    private fun validateAndBuildFunctionSignature(
+        function: FunctionDecl,
+        generator: Boolean,
+    ): FunctionSignature {
+        if (generator && function.suspend) {
+            error(
+                "Function '${function.name}' cannot be both a generator ('yield') " +
+                    "and 'suspend'; use a channel with async/launch for streamed values",
+                function.span,
+            )
+        }
+        if (generator && function.richReturnType != null) {
+            val declared = function.richReturnType
+            val ok =
+                declared == TypeExpr.ANY ||
+                    (declared is TypeExpr.Generic && declared.name == "List") ||
+                    declared == TypeExpr.Named("List")
+            if (!ok) {
                 error(
-                    "Function '${function.name}' cannot be both a generator ('yield') " +
-                        "and 'suspend'; use a channel with async/launch for streamed values",
+                    "Generator function '${function.name}' must declare a List return type, " +
+                        "got ${declared.render()}",
                     function.span,
                 )
             }
-            if (generator && function.richReturnType != null) {
-                val declared = function.richReturnType
-                val ok =
-                    declared == TypeExpr.ANY ||
-                        (declared is TypeExpr.Generic && declared.name == "List") ||
-                        declared == TypeExpr.Named("List")
-                if (!ok) {
-                    error(
-                        "Generator function '${function.name}' must declare a List return type, " +
-                            "got ${declared.render()}",
-                        function.span,
-                    )
-                }
-            }
-            functionSignatures[function.name] =
-                FunctionSignature(
-                    name = function.name,
-                    parameterTypes =
-                        function.parameters.map {
-                            (it.richType ?: TypeExpr.ANY).erased()
-                        },
-                    returnType =
-                        when {
-                            generator -> RotType.LIST
-                            function.richReturnType != null -> function.richReturnType.erased()
-                            else -> RotType.ANY
-                        },
-                    parameterNames = function.parameters.map { it.name },
-                    richParameterTypes = function.parameters.map { it.richType ?: TypeExpr.ANY },
-                    richReturnType =
-                        when {
-                            generator -> function.richReturnType ?: TypeExpr.listOf(TypeExpr.ANY)
-                            function.richReturnType != null -> function.richReturnType
-                            else -> TypeExpr.ANY
-                        },
-                    defaults = function.parameters.map { it.defaultValue },
-                    typeParameters = function.typeParameters,
-                    isGenerator = generator,
-                    isSuspend = function.suspend,
-                )
         }
+        return FunctionSignature(
+            name = function.name,
+            parameterTypes =
+                function.parameters.map {
+                    (it.richType ?: TypeExpr.ANY).erased()
+                },
+            returnType =
+                when {
+                    generator -> RotType.LIST
+                    function.richReturnType != null -> function.richReturnType.erased()
+                    else -> RotType.ANY
+                },
+            parameterNames = function.parameters.map { it.name },
+            richParameterTypes = function.parameters.map { it.richType ?: TypeExpr.ANY },
+            richReturnType =
+                when {
+                    generator -> function.richReturnType ?: TypeExpr.listOf(TypeExpr.ANY)
+                    function.richReturnType != null -> function.richReturnType
+                    else -> TypeExpr.ANY
+                },
+            defaults = function.parameters.map { it.defaultValue },
+            typeParameters = function.typeParameters,
+            isGenerator = generator,
+            isSuspend = function.suspend,
+        )
     }
 
     private fun collectGlobals() {
@@ -1219,11 +1232,30 @@ internal class Checker(
         scopes: List<Scope>,
     ): TypeExpr {
         val intrinsic = SuspendIntrinsics.named(expr.name)!!
-        if (expr.argumentNames.any { it != null }) {
-            error("Intrinsic '${expr.name}' does not take named arguments", expr.span)
+        // Named arguments resolve against the intrinsic's declared
+        // parameter names, like every other call form in the language:
+        // `delayTicks(ticks = 30)`, `send(channel = ch, value = msg)`,
+        // `withTimeout(ticks = 90) { ... }`.
+        val resolved =
+            if (expr.argumentNames.any { it != null }) {
+                resolveArguments(
+                    expr.name,
+                    intrinsic.parameterNames,
+                    List(intrinsic.parameterNames.size) { null },
+                    expr.arguments,
+                    expr.argumentNames,
+                    expr.span,
+                )
+            } else {
+                null
+            }
+        if (expr.argumentNames.any { it != null } && resolved == null) {
+            expr.arguments.forEach { checkExpr(it, scopes) }
+            return TypeExpr.ANY
         }
-        if (expr.arguments.size < intrinsic.minArgs ||
-            expr.arguments.size > intrinsic.maxArgs
+        val arguments: List<Expr> = resolved?.filterNotNull() ?: expr.arguments
+        if (arguments.size < intrinsic.minArgs ||
+            arguments.size > intrinsic.maxArgs
         ) {
             val expected =
                 if (intrinsic.minArgs == intrinsic.maxArgs) {
@@ -1244,17 +1276,17 @@ internal class Checker(
         }
 
         fun intArg(index: Int) {
-            val type = checkExpr(expr.arguments[index], scopes)
+            val type = checkExpr(arguments[index], scopes)
             if (type != TypeExpr.INT && type != TypeExpr.ANY) {
                 error(
                     "Argument ${index + 1} of '${expr.name}' expects Int, got ${type.render()}",
-                    expr.arguments[index].span,
+                    arguments[index].span,
                 )
             }
         }
 
         fun suspendBlock(index: Int): TypeExpr {
-            val argument = expr.arguments[index]
+            val argument = arguments[index]
             if (argument is Expr.Lambda) {
                 val explicit = argument.parameters.filter { it.name != "it" }
                 if (explicit.isNotEmpty()) {
@@ -1313,7 +1345,7 @@ internal class Checker(
                 TypeExpr.mapOf(TypeExpr.ANY)
             }
             "joinAll" -> {
-                val type = checkExpr(expr.arguments[0], scopes)
+                val type = checkExpr(arguments[0], scopes)
                 val ok =
                     type == TypeExpr.ANY ||
                         type == TypeExpr.Named("List") ||
@@ -1341,7 +1373,7 @@ internal class Checker(
             }
             "send" -> {
                 intArg(0)
-                checkExpr(expr.arguments[1], scopes)
+                checkExpr(arguments[1], scopes)
                 TypeExpr.UNIT
             }
             "receive" -> {
@@ -1350,7 +1382,7 @@ internal class Checker(
             }
             "trySend" -> {
                 intArg(0)
-                checkExpr(expr.arguments[1], scopes)
+                checkExpr(arguments[1], scopes)
                 TypeExpr.BOOL
             }
             "tryReceive" -> {
@@ -1482,12 +1514,23 @@ internal class Checker(
             is Expr.Call -> checkCall(expr, scopes)
             is Expr.CallValue -> {
                 val calleeType = checkExpr(expr.callee, scopes)
+                val functionType = calleeType as? TypeExpr.FunctionType
+                val paramIndexOf =
+                    if (functionType != null) {
+                        checkFunctionValueCall(
+                            "function value",
+                            functionType,
+                            expr.arguments,
+                            expr.argumentNames,
+                            expr.span,
+                        )
+                    } else {
+                        expr.arguments.indices.toList()
+                    }
                 val argumentTypes =
                     expr.arguments.mapIndexed { index, argument ->
                         val expected =
-                            (calleeType as? TypeExpr.FunctionType)
-                                ?.parameters
-                                ?.getOrNull(index)
+                            functionType?.parameters?.getOrNull(paramIndexOf.getOrElse(index) { index })
                         checkExprExpected(argument, scopes, expected)
                     }
                 when (calleeType) {
@@ -1495,17 +1538,13 @@ internal class Checker(
                         if (calleeType.suspend) {
                             requireSuspendContext("Calling a suspend function value", expr.span)
                         }
-                        if (argumentTypes.size != calleeType.parameters.size) {
-                            error(
-                                "Function value expects ${calleeType.parameters.size} argument(s), " +
-                                    "got ${argumentTypes.size}",
-                                expr.span,
-                            )
-                        } else {
-                            calleeType.parameters.zip(argumentTypes).forEachIndexed { index, (expected, actual) ->
-                                if (!assignable(actual, expected)) {
+                        if (argumentTypes.size == calleeType.parameters.size) {
+                            argumentTypes.forEachIndexed { index, actual ->
+                                val paramIndex = paramIndexOf.getOrElse(index) { index }
+                                val expected = calleeType.parameters.getOrNull(paramIndex)
+                                if (expected != null && !assignable(actual, expected)) {
                                     error(
-                                        "Argument ${index + 1} expects ${expected.render()}, " +
+                                        "Argument ${paramIndex + 1} expects ${expected.render()}, " +
                                             "got ${actual.render()}",
                                         expr.span,
                                     )
@@ -1695,16 +1734,22 @@ internal class Checker(
                 signature.richParameterTypes,
                 signature.richReturnType,
                 suspend = signature.isSuspend,
+                parameterNames = signature.parameterNames,
             )
         }
         host.signature(expr.name)?.let { signature ->
             return TypeExpr.FunctionType(
                 signature.parameters.map { hostType(it.typeName) },
                 hostType(signature.returnTypeName),
+                parameterNames = signature.parameters.map { it.name },
             )
         }
         Builtins.signature(expr.name)?.let { signature ->
-            return TypeExpr.FunctionType(signature.parameterTypes, signature.returnType)
+            return TypeExpr.FunctionType(
+                signature.parameterTypes,
+                signature.returnType,
+                parameterNames = signature.parameterNames,
+            )
         }
         if (SuspendIntrinsics.isIntrinsic(expr.name)) {
             error(
@@ -1893,6 +1938,7 @@ internal class Checker(
         arguments: List<Expr>,
         argumentNames: List<String?>,
         span: SourceSpan,
+        requiredCount: Int = parameterNames.size,
     ): List<Expr?>? {
         val resolved = arrayOfNulls<Expr>(parameterNames.size)
         var positional = 0
@@ -1901,11 +1947,24 @@ internal class Checker(
         arguments.forEachIndexed { index, argument ->
             val argName = argumentNames.getOrNull(index)
             if (argName == null) {
-                if (seenNamed) {
+                // A trailing lambda may follow named arguments
+                // (Kotlin-style): it fills the last unfilled parameter.
+                val trailingLambda =
+                    seenNamed && index == arguments.lastIndex && argument is Expr.Lambda
+                if (seenNamed && !trailingLambda) {
                     error("Positional argument after named argument in call to '$name'", span)
                     ok = false
                 }
-                if (positional >= parameterNames.size) {
+                val target =
+                    if (trailingLambda) {
+                        resolved.indices.lastOrNull { resolved[it] == null } ?: -1
+                    } else {
+                        while (positional < parameterNames.size && resolved[positional] != null) {
+                            positional++
+                        }
+                        positional
+                    }
+                if (target < 0 || target >= parameterNames.size) {
                     error(
                         "Function '$name' expects ${parameterNames.size} argument(s), " +
                             "got ${arguments.size}",
@@ -1913,8 +1972,8 @@ internal class Checker(
                     )
                     ok = false
                 } else {
-                    resolved[positional] = argument
-                    positional++
+                    resolved[target] = argument
+                    positional = target + 1
                 }
             } else {
                 seenNamed = true
@@ -1932,12 +1991,28 @@ internal class Checker(
         }
         for (index in parameterNames.indices) {
             if (resolved[index] == null && defaults.getOrNull(index) == null) {
-                error(
-                    "Function '$name' is missing argument '${parameterNames[index]}' " +
-                        "(expects ${parameterNames.size} argument(s), got ${arguments.size})",
-                    span,
-                )
-                ok = false
+                when {
+                    index < requiredCount -> {
+                        error(
+                            "Function '$name' is missing argument '${parameterNames[index]}' " +
+                                "(expects ${parameterNames.size} argument(s), got ${arguments.size})",
+                            span,
+                        )
+                        ok = false
+                    }
+                    // Optional parameters (builtins) may be omitted only as
+                    // a trailing suffix: a later provided argument would
+                    // leave a positional hole the runtime cannot fill.
+                    (index + 1 until parameterNames.size).any { resolved[it] != null } -> {
+                        error(
+                            "Function '$name' cannot omit optional argument " +
+                                "'${parameterNames[index]}' while a later argument is given; " +
+                                "pass '${parameterNames[index]}' explicitly",
+                            span,
+                        )
+                        ok = false
+                    }
+                }
             }
         }
         return if (ok) resolved.toList() else null
@@ -2054,6 +2129,48 @@ internal class Checker(
             else -> null
         }
 
+    /**
+     * Validates a call through a function value. Named arguments resolve
+     * against the parameter names the type carries when they are known
+     * statically (lambda literals and function references); when the type
+     * came from an annotation without names, the names are checked against
+     * the actual closure at runtime and only arity is validated here.
+     * Every parameter must be supplied: default values belong to direct
+     * calls, because a function value does not carry its defaults.
+     * Returns the parameter index of each source argument.
+     */
+    private fun checkFunctionValueCall(
+        displayName: String,
+        type: TypeExpr.FunctionType,
+        arguments: List<Expr>,
+        argumentNames: List<String?>,
+        span: SourceSpan,
+    ): List<Int> {
+        val named = argumentNames.any { it != null }
+        if (named && type.parameterNames.size == type.parameters.size) {
+            resolveArguments(
+                displayName,
+                type.parameterNames,
+                List(type.parameters.size) { null },
+                arguments,
+                argumentNames,
+                span,
+            )
+            return arguments.indices.map { index ->
+                val argName = argumentNames.getOrNull(index)
+                if (argName != null) type.parameterNames.indexOf(argName) else index
+            }
+        }
+        if (arguments.size != type.parameters.size) {
+            error(
+                "'$displayName' expects ${type.parameters.size} argument(s), " +
+                    "got ${arguments.size}",
+                span,
+            )
+        }
+        return arguments.indices.toList()
+    }
+
     private fun checkCall(
         expr: Expr.Call,
         scopes: List<Scope>,
@@ -2061,12 +2178,23 @@ internal class Checker(
         val symbol = lookup(expr.name, scopes)
         if (symbol != null) {
             symbol.used = true
+            val functionType = symbol.type as? TypeExpr.FunctionType
+            val paramIndexOf =
+                if (functionType != null) {
+                    checkFunctionValueCall(
+                        expr.name,
+                        functionType,
+                        expr.arguments,
+                        expr.argumentNames,
+                        expr.span,
+                    )
+                } else {
+                    expr.arguments.indices.toList()
+                }
             val argumentTypes =
                 expr.arguments.mapIndexed { index, argument ->
                     val expected =
-                        (symbol.type as? TypeExpr.FunctionType)
-                            ?.parameters
-                            ?.getOrNull(index)
+                        functionType?.parameters?.getOrNull(paramIndexOf.getOrElse(index) { index })
                     checkExprExpected(argument, scopes, expected)
                 }
             return when (val type = symbol.type) {
@@ -2077,17 +2205,13 @@ internal class Checker(
                             expr.span,
                         )
                     }
-                    if (argumentTypes.size != type.parameters.size) {
-                        error(
-                            "'${expr.name}' expects ${type.parameters.size} argument(s), " +
-                                "got ${argumentTypes.size}",
-                            expr.span,
-                        )
-                    } else {
-                        type.parameters.zip(argumentTypes).forEachIndexed { index, (expected, actual) ->
-                            if (!assignable(actual, expected)) {
+                    if (argumentTypes.size == type.parameters.size) {
+                        argumentTypes.forEachIndexed { index, actual ->
+                            val paramIndex = paramIndexOf.getOrElse(index) { index }
+                            val expected = type.parameters.getOrNull(paramIndex)
+                            if (expected != null && !assignable(actual, expected)) {
                                 error(
-                                    "Argument ${index + 1} of '${expr.name}' expects " +
+                                    "Argument ${paramIndex + 1} of '${expr.name}' expects " +
                                         "${expected.render()}, got ${actual.render()}",
                                     expr.span,
                                 )
@@ -2204,9 +2328,23 @@ internal class Checker(
             return hostType(signature.returnTypeName)
         }
         Builtins.signature(expr.name)?.let { signature ->
-            if (expr.argumentNames.any { it != null }) {
-                error("Builtin '${expr.name}' does not take named arguments", expr.span)
-            }
+            // Named arguments resolve against the builtin's declared
+            // parameter names; optional parameters may be omitted only
+            // as a trailing suffix (see resolveArguments).
+            val resolved =
+                if (expr.argumentNames.any { it != null }) {
+                    resolveArguments(
+                        expr.name,
+                        signature.parameterNames,
+                        List(signature.maxArgs) { null },
+                        expr.arguments,
+                        expr.argumentNames,
+                        expr.span,
+                        requiredCount = signature.minArgs,
+                    )
+                } else {
+                    null
+                }
             if (expr.arguments.size < signature.minArgs ||
                 expr.arguments.size > signature.maxArgs
             ) {
@@ -2230,15 +2368,36 @@ internal class Checker(
                     )
                 }
             }
-            val argumentTypes =
-                expr.arguments.mapIndexed { index, argument ->
-                    val hints = builtinLambdaHints(expr.name, index, expr.arguments, scopes)
+            // Parameter index of each source argument, so type checking
+            // and lambda hints follow the parameter, not the position
+            // the argument was written in.
+            val paramIndexOf =
+                expr.arguments.indices.map { index ->
+                    val argName = expr.argumentNames.getOrNull(index)
+                    if (argName != null) {
+                        signature.parameterNames.indexOf(argName).coerceAtLeast(0)
+                    } else {
+                        index
+                    }
+                }
+            val orderedArguments: List<Expr> =
+                resolved?.filterNotNull() ?: expr.arguments
+            val typesByParam = arrayOfNulls<TypeExpr>(signature.maxArgs)
+            expr.arguments.forEachIndexed { index, argument ->
+                val paramIndex = paramIndexOf[index]
+                val hints =
+                    builtinLambdaHints(expr.name, paramIndex, orderedArguments, scopes)
+                val type =
                     if (argument is Expr.Lambda && hints.isNotEmpty()) {
                         checkLambda(argument, scopes, parameterHints = hints)
                     } else {
                         checkExpr(argument, scopes)
                     }
+                if (paramIndex in typesByParam.indices) {
+                    typesByParam[paramIndex] = type
                 }
+            }
+            val argumentTypes = typesByParam.filterNotNull()
             val bindings = mutableMapOf<String, TypeExpr>()
             signature.parameterTypes.zip(argumentTypes).forEach { (param, actual) ->
                 unifyType(param, actual, bindings)
@@ -2583,6 +2742,7 @@ internal class Checker(
             hintedParameters.map { it.richType ?: TypeExpr.ANY },
             inferredReturn,
             suspend = suspendLambda,
+            parameterNames = hintedParameters.map { it.name },
         )
     }
 
