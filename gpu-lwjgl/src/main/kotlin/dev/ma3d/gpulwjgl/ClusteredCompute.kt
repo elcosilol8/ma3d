@@ -106,6 +106,7 @@ public object ClusteredComputeShader {
         val countVar = builder.localVar(builder.uintType)
         val overflowVar = builder.localVar(builder.uintType)
         val lightIndexVar = builder.localVar(builder.uintType)
+        val slotVar = builder.localVar(builder.uintType)
         builder.beginBody()
         val cluster = builder.globalIdComponent(0)
         val grid = builder.pushVec4(0)
@@ -262,7 +263,28 @@ public object ClusteredComputeShader {
                     })
                 }
             }
-            builder.storeElement(indices, base, builder.fn.load(builder.uintType, countVar))
+            // Zero-fill the unused slots, exactly like the CPU pack
+            // (ClusteredLighting.packClusterIndices). The fragment
+            // shader loads every slot's index unconditionally and
+            // dereferences it into the light SSBO (inactive slots
+            // contribute zero through `active`, but the load still
+            // happens), so a slot this dispatch does not write must
+            // read 0 — never stale or uninitialized buffer contents.
+            // The index buffer is host-coherent device memory that
+            // nothing zeroes before the first dispatch; leaving the
+            // tail unwritten made the first presented frame read a
+            // garbage light index and dereference it out of bounds
+            // (SIGSEGV in llvmpipe worker threads on lavapipe, where
+            // robustBufferAccess is not enabled).
+            val assignedCount = builder.fn.load(builder.uintType, countVar)
+            builder.forLoopUint(slotVar, assignedCount, maxPerCluster) { slot ->
+                builder.storeElement(
+                    indices,
+                    builder.uAdd(builder.uAdd(base, builder.constUint(1)), slot),
+                    builder.constUint(0),
+                )
+            }
+            builder.storeElement(indices, base, assignedCount)
             builder.storeElement(overflow, cluster, builder.fn.load(builder.uintType, overflowVar))
         }
         return builder.finish()

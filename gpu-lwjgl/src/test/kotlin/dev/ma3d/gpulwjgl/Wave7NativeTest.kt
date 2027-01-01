@@ -485,6 +485,12 @@ public class Wave7NativeTest {
                         layout.packPageTable(mapOf(residentIndex to 7)),
                     )
                     backend.writeBuffer(offsetBuffer, 0, layout.packOffsets())
+                    // Coverage/missing are atomic counters: the shader
+                    // increments them, so they must start cleared.
+                    // Device memory is uninitialized; without this the
+                    // readback is heap garbage plus the increments.
+                    backend.writeBuffer(coverageBuffer, 0, ByteArray(layout.totalPages * 4))
+                    backend.writeBuffer(missingBuffer, 0, ByteArray(layout.totalPages * 4))
                     val feedback =
                         VulkanComputePass.create(
                             backend,
