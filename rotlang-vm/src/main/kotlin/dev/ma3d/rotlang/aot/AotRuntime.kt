@@ -119,11 +119,16 @@ internal object AotRuntime {
             "compose",
             "identity",
             "constantFn",
+            "jsonParse",
+            "jsonStringify",
+            "regexMatch",
+            "regexFind",
+            "regexReplace",
         )
 
     /** Complete runtime source; generated program code is appended after it. */
     public val source: String
-        get() = RUNTIME_HEAD + RUNTIME_OPS + RUNTIME_BUILDERS + RUNTIME_BUILTINS
+        get() = RUNTIME_HEAD + RUNTIME_OPS + RUNTIME_BUILDERS + RUNTIME_BUILTINS + RUNTIME_JSON_REGEX
 
     private val RUNTIME_HEAD: String =
         """
@@ -1249,7 +1254,7 @@ internal object AotRuntime {
             }
         }
 
-        /// Builtin dispatch mirroring Builtins.kt semantics (json/regex excluded).
+        /// Builtin dispatch mirroring Builtins.kt semantics.
         pub fn rot_builtin(name: &str, args: &[Value]) -> R {
             match name {
                 "print" | "log" => {
@@ -2014,11 +2019,1348 @@ internal object AotRuntime {
                         vec![rot_cell(args[0].clone())],
                     ))
                 }
+                "jsonParse" => {
+                    rot_builtin_arity(name, args, 1, 1)?;
+                    let text = rot_str_arg(name, &args[0])?;
+                    rot_json_parse(text).map_err(|message| {
+                        rot_type_error(format!("Builtin 'jsonParse': {}", message))
+                    })
+                }
+                "jsonStringify" => {
+                    rot_builtin_arity(name, args, 1, 1)?;
+                    rot_json_stringify(&args[0])
+                        .map(rot_string)
+                        .map_err(|message| {
+                            rot_type_error(format!("Builtin 'jsonStringify': {}", message))
+                        })
+                }
+                "regexMatch" => {
+                    rot_builtin_arity(name, args, 2, 2)?;
+                    let pattern = rot_str_arg(name, &args[0])?;
+                    let text = rot_str_arg(name, &args[1])?;
+                    rot_regex_matches(pattern, text)
+                        .map(Value::Bool)
+                        .map_err(|message| {
+                            rot_type_error(format!(
+                                "Builtin 'regexMatch': invalid pattern: {}",
+                                message
+                            ))
+                        })
+                }
+                "regexFind" => {
+                    rot_builtin_arity(name, args, 2, 2)?;
+                    let pattern = rot_str_arg(name, &args[0])?;
+                    let text = rot_str_arg(name, &args[1])?;
+                    rot_regex_find(pattern, text)
+                        .map(|found| match found {
+                            Some(value) => rot_string(value),
+                            None => Value::Null,
+                        })
+                        .map_err(|message| {
+                            rot_type_error(format!(
+                                "Builtin 'regexFind': invalid pattern: {}",
+                                message
+                            ))
+                        })
+                }
+                "regexReplace" => {
+                    rot_builtin_arity(name, args, 3, 3)?;
+                    let pattern = rot_str_arg(name, &args[0])?;
+                    let text = rot_str_arg(name, &args[1])?;
+                    let replacement = rot_str_arg(name, &args[2])?;
+                    rot_regex_replace(pattern, text, replacement)
+                        .map(rot_string)
+                        .map_err(|message| {
+                            rot_type_error(format!(
+                                "Builtin 'regexReplace': invalid pattern: {}",
+                                message
+                            ))
+                        })
+                }
                 _ => Err(rot_error(
                     "UnknownFunction",
                     format!("Unknown builtin '{}'", name),
                 )),
             }
+        }
+        """.trimIndent() + "\n"
+
+    private val RUNTIME_JSON_REGEX: String =
+        """
+        // ---- JSON (mirror of RotJson.kt) ---------------------------------
+        //
+        // Strict grammar, duplicate keys keep the last value (first
+        // position), numbers without fraction/exponent become Int when
+        // they fit in i64, nesting capped at 512. Errors carry the same
+        // "JSON error at line:column: message" text as the VM.
+
+        struct RotJsonParser {
+            chars: Vec<char>,
+            offset: usize,
+        }
+
+        impl RotJsonParser {
+            fn at_end(&self) -> bool {
+                self.offset >= self.chars.len()
+            }
+
+            fn peek(&self) -> char {
+                if self.at_end() { '\0' } else { self.chars[self.offset] }
+            }
+
+            fn fail<T>(&self, message: &str) -> Result<T, String> {
+                let mut line = 1usize;
+                let mut column = 1usize;
+                for i in 0..self.offset.min(self.chars.len()) {
+                    if self.chars[i] == '\n' {
+                        line += 1;
+                        column = 1;
+                    } else {
+                        column += 1;
+                    }
+                }
+                Err(format!("JSON error at {}:{}: {}", line, column, message))
+            }
+
+            fn skip_whitespace(&mut self) {
+                while !self.at_end() && matches!(self.peek(), ' ' | '\t' | '\n' | '\r') {
+                    self.offset += 1;
+                }
+            }
+
+            fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
+                if depth > 512 {
+                    return self.fail("JSON nesting deeper than 512");
+                }
+                if self.at_end() {
+                    return self.fail("Unexpected end of input, expected a JSON value");
+                }
+                match self.peek() {
+                    '{' => self.parse_object(depth),
+                    '[' => self.parse_array(depth),
+                    '"' => Ok(rot_string(self.parse_string()?)),
+                    't' => self.literal("true", Value::Bool(true)),
+                    'f' => self.literal("false", Value::Bool(false)),
+                    'n' => self.literal("null", Value::Null),
+                    '-' | '0'..='9' => self.parse_number(),
+                    other => self.fail(&format!(
+                        "Unexpected character '{}', expected a JSON value",
+                        other
+                    )),
+                }
+            }
+
+            fn literal(&mut self, word: &str, value: Value) -> Result<Value, String> {
+                let word_chars: Vec<char> = word.chars().collect();
+                if self.chars.len() - self.offset < word_chars.len()
+                    || self.chars[self.offset..self.offset + word_chars.len()] != word_chars[..]
+                {
+                    return self.fail(&format!("Invalid literal, expected '{}'", word));
+                }
+                self.offset += word_chars.len();
+                Ok(value)
+            }
+
+            fn parse_object(&mut self, depth: usize) -> Result<Value, String> {
+                self.offset += 1; // {
+                let mut entries: Vec<(Rc<str>, Value)> = Vec::new();
+                self.skip_whitespace();
+                if self.peek() == '}' {
+                    self.offset += 1;
+                    return Ok(rot_map(entries));
+                }
+                loop {
+                    self.skip_whitespace();
+                    if self.peek() != '"' {
+                        return self.fail("Expected a string key in object");
+                    }
+                    let key = self.parse_string()?;
+                    self.skip_whitespace();
+                    if self.peek() != ':' {
+                        return self.fail("Expected ':' after object key");
+                    }
+                    self.offset += 1;
+                    self.skip_whitespace();
+                    let value = self.parse_value(depth + 1)?;
+                    if let Some(slot) = entries.iter_mut().find(|(k, _)| &**k == key.as_str()) {
+                        slot.1 = value;
+                    } else {
+                        entries.push((Rc::from(key.as_str()), value));
+                    }
+                    self.skip_whitespace();
+                    match self.peek() {
+                        ',' => self.offset += 1,
+                        '}' => {
+                            self.offset += 1;
+                            return Ok(rot_map(entries));
+                        }
+                        _ => return self.fail("Expected ',' or '}' in object"),
+                    }
+                }
+            }
+
+            fn parse_array(&mut self, depth: usize) -> Result<Value, String> {
+                self.offset += 1; // [
+                let mut values: Vec<Value> = Vec::new();
+                self.skip_whitespace();
+                if self.peek() == ']' {
+                    self.offset += 1;
+                    return Ok(rot_list(values));
+                }
+                loop {
+                    self.skip_whitespace();
+                    values.push(self.parse_value(depth + 1)?);
+                    self.skip_whitespace();
+                    match self.peek() {
+                        ',' => self.offset += 1,
+                        ']' => {
+                            self.offset += 1;
+                            return Ok(rot_list(values));
+                        }
+                        _ => return self.fail("Expected ',' or ']' in array"),
+                    }
+                }
+            }
+
+            fn parse_string(&mut self) -> Result<String, String> {
+                self.offset += 1; // opening quote
+                let mut out = String::new();
+                loop {
+                    if self.at_end() {
+                        return self.fail("Unterminated string");
+                    }
+                    let ch = self.chars[self.offset];
+                    self.offset += 1;
+                    match ch {
+                        '"' => return Ok(out),
+                        '\\' => {
+                            if self.at_end() {
+                                return self.fail("Unterminated escape sequence");
+                            }
+                            let esc = self.chars[self.offset];
+                            self.offset += 1;
+                            match esc {
+                                '"' => out.push('"'),
+                                '\\' => out.push('\\'),
+                                '/' => out.push('/'),
+                                'b' => out.push('\u{8}'),
+                                'f' => out.push('\u{c}'),
+                                'n' => out.push('\n'),
+                                'r' => out.push('\r'),
+                                't' => out.push('\t'),
+                                'u' => out.push_str(&self.parse_unicode_escape()?),
+                                other => {
+                                    return self.fail(&format!(
+                                        "Invalid escape sequence '\\{}'",
+                                        other
+                                    ))
+                                }
+                            }
+                        }
+                        c if (c as u32) < 0x20 => {
+                            return self.fail("Unescaped control character in string")
+                        }
+                        c => out.push(c),
+                    }
+                }
+            }
+
+            fn parse_hex4(&mut self) -> Result<u32, String> {
+                if self.offset + 4 > self.chars.len() {
+                    return self.fail("Truncated \\u escape");
+                }
+                let digits: String = self.chars[self.offset..self.offset + 4].iter().collect();
+                match u32::from_str_radix(&digits, 16) {
+                    Ok(value) => {
+                        self.offset += 4;
+                        Ok(value)
+                    }
+                    Err(_) => self.fail(&format!("Invalid \\u escape '{}'", digits)),
+                }
+            }
+
+            fn parse_unicode_escape(&mut self) -> Result<String, String> {
+                let first = self.parse_hex4()?;
+                if (0xD800..=0xDBFF).contains(&first)
+                    && self.offset + 1 < self.chars.len()
+                    && self.chars[self.offset] == '\\'
+                    && self.chars[self.offset + 1] == 'u'
+                {
+                    let save = self.offset;
+                    self.offset += 2;
+                    if let Ok(second) = self.parse_hex4() {
+                        if (0xDC00..=0xDFFF).contains(&second) {
+                            let code = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+                            if let Some(ch) = char::from_u32(code) {
+                                return Ok(ch.to_string());
+                            }
+                        }
+                    }
+                    self.offset = save;
+                }
+                // Lone surrogates have no Rust char; the VM keeps the UTF-16
+                // unit. Emit the replacement char rather than failing.
+                Ok(char::from_u32(first).unwrap_or('\u{FFFD}').to_string())
+            }
+
+            fn parse_number(&mut self) -> Result<Value, String> {
+                let start = self.offset;
+                if self.peek() == '-' {
+                    self.offset += 1;
+                }
+                match self.peek() {
+                    '0' => self.offset += 1,
+                    '1'..='9' => {
+                        while self.peek().is_ascii_digit() {
+                            self.offset += 1;
+                        }
+                    }
+                    _ => return self.fail("Invalid number"),
+                }
+                let mut is_float = false;
+                if self.peek() == '.' {
+                    is_float = true;
+                    self.offset += 1;
+                    if !self.peek().is_ascii_digit() {
+                        return self.fail("Expected a digit after '.' in number");
+                    }
+                    while self.peek().is_ascii_digit() {
+                        self.offset += 1;
+                    }
+                }
+                if self.peek() == 'e' || self.peek() == 'E' {
+                    is_float = true;
+                    self.offset += 1;
+                    if self.peek() == '+' || self.peek() == '-' {
+                        self.offset += 1;
+                    }
+                    if !self.peek().is_ascii_digit() {
+                        return self.fail("Expected a digit in number exponent");
+                    }
+                    while self.peek().is_ascii_digit() {
+                        self.offset += 1;
+                    }
+                }
+                let text: String = self.chars[start..self.offset].iter().collect();
+                if !is_float {
+                    if let Ok(value) = text.parse::<i64>() {
+                        return Ok(Value::Int(value));
+                    }
+                }
+                match text.parse::<f64>() {
+                    Ok(value) => Ok(Value::Float(value)),
+                    Err(_) => self.fail(&format!("Invalid number '{}'", text)),
+                }
+            }
+        }
+
+        pub fn rot_json_parse(text: &str) -> Result<Value, String> {
+            let mut parser = RotJsonParser {
+                chars: text.chars().collect(),
+                offset: 0,
+            };
+            parser.skip_whitespace();
+            let value = parser.parse_value(0)?;
+            parser.skip_whitespace();
+            if !parser.at_end() {
+                return parser.fail("Trailing content after JSON value");
+            }
+            Ok(value)
+        }
+
+        fn rot_json_quote_into(text: &str, out: &mut String) {
+            out.push('"');
+            for ch in text.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{8}' => out.push_str("\\b"),
+                    '\u{c}' => out.push_str("\\f"),
+                    c if (c as u32) < 0x20 => {
+                        let _ = write!(out, "\\u{:04x}", c as u32);
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+        }
+
+        fn rot_json_write(value: &Value, out: &mut String) -> Result<(), String> {
+            match value {
+                Value::Int(n) => {
+                    let _ = write!(out, "{}", n);
+                    Ok(())
+                }
+                Value::Float(x) => {
+                    if !x.is_finite() {
+                        return Err(format!("JSON cannot represent {}", rot_render_float(*x)));
+                    }
+                    out.push_str(&rot_render_float(*x));
+                    Ok(())
+                }
+                Value::Bool(b) => {
+                    out.push_str(if *b { "true" } else { "false" });
+                    Ok(())
+                }
+                Value::Str(text) => {
+                    rot_json_quote_into(text, out);
+                    Ok(())
+                }
+                Value::Null => {
+                    out.push_str("null");
+                    Ok(())
+                }
+                Value::Unit => Err("Unit has no JSON representation".to_string()),
+                Value::Fn(_) => Err("Function values have no JSON representation".to_string()),
+                Value::List(items) => {
+                    out.push('[');
+                    for (index, item) in items.iter().enumerate() {
+                        if index > 0 {
+                            out.push(',');
+                        }
+                        rot_json_write(item, out)?;
+                    }
+                    out.push(']');
+                    Ok(())
+                }
+                Value::Map(entries) => {
+                    out.push('{');
+                    for (index, (key, item)) in entries.iter().enumerate() {
+                        if index > 0 {
+                            out.push(',');
+                        }
+                        rot_json_quote_into(key, out);
+                        out.push(':');
+                        rot_json_write(item, out)?;
+                    }
+                    out.push('}');
+                    Ok(())
+                }
+            }
+        }
+
+        pub fn rot_json_stringify(value: &Value) -> Result<String, String> {
+            let mut out = String::new();
+            rot_json_write(value, &mut out)?;
+            Ok(out)
+        }
+
+        // ---- Regex (mirror of RotRegex.kt, no-flag builtin surface) -------
+        //
+        // Literals, `.`, classes, \d\w\s\D\W\S, \b\B, ^, dollar, \A \z,
+        // alternation, capturing/non-capturing/named groups, greedy and
+        // lazy quantifiers * + ? {n} {n,} {n,m} (bounds <= 1000).
+        // Backtracking matcher with the same 200k step budget: hostile
+        // patterns return no-match instead of hanging.
+
+        #[derive(Clone)]
+        enum RotReClassItem {
+            Range(char, char),
+            Digit(bool),
+            Word(bool),
+            Space(bool),
+        }
+
+        #[derive(Clone)]
+        struct RotReClass {
+            items: Vec<RotReClassItem>,
+            negated: bool,
+        }
+
+        impl RotReClass {
+            fn single(ch: char) -> RotReClass {
+                RotReClass {
+                    items: vec![RotReClassItem::Range(ch, ch)],
+                    negated: false,
+                }
+            }
+
+            fn matches(&self, ch: char) -> bool {
+                let inside = self.items.iter().any(|item| match item {
+                    RotReClassItem::Range(lo, hi) => ch >= *lo && ch <= *hi,
+                    RotReClassItem::Digit(neg) => ch.is_numeric() != *neg,
+                    RotReClassItem::Word(neg) => rot_re_is_word(ch) != *neg,
+                    RotReClassItem::Space(neg) => ch.is_whitespace() != *neg,
+                });
+                inside != self.negated
+            }
+        }
+
+        fn rot_re_is_word(ch: char) -> bool {
+            ch.is_alphanumeric() || ch == '_'
+        }
+
+        #[derive(Clone, PartialEq)]
+        enum RotReAssert {
+            StartText,
+            EndText,
+            StartLine,
+            EndLine,
+            WordBoundary,
+            NotWordBoundary,
+        }
+
+        #[derive(Clone)]
+        enum RotReNode {
+            Empty,
+            Char(RotReClass),
+            AnyChar,
+            Assert(RotReAssert),
+            Sequence(Vec<RotReNode>),
+            Alternate(Vec<RotReNode>),
+            Repeat {
+                node: Box<RotReNode>,
+                min: usize,
+                max: Option<usize>,
+                greedy: bool,
+            },
+            Group(Option<usize>, Box<RotReNode>),
+        }
+
+        struct RotReParser {
+            chars: Vec<char>,
+            pos: usize,
+            group_count: usize,
+            group_names: Vec<(String, usize)>,
+        }
+
+        impl RotReParser {
+            fn peek(&self) -> char {
+                if self.pos < self.chars.len() {
+                    self.chars[self.pos]
+                } else {
+                    '\0'
+                }
+            }
+
+            fn peek_at(&self, distance: usize) -> char {
+                if self.pos + distance < self.chars.len() {
+                    self.chars[self.pos + distance]
+                } else {
+                    '\0'
+                }
+            }
+
+            fn fail<T>(&self, message: String) -> Result<T, String> {
+                Err(message)
+            }
+
+            fn parse(&mut self) -> Result<RotReNode, String> {
+                let node = self.parse_alternate()?;
+                if self.pos < self.chars.len() {
+                    return self.fail(format!(
+                        "Unexpected '{}' in pattern",
+                        self.chars[self.pos]
+                    ));
+                }
+                Ok(node)
+            }
+
+            fn parse_alternate(&mut self) -> Result<RotReNode, String> {
+                let mut branches = vec![self.parse_sequence()?];
+                while self.peek() == '|' {
+                    self.pos += 1;
+                    branches.push(self.parse_sequence()?);
+                }
+                if branches.len() == 1 {
+                    Ok(branches.pop().unwrap())
+                } else {
+                    Ok(RotReNode::Alternate(branches))
+                }
+            }
+
+            fn parse_sequence(&mut self) -> Result<RotReNode, String> {
+                let mut nodes = Vec::new();
+                while self.pos < self.chars.len() && self.peek() != '|' && self.peek() != ')' {
+                    nodes.push(self.parse_quantified()?);
+                }
+                match nodes.len() {
+                    0 => Ok(RotReNode::Empty),
+                    1 => Ok(nodes.pop().unwrap()),
+                    _ => Ok(RotReNode::Sequence(nodes)),
+                }
+            }
+
+            fn parse_quantified(&mut self) -> Result<RotReNode, String> {
+                let mut atom = self.parse_atom()?;
+                loop {
+                    let (min, max) = match self.peek() {
+                        '*' => {
+                            self.pos += 1;
+                            (0usize, None)
+                        }
+                        '+' => {
+                            self.pos += 1;
+                            (1usize, None)
+                        }
+                        '?' => {
+                            self.pos += 1;
+                            (0usize, Some(1usize))
+                        }
+                        '{' => match self.parse_brace_quantifier()? {
+                            Some(bounds) => bounds,
+                            None => return Ok(atom),
+                        },
+                        _ => return Ok(atom),
+                    };
+                    if matches!(atom, RotReNode::Assert(_)) {
+                        return self.fail("Quantifier cannot follow an anchor".to_string());
+                    }
+                    let greedy = if self.peek() == '?' {
+                        self.pos += 1;
+                        false
+                    } else {
+                        true
+                    };
+                    atom = RotReNode::Repeat {
+                        node: Box::new(atom),
+                        min,
+                        max,
+                        greedy,
+                    };
+                }
+            }
+
+            fn parse_brace_quantifier(
+                &mut self,
+            ) -> Result<Option<(usize, Option<usize>)>, String> {
+                let mut i = self.pos + 1;
+                let min_start = i;
+                while i < self.chars.len() && self.chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == min_start {
+                    return Ok(None);
+                }
+                let min_text: String = self.chars[min_start..i].iter().collect();
+                let min: usize = match min_text.parse() {
+                    Ok(value) => value,
+                    Err(_) => return Ok(None),
+                };
+                let mut max = Some(min);
+                if i < self.chars.len() && self.chars[i] == ',' {
+                    i += 1;
+                    let max_start = i;
+                    while i < self.chars.len() && self.chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == max_start {
+                        max = None;
+                    } else {
+                        let max_text: String = self.chars[max_start..i].iter().collect();
+                        max = match max_text.parse() {
+                            Ok(value) => Some(value),
+                            Err(_) => return Ok(None),
+                        };
+                    }
+                }
+                if i >= self.chars.len() || self.chars[i] != '}' {
+                    return Ok(None);
+                }
+                if let Some(max_value) = max {
+                    if max_value < min {
+                        return self.fail(format!(
+                            "Quantifier {{{},{}}} has max < min",
+                            min, max_value
+                        ));
+                    }
+                }
+                if min > 1000 || max.map_or(false, |m| m > 1000) {
+                    return self.fail("Quantifier bound too large (max 1000)".to_string());
+                }
+                self.pos = i + 1;
+                Ok(Some((min, max)))
+            }
+
+            fn parse_atom(&mut self) -> Result<RotReNode, String> {
+                match self.peek() {
+                    '(' => self.parse_group(),
+                    '[' => self.parse_class(),
+                    '.' => {
+                        self.pos += 1;
+                        Ok(RotReNode::AnyChar)
+                    }
+                    '^' => {
+                        self.pos += 1;
+                        Ok(RotReNode::Assert(RotReAssert::StartLine))
+                    }
+                    '\u{24}' => {
+                        self.pos += 1;
+                        Ok(RotReNode::Assert(RotReAssert::EndLine))
+                    }
+                    '\\' => self.parse_escape(),
+                    '*' | '+' | '?' => {
+                        let ch = self.peek();
+                        self.fail(format!("Quantifier '{}' has nothing to repeat", ch))
+                    }
+                    ch => {
+                        self.pos += 1;
+                        Ok(RotReNode::Char(RotReClass::single(ch)))
+                    }
+                }
+            }
+
+            fn parse_group(&mut self) -> Result<RotReNode, String> {
+                self.pos += 1; // (
+                let mut capturing = true;
+                let mut name: Option<String> = None;
+                if self.peek() == '?' {
+                    if self.peek_at(1) == ':' {
+                        self.pos += 2;
+                        capturing = false;
+                    } else if self.peek_at(1) == '<' {
+                        let mut close = self.pos + 2;
+                        while close < self.chars.len() && self.chars[close] != '>' {
+                            close += 1;
+                        }
+                        if close >= self.chars.len() {
+                            return self.fail("Unclosed group name".to_string());
+                        }
+                        let group_name: String =
+                            self.chars[self.pos + 2..close].iter().collect();
+                        if group_name.is_empty()
+                            || !group_name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        {
+                            return self.fail(format!("Invalid group name '{}'", group_name));
+                        }
+                        name = Some(group_name);
+                        self.pos = close + 1;
+                    } else {
+                        return self.fail(format!(
+                            "Unsupported group syntax '(?{}' (lookaround is not supported)",
+                            self.peek_at(1)
+                        ));
+                    }
+                }
+                let index = if capturing {
+                    self.group_count += 1;
+                    if let Some(group_name) = name {
+                        if self.group_names.iter().any(|(n, _)| n == &group_name) {
+                            return self
+                                .fail(format!("Duplicate group name '{}'", group_name));
+                        }
+                        self.group_names.push((group_name, self.group_count));
+                    }
+                    Some(self.group_count)
+                } else {
+                    None
+                };
+                let inner = self.parse_alternate()?;
+                if self.peek() != ')' {
+                    return self.fail("Unclosed group, expected ')'".to_string());
+                }
+                self.pos += 1;
+                Ok(RotReNode::Group(index, Box::new(inner)))
+            }
+
+            fn class_item(&self, kind: char) -> Option<RotReClassItem> {
+                match kind {
+                    'd' => Some(RotReClassItem::Digit(false)),
+                    'D' => Some(RotReClassItem::Digit(true)),
+                    'w' => Some(RotReClassItem::Word(false)),
+                    'W' => Some(RotReClassItem::Word(true)),
+                    's' => Some(RotReClassItem::Space(false)),
+                    'S' => Some(RotReClassItem::Space(true)),
+                    _ => None,
+                }
+            }
+
+            fn escaped_char(&mut self, ch: char) -> Result<Option<char>, String> {
+                // Ok(None) means "not a named escape"; the caller decides
+                // whether the char is a literal or an error.
+                match ch {
+                    'n' => Ok(Some('\n')),
+                    'r' => Ok(Some('\r')),
+                    't' => Ok(Some('\t')),
+                    'f' => Ok(Some('\u{c}')),
+                    'v' => Ok(Some('\u{b}')),
+                    '0' => Ok(Some('\0')),
+                    'x' => {
+                        if self.pos + 2 > self.chars.len() {
+                            return self.fail("Truncated \\x escape".to_string());
+                        }
+                        let hex: String = self.chars[self.pos..self.pos + 2].iter().collect();
+                        match u32::from_str_radix(&hex, 16) {
+                            Ok(code) => {
+                                self.pos += 2;
+                                Ok(char::from_u32(code))
+                            }
+                            Err(_) => self.fail(format!("Invalid \\x escape '{}'", hex)),
+                        }
+                    }
+                    'u' => {
+                        if self.pos + 4 > self.chars.len() {
+                            return self.fail("Truncated \\u escape".to_string());
+                        }
+                        let hex: String = self.chars[self.pos..self.pos + 4].iter().collect();
+                        match u32::from_str_radix(&hex, 16) {
+                            Ok(code) => {
+                                self.pos += 4;
+                                Ok(char::from_u32(code))
+                            }
+                            Err(_) => self.fail(format!("Invalid \\u escape '{}'", hex)),
+                        }
+                    }
+                    _ => Ok(None),
+                }
+            }
+
+            fn parse_escape(&mut self) -> Result<RotReNode, String> {
+                self.pos += 1; // backslash
+                if self.pos >= self.chars.len() {
+                    return self.fail("Trailing backslash in pattern".to_string());
+                }
+                let ch = self.chars[self.pos];
+                self.pos += 1;
+                if let Some(item) = self.class_item(ch) {
+                    return Ok(RotReNode::Char(RotReClass {
+                        items: vec![item],
+                        negated: false,
+                    }));
+                }
+                match ch {
+                    'b' => Ok(RotReNode::Assert(RotReAssert::WordBoundary)),
+                    'B' => Ok(RotReNode::Assert(RotReAssert::NotWordBoundary)),
+                    'A' => Ok(RotReNode::Assert(RotReAssert::StartText)),
+                    'z' => Ok(RotReNode::Assert(RotReAssert::EndText)),
+                    _ => {
+                        if let Some(escaped) = self.escaped_char(ch)? {
+                            return Ok(RotReNode::Char(RotReClass::single(escaped)));
+                        }
+                        if ch.is_alphanumeric() {
+                            return self.fail(format!("Unknown escape '\\{}'", ch));
+                        }
+                        Ok(RotReNode::Char(RotReClass::single(ch)))
+                    }
+                }
+            }
+
+            fn parse_class(&mut self) -> Result<RotReNode, String> {
+                self.pos += 1; // [
+                let mut negated = false;
+                if self.peek() == '^' {
+                    negated = true;
+                    self.pos += 1;
+                }
+                let mut items: Vec<RotReClassItem> = Vec::new();
+                let mut first = true;
+                loop {
+                    if self.pos >= self.chars.len() {
+                        return self.fail("Unclosed character class".to_string());
+                    }
+                    if self.peek() == ']' && !first {
+                        self.pos += 1;
+                        break;
+                    }
+                    first = false;
+                    let low: char;
+                    if self.peek() == '\\' {
+                        self.pos += 1;
+                        if self.pos >= self.chars.len() {
+                            return self
+                                .fail("Trailing backslash in character class".to_string());
+                        }
+                        let esc = self.chars[self.pos];
+                        self.pos += 1;
+                        if let Some(item) = self.class_item(esc) {
+                            items.push(item);
+                            continue;
+                        }
+                        match self.escaped_char(esc)? {
+                            Some(escaped) => low = escaped,
+                            None => {
+                                if esc.is_alphanumeric() {
+                                    return self.fail(format!(
+                                        "Unknown escape '\\{}' in class",
+                                        esc
+                                    ));
+                                }
+                                low = esc;
+                            }
+                        }
+                    } else {
+                        low = self.chars[self.pos];
+                        self.pos += 1;
+                    }
+                    if self.peek() == '-'
+                        && self.peek_at(1) != ']'
+                        && self.peek_at(1) != '\0'
+                    {
+                        self.pos += 1; // -
+                        let high: char;
+                        if self.peek() == '\\' {
+                            self.pos += 1;
+                            if self.pos >= self.chars.len() {
+                                return self.fail(
+                                    "Trailing backslash in character class".to_string(),
+                                );
+                            }
+                            let esc = self.chars[self.pos];
+                            self.pos += 1;
+                            high = match self.escaped_char(esc)? {
+                                Some(escaped) => escaped,
+                                None => esc,
+                            };
+                        } else {
+                            high = self.chars[self.pos];
+                            self.pos += 1;
+                        }
+                        if high < low {
+                            return self.fail(format!(
+                                "Invalid range '{}-{}' in character class",
+                                low, high
+                            ));
+                        }
+                        items.push(RotReClassItem::Range(low, high));
+                    } else {
+                        items.push(RotReClassItem::Range(low, low));
+                    }
+                }
+                Ok(RotReNode::Char(RotReClass { items, negated }))
+            }
+        }
+
+        struct RotReMatch {
+            start: usize,
+            end: usize,
+            groups: Vec<Option<(usize, usize)>>,
+            names: Vec<(String, usize)>,
+        }
+
+
+        // Thompson NFA program + backtracking matcher, mirroring
+        // RotRegex.kt instruction for instruction (including the
+        // epsilon-loop visited guard and the 200k step budget).
+        #[derive(Clone)]
+        enum RotReInstr {
+            Char(RotReClass),
+            AnyChar,
+            Split(usize, usize),
+            Jump(usize),
+            Save(usize),
+            Assert(RotReAssert),
+            Match,
+        }
+
+        struct RotReCompiler {
+            program: Vec<RotReInstr>,
+        }
+
+        impl RotReCompiler {
+            fn emit(&mut self, instr: RotReInstr) -> usize {
+                self.program.push(instr);
+                self.program.len() - 1
+            }
+
+            fn compile_node(&mut self, node: &RotReNode) {
+                match node {
+                    RotReNode::Empty => {}
+                    RotReNode::Char(class) => {
+                        self.emit(RotReInstr::Char(class.clone()));
+                    }
+                    RotReNode::AnyChar => {
+                        self.emit(RotReInstr::AnyChar);
+                    }
+                    RotReNode::Assert(kind) => {
+                        self.emit(RotReInstr::Assert(kind.clone()));
+                    }
+                    RotReNode::Sequence(inner) => {
+                        for child in inner {
+                            self.compile_node(child);
+                        }
+                    }
+                    RotReNode::Alternate(branches) => self.compile_alternate(branches),
+                    RotReNode::Group(index, inner) => {
+                        if let Some(group) = index {
+                            self.emit(RotReInstr::Save(group * 2));
+                            self.compile_node(inner);
+                            self.emit(RotReInstr::Save(group * 2 + 1));
+                        } else {
+                            self.compile_node(inner);
+                        }
+                    }
+                    RotReNode::Repeat {
+                        node: inner,
+                        min,
+                        max,
+                        greedy,
+                    } => self.compile_repeat(inner, *min, *max, *greedy),
+                }
+            }
+
+            fn compile_alternate(&mut self, branches: &[RotReNode]) {
+                if branches.len() == 1 {
+                    self.compile_node(&branches[0]);
+                    return;
+                }
+                let mut jump_fixups = Vec::new();
+                for (index, branch) in branches.iter().enumerate() {
+                    if index == branches.len() - 1 {
+                        self.compile_node(branch);
+                    } else {
+                        let split_at = self.emit(RotReInstr::Split(0, 0));
+                        let branch_start = self.program.len();
+                        self.compile_node(branch);
+                        let jump_at = self.emit(RotReInstr::Jump(0));
+                        jump_fixups.push(jump_at);
+                        let next_start = self.program.len();
+                        self.program[split_at] = RotReInstr::Split(branch_start, next_start);
+                    }
+                }
+                let end = self.program.len();
+                for jump_at in jump_fixups {
+                    self.program[jump_at] = RotReInstr::Jump(end);
+                }
+            }
+
+            fn compile_repeat(
+                &mut self,
+                node: &RotReNode,
+                min: usize,
+                max: Option<usize>,
+                greedy: bool,
+            ) {
+                for _ in 0..min {
+                    self.compile_node(node);
+                }
+                match max {
+                    None => {
+                        // Star over the remaining copies.
+                        let split_at = self.emit(RotReInstr::Split(0, 0));
+                        let body_start = self.program.len();
+                        self.compile_node(node);
+                        self.emit(RotReInstr::Jump(split_at));
+                        let end = self.program.len();
+                        self.program[split_at] = if greedy {
+                            RotReInstr::Split(body_start, end)
+                        } else {
+                            RotReInstr::Split(end, body_start)
+                        };
+                    }
+                    Some(limit) => {
+                        // (limit - min) optional copies, nested so that
+                        // skipping one skips the rest.
+                        let mut splits = Vec::new();
+                        for _ in min..limit {
+                            let split_at = self.emit(RotReInstr::Split(0, 0));
+                            splits.push(split_at);
+                            let body_start = self.program.len();
+                            self.program[split_at] = RotReInstr::Split(body_start, 0);
+                            self.compile_node(node);
+                        }
+                        let end = self.program.len();
+                        for split_at in splits {
+                            if let RotReInstr::Split(first, _) = self.program[split_at] {
+                                self.program[split_at] = if greedy {
+                                    RotReInstr::Split(first, end)
+                                } else {
+                                    RotReInstr::Split(end, first)
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn rot_re_assert_holds(kind: &RotReAssert, input: &[char], position: usize) -> bool {
+            match kind {
+                RotReAssert::StartText => position == 0,
+                RotReAssert::EndText => position == input.len(),
+                // No multiline flag on the builtin surface.
+                RotReAssert::StartLine => position == 0,
+                RotReAssert::EndLine => position == input.len(),
+                RotReAssert::WordBoundary => rot_re_is_boundary(input, position),
+                RotReAssert::NotWordBoundary => !rot_re_is_boundary(input, position),
+            }
+        }
+
+        fn rot_re_is_boundary(input: &[char], position: usize) -> bool {
+            let before = position > 0 && rot_re_is_word(input[position - 1]);
+            let after = position < input.len() && rot_re_is_word(input[position]);
+            before != after
+        }
+
+        /// Runs the program anchored at `start`; returns capture slots.
+        fn rot_re_run_at(
+            program: &[RotReInstr],
+            group_count: usize,
+            input: &[char],
+            start: usize,
+        ) -> Option<Vec<Option<(usize, usize)>>> {
+            let slot_count = (group_count + 1) * 2;
+            let mut slots: Vec<i64> = vec![-1; slot_count];
+            slots[0] = start as i64;
+            // Backtrack frames: (pc, position, slots).
+            let mut stack: Vec<(usize, usize, Vec<i64>)> = Vec::new();
+            let mut pc = 0usize;
+            let mut position = start;
+            let mut steps = 0usize;
+            let mut visited: Vec<(usize, usize)> = Vec::new();
+            loop {
+                steps += 1;
+                if steps > 200_000 {
+                    return None;
+                }
+                match &program[pc] {
+                    RotReInstr::Char(class) => {
+                        if position < input.len() && class.matches(input[position]) {
+                            position += 1;
+                            pc += 1;
+                            visited.clear();
+                        } else if let Some((next_pc, next_pos, next_slots)) = stack.pop() {
+                            pc = next_pc;
+                            position = next_pos;
+                            slots = next_slots;
+                        } else {
+                            return None;
+                        }
+                    }
+                    RotReInstr::AnyChar => {
+                        if position < input.len() && input[position] != '\n' {
+                            position += 1;
+                            pc += 1;
+                            visited.clear();
+                        } else if let Some((next_pc, next_pos, next_slots)) = stack.pop() {
+                            pc = next_pc;
+                            position = next_pos;
+                            slots = next_slots;
+                        } else {
+                            return None;
+                        }
+                    }
+                    RotReInstr::Split(first, second) => {
+                        if visited.contains(&(pc, position)) {
+                            pc = *second;
+                        } else {
+                            visited.push((pc, position));
+                            stack.push((*second, position, slots.clone()));
+                            pc = *first;
+                        }
+                    }
+                    RotReInstr::Jump(target) => {
+                        if visited.contains(&(pc, position)) {
+                            match stack.pop() {
+                                Some((next_pc, next_pos, next_slots)) => {
+                                    pc = next_pc;
+                                    position = next_pos;
+                                    slots = next_slots;
+                                }
+                                None => return None,
+                            }
+                        } else {
+                            visited.push((pc, position));
+                            pc = *target;
+                        }
+                    }
+                    RotReInstr::Save(slot) => {
+                        slots[*slot] = position as i64;
+                        pc += 1;
+                    }
+                    RotReInstr::Assert(kind) => {
+                        if rot_re_assert_holds(kind, input, position) {
+                            pc += 1;
+                        } else if let Some((next_pc, next_pos, next_slots)) = stack.pop() {
+                            pc = next_pc;
+                            position = next_pos;
+                            slots = next_slots;
+                        } else {
+                            return None;
+                        }
+                    }
+                    RotReInstr::Match => {
+                        slots[1] = position as i64;
+                        let groups = (0..=group_count)
+                            .map(|group| {
+                                let s = slots[group * 2];
+                                let e = slots[group * 2 + 1];
+                                if s >= 0 && e >= s {
+                                    Some((s as usize, e as usize))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        return Some(groups);
+                    }
+                }
+            }
+        }
+
+        struct RotRegexCompiled {
+            program: Vec<RotReInstr>,
+            group_count: usize,
+            group_names: Vec<(String, usize)>,
+        }
+
+        fn rot_regex_compile(pattern: &str) -> Result<RotRegexCompiled, String> {
+            let mut parser = RotReParser {
+                chars: pattern.chars().collect(),
+                pos: 0,
+                group_count: 0,
+                group_names: Vec::new(),
+            };
+            let root = parser.parse()?;
+            let mut compiler = RotReCompiler { program: Vec::new() };
+            compiler.compile_node(&root);
+            compiler.emit(RotReInstr::Match);
+            Ok(RotRegexCompiled {
+                program: compiler.program,
+                group_count: parser.group_count,
+                group_names: parser.group_names,
+            })
+        }
+
+        fn rot_regex_find_from(
+            compiled: &RotRegexCompiled,
+            input: &[char],
+            start_at: usize,
+        ) -> Option<RotReMatch> {
+            let mut start = start_at.min(input.len());
+            while start <= input.len() {
+                if let Some(groups) =
+                    rot_re_run_at(&compiled.program, compiled.group_count, input, start)
+                {
+                    let (match_start, end) = groups[0].unwrap_or((start, start));
+                    return Some(RotReMatch {
+                        start: match_start,
+                        end,
+                        groups,
+                        names: compiled.group_names.clone(),
+                    });
+                }
+                start += 1;
+            }
+            None
+        }
+
+        fn rot_regex_slice(input: &[char], start: usize, end: usize) -> String {
+            input[start..end].iter().collect()
+        }
+
+        fn rot_regex_expand(
+            replacement: &str,
+            input: &[char],
+            found: &RotReMatch,
+        ) -> String {
+            let chars: Vec<char> = replacement.chars().collect();
+            let dollar = '\u{24}';
+            let mut out = String::new();
+            let mut i = 0usize;
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch != dollar || i + 1 >= chars.len() {
+                    out.push(ch);
+                    i += 1;
+                    continue;
+                }
+                let next = chars[i + 1];
+                if next == dollar {
+                    out.push(dollar);
+                    i += 2;
+                } else if next == '{' {
+                    let mut close = i + 2;
+                    while close < chars.len() && chars[close] != '}' {
+                        close += 1;
+                    }
+                    if close >= chars.len() {
+                        out.push(ch);
+                        i += 1;
+                    } else {
+                        let name: String = chars[i + 2..close].iter().collect();
+                        out.push_str(&rot_regex_group_text(&name, input, found));
+                        i = close + 1;
+                    }
+                } else if next.is_ascii_digit() {
+                    let mut j = i + 1;
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let name: String = chars[i + 1..j].iter().collect();
+                    out.push_str(&rot_regex_group_text(&name, input, found));
+                    i = j;
+                } else if next.is_alphabetic() || next == '_' {
+                    let mut j = i + 1;
+                    while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                        j += 1;
+                    }
+                    let name: String = chars[i + 1..j].iter().collect();
+                    out.push_str(&rot_regex_group_text(&name, input, found));
+                    i = j;
+                } else {
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+            out
+        }
+
+        fn rot_regex_group_text(name: &str, input: &[char], found: &RotReMatch) -> String {
+            let index = match name.parse::<usize>() {
+                Ok(index) => Some(index),
+                Err(_) => found
+                    .names
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, index)| *index),
+            };
+            match index.and_then(|i| found.groups.get(i).copied().flatten()) {
+                Some((start, end)) => rot_regex_slice(input, start, end),
+                None => String::new(),
+            }
+        }
+
+        pub fn rot_regex_matches(pattern: &str, text: &str) -> Result<bool, String> {
+            let compiled = rot_regex_compile(pattern)?;
+            let input: Vec<char> = text.chars().collect();
+            match rot_re_run_at(&compiled.program, compiled.group_count, &input, 0) {
+                Some(groups) => Ok(groups[0].map(|(_, end)| end) == Some(input.len())),
+                None => Ok(false),
+            }
+        }
+
+        pub fn rot_regex_find(pattern: &str, text: &str) -> Result<Option<String>, String> {
+            let compiled = rot_regex_compile(pattern)?;
+            let input: Vec<char> = text.chars().collect();
+            Ok(rot_regex_find_from(&compiled, &input, 0)
+                .map(|found| rot_regex_slice(&input, found.start, found.end)))
+        }
+
+        pub fn rot_regex_replace(
+            pattern: &str,
+            text: &str,
+            replacement: &str,
+        ) -> Result<String, String> {
+            let compiled = rot_regex_compile(pattern)?;
+            let input: Vec<char> = text.chars().collect();
+            let mut out = String::new();
+            let mut position = 0usize;
+            while position <= input.len() {
+                match rot_regex_find_from(&compiled, &input, position) {
+                    Some(found) => {
+                        out.push_str(&rot_regex_slice(&input, position, found.start));
+                        out.push_str(&rot_regex_expand(replacement, &input, &found));
+                        position = if found.end > found.start {
+                            found.end
+                        } else {
+                            // Empty match: copy one char and move past it,
+                            // mirroring findAll/replaceAll in the VM.
+                            if found.end < input.len() {
+                                out.push(input[found.end]);
+                            }
+                            found.end + 1
+                        };
+                    }
+                    None => break,
+                }
+            }
+            if position <= input.len() {
+                out.push_str(&rot_regex_slice(&input, position, input.len()));
+            }
+            Ok(out)
         }
         """.trimIndent() + "\n"
 }
