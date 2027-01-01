@@ -62,13 +62,26 @@ public val captureVariants: List<CaptureVariant> =
         },
         CaptureVariant("editor-assets", 1600, 1000) { state ->
             state.togglePanel(EditorPanel.Assets)
-            state.assetBrowser.setQuery("crate")
-            state.assetBrowser.select("assets/models/crate.ma3dmesh")
+            state.assetStudio.setQuery("crate")
+            state.assetStudio.select("assets/models/crate.ma3dmesh")
+            state.refresh()
+        },
+        CaptureVariant("editor-assets-grid", 1600, 1000) { state ->
+            state.applyLayoutPresetById("level-design")
+            state.assetStudio.select("assets/materials/ground.ma3dmat")
             state.refresh()
         },
         CaptureVariant("editor-frame-profiler", 1600, 1000) { state ->
+            // Real measured viewport frames, not a seeded window.
+            state.renderRealProfilerFrames(60)
             state.togglePanel(EditorPanel.FrameProfiler)
             state.activatePanelTab(EditorPanel.FrameProfiler)
+        },
+        CaptureVariant("editor-live-profiler", 1600, 1000) { state ->
+            state.renderRealProfilerFrames(90)
+            state.saveProfilerBaseline()
+            state.renderRealProfilerFrames(30)
+            state.togglePanel(EditorPanel.Profiler)
         },
         CaptureVariant("editor-visual-script", 1600, 1000) { state ->
             state.activatePanelTab(EditorPanel.VisualScript)
@@ -87,7 +100,32 @@ public val captureVariants: List<CaptureVariant> =
             state.visualScript.undo()
         },
         CaptureVariant("editor-deep-inspector", 1600, 1000) { state ->
+            // Player is selected by default; its real components show.
             state.togglePanel(EditorPanel.DeepInspector)
+        },
+        CaptureVariant("editor-deep-inspector-light", 1600, 1000) { state ->
+            val sun =
+                state.session.scene.root
+                    .findByName("Sun")
+            if (sun != null) state.selectNodesUi(listOf(sun))
+            state.togglePanel(EditorPanel.DeepInspector)
+        },
+        CaptureVariant("editor-preferences-d2", 1600, 1000) { state ->
+            state.setTheme(dev.ma3d.editor.StudioThemeId.D2_MONO)
+            state.togglePanel(EditorPanel.Preferences)
+        },
+        CaptureVariant("editor-preferences-classic-es", 1600, 1000) { state ->
+            state.setTheme(dev.ma3d.editor.StudioThemeId.CLASSIC_DARK)
+            state.setLocale(dev.ma3d.editor.StudioLocale.ES)
+            state.togglePanel(EditorPanel.Preferences)
+        },
+        CaptureVariant("editor-command-palette", 1600, 1000) { state ->
+            state.openCommandPalette()
+            state.setCommandPaletteQuery("layout")
+        },
+        CaptureVariant("editor-layout-profiling", 1600, 1000) { state ->
+            state.renderRealProfilerFrames(45)
+            state.applyLayoutPresetById("profiling")
         },
         CaptureVariant("editor-console-commands", 1600, 1000) { state ->
             state.executeConsoleCommand("select Crate*")

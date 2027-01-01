@@ -96,41 +96,6 @@ public fun World.forEachQuery(
 /** Entities matching [spec] in an archetype world, ascending by index. */
 public fun ArchetypeWorld.query(spec: QuerySpec): List<Entity> = entities().filter { spec.matchesArchetype(this, it) }
 
-/** Three-component query, ascending by entity index. */
-public inline fun <reified A : Component, reified B : Component, reified C : Component> World.query3(
-    crossinline visitor: (Entity, A, B, C) -> Unit,
-) {
-    forEach<A> { entity, a ->
-        val b = get<B>(entity) ?: return@forEach
-        val c = get<C>(entity) ?: return@forEach
-        visitor(entity, a, b, c)
-    }
-}
-
-/** Four-component query, ascending by entity index. */
-public inline fun <
-    reified A : Component,
-    reified B : Component,
-    reified C : Component,
-    reified D : Component,
-> World.query4(
-    crossinline visitor: (Entity, A, B, C, D) -> Unit,
-) {
-    forEach<A> { entity, a ->
-        val b = get<B>(entity) ?: return@forEach
-        val c = get<C>(entity) ?: return@forEach
-        val d = get<D>(entity) ?: return@forEach
-        visitor(entity, a, b, c, d)
-    }
-}
-
-/** Collects query2 results into a list (snapshot semantics). */
-public inline fun <reified A : Component, reified B : Component> World.query2List(): List<Triple<Entity, A, B>> {
-    val out = mutableListOf<Triple<Entity, A, B>>()
-    query2<A, B> { entity, a, b -> out.add(Triple(entity, a, b)) }
-    return out
-}
-
 /** Component types present on an entity, sorted by qualified name. */
 public fun World.componentTypesOf(
     entity: Entity,

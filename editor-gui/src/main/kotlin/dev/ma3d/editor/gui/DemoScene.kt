@@ -3,12 +3,20 @@ package dev.ma3d.editor.gui
 import dev.ma3d.core.Scene
 import dev.ma3d.core.SceneNode
 import dev.ma3d.editor.AnimationCurve
+import dev.ma3d.editor.AssetImportSettings
+import dev.ma3d.editor.AssetKind
+import dev.ma3d.editor.AssetStudioSession
+import dev.ma3d.editor.ComponentSchemas
 import dev.ma3d.editor.EditorSession
+import dev.ma3d.editor.EntityComponentStore
 import dev.ma3d.editor.GraphNode
 import dev.ma3d.editor.GraphNodeKind
+import dev.ma3d.editor.ImportPresets
 import dev.ma3d.editor.Keyframe
 import dev.ma3d.editor.MaterialGraph
 import dev.ma3d.editor.ProjectEntry
+import dev.ma3d.editor.PropertyValue
+import dev.ma3d.editor.SourceAsset
 import dev.ma3d.editor.Timeline
 import dev.ma3d.editor.TimelineClip
 import dev.ma3d.editor.TimelineTrack
@@ -243,6 +251,294 @@ public object DemoScene {
             ProjectEntry("prefabs/crate_stack.ma3dprefab", "prefab", 5_512),
             ProjectEntry("prefabs/checkpoint.ma3dprefab", "prefab", 4_208),
         )
+
+    /**
+     * Demo source assets with real dependency edges (materials need
+     * textures, the scene needs prefabs/scripts) for the AssetStudio
+     * panel. Most are imported-clean; a few are dirty so the reimport
+     * queue and badges show real state.
+     */
+    public fun buildSourceAssets(): List<SourceAsset> {
+        fun asset(
+            path: String,
+            kind: AssetKind,
+            sizeBytes: Long,
+            dependencies: List<String> = emptyList(),
+            settings: AssetImportSettings = AssetImportSettings(),
+            dirty: Boolean = false,
+        ): SourceAsset {
+            val base =
+                SourceAsset(
+                    path = path,
+                    kind = kind,
+                    contentHash = AssetStudioSession.stableHash(path, sizeBytes),
+                    sizeBytes = sizeBytes,
+                    settings = settings,
+                    dependencies = dependencies,
+                )
+            return if (dirty) {
+                base
+            } else {
+                base.copy(lastImportedFingerprint = base.currentFingerprint())
+            }
+        }
+        return listOf(
+            asset("assets/models/player.ma3dmesh", AssetKind.MESH, 482_113),
+            asset("assets/models/crate.ma3dmesh", AssetKind.MESH, 18_204),
+            asset("assets/models/barrel.ma3dmesh", AssetKind.MESH, 21_877),
+            asset("assets/textures/ground_albedo.png", AssetKind.TEXTURE, 2_410_992),
+            asset(
+                "assets/textures/ground_normal.png",
+                AssetKind.TEXTURE,
+                1_882_340,
+                settings = ImportPresets.forNormalMap(AssetImportSettings()),
+            ),
+            asset(
+                "assets/textures/crate_albedo.png",
+                AssetKind.TEXTURE,
+                640_118,
+                dirty = true,
+            ),
+            asset("assets/audio/footstep_01.wav", AssetKind.AUDIO, 96_044),
+            asset("assets/audio/ambient_wind.ogg", AssetKind.AUDIO, 1_204_551),
+            asset(
+                "assets/materials/ground.ma3dmat",
+                AssetKind.UNKNOWN,
+                3_412,
+                dependencies =
+                    listOf(
+                        "assets/textures/ground_albedo.png",
+                        "assets/textures/ground_normal.png",
+                    ),
+            ),
+            asset(
+                "assets/materials/player.ma3dmat",
+                AssetKind.UNKNOWN,
+                4_096,
+                dependencies = listOf("assets/textures/crate_albedo.png"),
+            ),
+            asset(
+                "assets/materials/crate.ma3dmat",
+                AssetKind.UNKNOWN,
+                2_980,
+                dependencies = listOf("assets/textures/crate_albedo.png"),
+                dirty = true,
+            ),
+            asset(
+                "assets/scenes/demo_level.ma3dscene",
+                AssetKind.SCENE,
+                48_220,
+                dependencies =
+                    listOf(
+                        "assets/prefabs/crate_stack.ma3dprefab",
+                        "assets/prefabs/checkpoint.ma3dprefab",
+                        "assets/scripts/player_controller.rot",
+                    ),
+            ),
+            asset("assets/scenes/menu.ma3dscene", AssetKind.SCENE, 12_004),
+            asset("assets/scripts/player_controller.rot", AssetKind.SCRIPT, 8_731),
+            asset("assets/scripts/checkpoint.rot", AssetKind.SCRIPT, 3_205),
+            asset("assets/scripts/pickup.rot", AssetKind.SCRIPT, 2_640),
+            asset(
+                "assets/prefabs/crate_stack.ma3dprefab",
+                AssetKind.PREFAB,
+                5_512,
+                dependencies =
+                    listOf(
+                        "assets/models/crate.ma3dmesh",
+                        "assets/materials/crate.ma3dmat",
+                    ),
+            ),
+            asset(
+                "assets/prefabs/checkpoint.ma3dprefab",
+                AssetKind.PREFAB,
+                4_208,
+                dependencies = listOf("assets/scripts/checkpoint.rot"),
+            ),
+            asset("assets/fonts/ui_font.ttf", AssetKind.FONT, 212_480),
+            asset("assets/animations/player_walk.anim", AssetKind.ANIMATION, 88_120),
+        )
+    }
+
+    /**
+     * Attaches real components to demo entities so the deep inspector
+     * edits the selected entity (Sun is a Light, Player renders and runs
+     * a Rotlang script, crates are rigid bodies, …).
+     */
+    public fun seedEntityComponents(
+        session: EditorSession,
+        store: EntityComponentStore,
+    ) {
+        fun attach(
+            nodeName: String,
+            componentName: String,
+            values: Map<String, PropertyValue> = emptyMap(),
+        ) = attachComponent(session, store, nodeName, componentName, values)
+
+        attach(
+            "Sun",
+            "Light",
+            mapOf(
+                "intensity" to PropertyValue.FloatValue(2.5),
+                "color" to PropertyValue.ColorValue(0xFFE3B3),
+            ),
+        )
+        attach(
+            "SkyLight",
+            "Light",
+            mapOf("intensity" to PropertyValue.FloatValue(0.6)),
+        )
+        attach(
+            "MainCamera",
+            "Camera",
+            mapOf("fovDegrees" to PropertyValue.FloatValue(55.0)),
+        )
+        attach(
+            "Ground",
+            "MeshRenderer",
+            mapOf(
+                "material" to PropertyValue.AssetRefValue("assets/materials/ground.ma3dmat"),
+                "roughness" to PropertyValue.FloatValue(0.9),
+            ),
+        )
+        attach(
+            "Ground",
+            "Collider",
+            mapOf(
+                "size" to PropertyValue.Vec3Value(24f, 1f, 24f),
+            ),
+        )
+        attach(
+            "Player",
+            "MeshRenderer",
+            mapOf(
+                "mesh" to PropertyValue.AssetRefValue("assets/models/player.ma3dmesh"),
+                "material" to PropertyValue.AssetRefValue("assets/materials/player.ma3dmat"),
+                "roughness" to PropertyValue.FloatValue(0.42),
+            ),
+        )
+        attach(
+            "Player",
+            "Script",
+            mapOf(
+                "source" to PropertyValue.AssetRefValue("assets/scripts/player_controller.rot"),
+                "target" to PropertyValue.StringValue("Root/Gameplay/Checkpoint"),
+                "speed" to PropertyValue.FloatValue(5.5),
+                "health" to PropertyValue.IntValue(120),
+            ),
+        )
+        attach(
+            "Player",
+            "Collider",
+            mapOf("shape" to PropertyValue.EnumValue("Capsule")),
+        )
+        attach(
+            "Player",
+            "Animation",
+            mapOf(
+                "clip" to PropertyValue.AssetRefValue("assets/animations/player_walk.anim"),
+            ),
+        )
+        seedPropComponents(session, store)
+        attach(
+            "Checkpoint",
+            "Script",
+            mapOf(
+                "source" to PropertyValue.AssetRefValue("assets/scripts/checkpoint.rot"),
+            ),
+        )
+        attach(
+            "Checkpoint",
+            "Collider",
+            mapOf("isTrigger" to PropertyValue.BoolValue(true)),
+        )
+        attach(
+            "Pickup_Health",
+            "Script",
+            mapOf(
+                "source" to PropertyValue.AssetRefValue("assets/scripts/pickup.rot"),
+                "health" to PropertyValue.IntValue(25),
+            ),
+        )
+        attach(
+            "Trigger_Intro",
+            "Collider",
+            mapOf(
+                "isTrigger" to PropertyValue.BoolValue(true),
+                "size" to PropertyValue.Vec3Value(5f, 2.4f, 1.2f),
+            ),
+        )
+    }
+
+    private fun attachComponent(
+        session: EditorSession,
+        store: EntityComponentStore,
+        nodeName: String,
+        componentName: String,
+        values: Map<String, PropertyValue> = emptyMap(),
+    ) {
+        val target = session.scene.root.findByName(nodeName) ?: return
+        val schema = ComponentSchemas.byName(componentName) ?: return
+        store.attach(target, schema.defaultData())
+        for ((field, value) in values) {
+            store.setProperty(target, componentName, field, value)
+        }
+    }
+
+    /** Crates and barrels: mesh, rigid body and collider per prop. */
+    private fun seedPropComponents(
+        session: EditorSession,
+        store: EntityComponentStore,
+    ) {
+        for ((crate, mass) in listOf("Crate_A" to 4.0, "Crate_B" to 4.0, "Crate_C" to 2.5)) {
+            attachComponent(
+                session,
+                store,
+                crate,
+                "MeshRenderer",
+                mapOf(
+                    "mesh" to PropertyValue.AssetRefValue("assets/models/crate.ma3dmesh"),
+                    "material" to PropertyValue.AssetRefValue("assets/materials/crate.ma3dmat"),
+                    "roughness" to PropertyValue.FloatValue(0.7),
+                ),
+            )
+            attachComponent(
+                session,
+                store,
+                crate,
+                "RigidBody",
+                mapOf("mass" to PropertyValue.FloatValue(mass)),
+            )
+            attachComponent(session, store, crate, "Collider")
+        }
+        for (barrel in listOf("Barrel", "Barrel_2")) {
+            attachComponent(
+                session,
+                store,
+                barrel,
+                "MeshRenderer",
+                mapOf(
+                    "mesh" to PropertyValue.AssetRefValue("assets/models/barrel.ma3dmesh"),
+                    "roughness" to PropertyValue.FloatValue(0.35),
+                    "metallic" to PropertyValue.FloatValue(0.8),
+                ),
+            )
+            attachComponent(
+                session,
+                store,
+                barrel,
+                "RigidBody",
+                mapOf("mass" to PropertyValue.FloatValue(12.0)),
+            )
+            attachComponent(
+                session,
+                store,
+                barrel,
+                "Collider",
+                mapOf("shape" to PropertyValue.EnumValue("Capsule")),
+            )
+        }
+    }
 
     /** Console lines the editor starts with, so the panel is never blank. */
     public fun seedConsole(log: ConsoleLog) {

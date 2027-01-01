@@ -62,6 +62,15 @@ public enum class EditorAction(
     ToggleProfiler("Profiler", null, "View"),
     ToggleAssets("Assets", null, "View"),
     ToggleFrameProfiler("Frame Profiler", null, "View"),
+    ToggleVisualScript("Visual Script", null, "View"),
+    ToggleHistory("History", null, "View"),
+    ToggleDeepInspector("Inspector+", null, "View"),
+    TogglePreferences("Preferences", KeyChord(",", ctrl = true), "View"),
+    OpenCommandPalette(
+        "Command Palette",
+        KeyChord("p", ctrl = true, alt = true),
+        "View",
+    ),
     ResetLayout("Reset Layout", null, "View"),
 
     ShowShortcuts("Keyboard Shortcuts", KeyChord("f1"), "Help"),
@@ -95,6 +104,10 @@ public enum class EditorAction(
                 ToggleProfiler -> EditorPanel.Profiler
                 ToggleAssets -> EditorPanel.Assets
                 ToggleFrameProfiler -> EditorPanel.FrameProfiler
+                ToggleVisualScript -> EditorPanel.VisualScript
+                ToggleHistory -> EditorPanel.History
+                ToggleDeepInspector -> EditorPanel.DeepInspector
+                TogglePreferences -> EditorPanel.Preferences
                 else -> null
             }
 
