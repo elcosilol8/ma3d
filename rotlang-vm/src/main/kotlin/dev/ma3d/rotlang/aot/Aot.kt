@@ -3,7 +3,12 @@ package dev.ma3d.rotlang.aot
 import dev.ma3d.rotlang.HostRegistry
 import dev.ma3d.rotlang.HostSignature
 import dev.ma3d.rotlang.RotValue
+import dev.ma3d.rotlang.vm.CompileOptions
 import dev.ma3d.rotlang.vm.CompileResult
+import dev.ma3d.rotlang.vm.LinkResult
+import dev.ma3d.rotlang.vm.LinkedModuleInfo
+import dev.ma3d.rotlang.vm.ModuleLinker
+import dev.ma3d.rotlang.vm.ModuleSource
 import dev.ma3d.rotlang.vm.ParseResult
 import dev.ma3d.rotlang.vm.Program
 import dev.ma3d.rotlang.vm.Rotlang
@@ -51,16 +56,33 @@ import dev.ma3d.rotlang.vm.SourceSpan
  *   that path is generated but not yet execution-verified (see warnings).
  * - Generators (`yield`): the VM collects eagerly into a list, and the
  *   generated Rust does the same, including `yield` inside `try`/`match`.
+ * - Suspend functions/lambdas and the coroutine intrinsics: each
+ *   suspend unit lowers to an explicit state machine (frame + step
+ *   function) driven by a Rust port of the VM's deterministic tick
+ *   scheduler (structured concurrency, cancellation, channels,
+ *   `withTimeout`, typed result maps). Binaries drain the scheduler
+ *   after the initializer/main; libraries expose
+ *   `ma3d_rot_advance`/`ma3d_rot_run_until_idle` so the host owns time,
+ *   exactly like `ScriptModule.advanceCoroutines` on the VM.
+ * - Named arguments on every call kind (direct, closure value, host,
+ *   builtin, coroutine intrinsic), resolved against the declared
+ *   parameter names the checker uses.
+ * - `import` through [RotlangAot.generateLinked]: the module linker
+ *   merges the graph (mangled names, dependency-ordered initializers)
+ *   before codegen, so multi-file games export as one Rust file.
+ * - Function values through the host bridge as handles: script
+ *   closures reach the host callable via
+ *   [AotNativeLibrary.callFunction], and Kotlin callbacks enter the
+ *   script as callable values (see [AotCallbackRegistry]).
  * - The `jsonParse`/`jsonStringify` and `regexMatch`/`regexFind`/
  *   `regexReplace` builtins, via a JSON reader/writer and a Thompson-NFA
  *   regex engine embedded in the Rust runtime mirroring `RotJson` /
  *   `RotRegex` semantics (step budget included).
  *
  * ## Not supported yet (reported as diagnostics, never silently miscompiled)
- * - `import` (needs the module linker to run before AOT), named
- *   arguments on closure calls, and suspend functions/lambdas plus
- *   the coroutine intrinsics (the deterministic scheduler has no Rust
- *   counterpart yet; coroutine code uses the bytecode export).
+ * - An `import` that reaches codegen unlinked (use
+ *   [RotlangAot.generateLinked]), and break/continue crossing a
+ *   match expression inside a suspend function.
  *
  * ## Trade-offs
  * - **Memory / GC**: values are a tagged enum; heap payloads (strings,
@@ -170,6 +192,10 @@ public data class AotOutput(
     public val hostFunctions: List<HostSignature> = emptyList(),
     /** Non-fatal notes (partial paths, semantic divergences to be aware of). */
     public val warnings: List<String>,
+    /** Modules merged by [RotlangAot.generateLinked], dependency order. */
+    public val linkedModules: List<LinkedModuleInfo> = emptyList(),
+    /** True when the program uses suspend/coroutines (scheduler emitted). */
+    public val usesCoroutines: Boolean = false,
 )
 
 /** AOT generation outcome: artifacts or every diagnostic found. */
@@ -195,8 +221,11 @@ public object RotlangAot {
     /** One-paragraph subset summary for tooling/CLI display. */
     public val subsetSummary: String =
         "Functions, val/var, control flow, strings, lists/maps, closures, match, " +
-            "try/catch/throw, generators, json/regex and ${supportedBuiltins.size} " +
-            "builtins and declared host functions via the registered callback; no imports or suspend/coroutines yet."
+            "try/catch/throw, generators, suspend/coroutines on the deterministic " +
+            "tick scheduler, named arguments on every call kind, linked imports, " +
+            "function handles through the host bridge, json/regex and " +
+            "${supportedBuiltins.size} builtins and declared host functions via " +
+            "the registered callback."
 
     /** Generates Rust for Rotlang [source]; see the package docs for the subset. */
     public fun generate(
@@ -204,25 +233,8 @@ public object RotlangAot {
         options: AotOptions = AotOptions(),
     ): AotResult {
         if (options.validateWithVmCompiler) {
-            val validationRegistry = HostRegistry()
-            for (signature in options.hostFunctions) {
-                if (!validationRegistry.isRegistered(signature.name)) {
-                    validationRegistry.register(signature) { defaultHostValue(signature.returnTypeName) }
-                }
-            }
-            when (val compiled = Rotlang.compile(source, validationRegistry)) {
-                is CompileResult.Ok -> Unit
-                is CompileResult.Failed ->
-                    return AotResult.Failed(
-                        compiled.errors.map { error ->
-                            AotDiagnostic(
-                                error.message +
-                                    " (AOT validation runs the VM checker with the declared host functions)",
-                                error.span,
-                            )
-                        },
-                    )
-            }
+            val failure = validate(source, options, moduleSource = null)
+            if (failure != null) return failure
         }
         val program =
             when (val parsed = Rotlang.parse(source)) {
@@ -231,6 +243,77 @@ public object RotlangAot {
                     return AotResult.Failed(listOf(AotDiagnostic(parsed.error.message, parsed.error.span)))
             }
         return generateProgram(program, options)
+    }
+
+    /**
+     * Generates Rust for [source] with its `import` graph resolved
+     * through [moduleSource] (in-memory, file-backed, or the stdlib
+     * source from rotlang-stdlib). The linker merges every module into
+     * one program with mangled names and dependency-ordered
+     * initializers, the checker validates the linked program, and
+     * codegen emits a single self-contained Rust file; the merged
+     * modules are reported in [AotOutput.linkedModules]. Link errors
+     * (unknown module, cycle, missing export) are diagnostics, never
+     * a partial export.
+     */
+    public fun generateLinked(
+        source: String,
+        moduleSource: ModuleSource,
+        options: AotOptions = AotOptions(),
+    ): AotResult {
+        if (options.validateWithVmCompiler) {
+            val failure = validate(source, options, moduleSource)
+            if (failure != null) return failure
+        }
+        return when (val linked = ModuleLinker.linkSource(source, moduleSource)) {
+            is LinkResult.Ok ->
+                when (val generated = generateProgram(linked.program, options)) {
+                    is AotResult.Ok ->
+                        AotResult.Ok(generated.output.copy(linkedModules = linked.modules))
+                    is AotResult.Failed -> generated
+                }
+            is LinkResult.Failed ->
+                AotResult.Failed(
+                    linked.errors.map { error -> AotDiagnostic(error.message, error.span) },
+                )
+        }
+    }
+
+    private fun validate(
+        source: String,
+        options: AotOptions,
+        moduleSource: ModuleSource?,
+    ): AotResult.Failed? {
+        val validationRegistry = HostRegistry()
+        for (signature in options.hostFunctions) {
+            if (!validationRegistry.isRegistered(signature.name)) {
+                validationRegistry.register(signature) { defaultHostValue(signature.returnTypeName) }
+            }
+        }
+        val compileOptions =
+            if (moduleSource != null) {
+                CompileOptions(moduleSource = moduleSource)
+            } else {
+                CompileOptions()
+            }
+        return when (val compiled = Rotlang.compile(source, validationRegistry, compileOptions)) {
+            is CompileResult.Ok -> null
+            is CompileResult.Failed ->
+                AotResult.Failed(
+                    compiled.errors.map { error ->
+                        AotDiagnostic(
+                            error.message +
+                                if (error.message.contains("needs a module source")) {
+                                    "; use RotlangAot.generateLinked(source, moduleSource, options) " +
+                                        "so imports are linked before AOT codegen"
+                                } else {
+                                    " (AOT validation runs the VM checker with the declared host functions)"
+                                },
+                            error.span,
+                        )
+                    },
+                )
+        }
     }
 
     /**
