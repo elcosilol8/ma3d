@@ -226,6 +226,44 @@ internal object Help {
                 examples = listOf("ma3d rot run scripts/main.rot", "ma3d rot docs clamp"),
             ),
             CommandHelp(
+                name = "registry",
+                summary = "search the open Rotlang package registry index",
+                usage = "ma3d registry search <query> [--index <file>]",
+                options = Wave6Commands.registrySpecs,
+                details =
+                    listOf(
+                        "Searches a registry index file (ma3d-registry/1 text format,",
+                        "servable as static HTTPS files). Open registry first, paid",
+                        "asset store later; nothing is published to Maven.",
+                    ),
+                examples = listOf("ma3d registry search pathfinding --index registry.txt"),
+            ),
+            CommandHelp(
+                name = "migrate-api",
+                summary = "apply built-in 0.x API migrations to a Rotlang file",
+                usage = "ma3d migrate-api <file.rot> [--from <v>] [--to <v>] [--write]",
+                options = Wave6Commands.migrateApiSpecs,
+                details =
+                    listOf(
+                        "Semver: 0.x may break between minors, always with a migration.",
+                        "Token-aware renames; strings and comments are never rewritten.",
+                        "Dry run by default; --write applies.",
+                    ),
+                examples = listOf("ma3d migrate-api scripts/main.rot --from 0.1.0 --write"),
+            ),
+            CommandHelp(
+                name = "fuzz",
+                summary = "deterministic importer fuzzing (PNG/KTX2/EXR/Ogg/glTF)",
+                usage = "ma3d fuzz [--iterations <n>] [--seed <n>] [target]",
+                options = Wave6Commands.fuzzSpecs,
+                details =
+                    listOf(
+                        "Mutates seed inputs with a seeded RNG; clean rejections are",
+                        "expected, crashes fail the command. Same seed, same run.",
+                    ),
+                examples = listOf("ma3d fuzz --iterations 2000", "ma3d fuzz gltf-rig"),
+            ),
+            CommandHelp(
                 name = "help",
                 summary = "show this help, or help for one command",
                 usage = "ma3d help [command]",

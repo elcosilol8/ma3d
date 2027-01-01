@@ -33,6 +33,7 @@ tasks.jar {
 
 dependencies {
     implementation(project(":assets"))
+    implementation(project(":content"))
     implementation(project(":rotlang"))
     implementation(project(":rotlang-vm"))
     implementation(project(":rotlang-stdlib"))
