@@ -1,0 +1,23 @@
+[package]
+name = "ma3d-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Ma3d native core FFI: stable C ABI + raw JNI shim over the Rust systems (ADR-0044)"
+
+[lints]
+workspace = true
+
+[lib]
+name = "ma3d_native"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+ma3d-core-ecs = { path = "../ma3d-core-ecs" }
+ma3d-physics = { path = "../ma3d-physics" }
+ma3d-jobs = { path = "../ma3d-jobs" }
+ma3d-audio-dsp = { path = "../ma3d-audio-dsp" }
+ma3d-codecs = { path = "../ma3d-codecs" }
+ma3d-net = { path = "../ma3d-net" }
+ma3d-render-core = { path = "../ma3d-render-core" }
