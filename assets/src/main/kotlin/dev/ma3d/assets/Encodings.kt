@@ -235,58 +235,42 @@ public object Encodings {
     public fun isValidUtf8(bytes: ByteArray): Boolean {
         var i = 0
         while (i < bytes.size) {
-            val first = bytes[i].toInt() and 0xFF
-            when {
-                first < 0x80 -> i++
-                first in 0xC2..0xDF -> {
-                    if (i + 1 >= bytes.size || !isContinuation(bytes[i + 1])) return false
-                    i += 2
-                }
-                first == 0xE0 -> {
-                    if (i + 2 >= bytes.size) return false
-                    val second = bytes[i + 1].toInt() and 0xFF
-                    if (second !in 0xA0..0xBF || !isContinuation(bytes[i + 2])) return false
-                    i += 3
-                }
-                first in 0xE1..0xEC || first in 0xEE..0xEF -> {
-                    if (i + 2 >= bytes.size) return false
-                    if (!isContinuation(bytes[i + 1]) || !isContinuation(bytes[i + 2])) return false
-                    i += 3
-                }
-                first == 0xED -> {
-                    if (i + 2 >= bytes.size) return false
-                    val second = bytes[i + 1].toInt() and 0xFF
-                    if (second !in 0x80..0x9F || !isContinuation(bytes[i + 2])) return false
-                    i += 3
-                }
-                first == 0xF0 -> {
-                    if (i + 3 >= bytes.size) return false
-                    val second = bytes[i + 1].toInt() and 0xFF
-                    if (second !in 0x90..0xBF) return false
-                    if (!isContinuation(bytes[i + 2]) || !isContinuation(bytes[i + 3])) return false
-                    i += 4
-                }
-                first in 0xF1..0xF3 -> {
-                    if (i + 3 >= bytes.size) return false
-                    if (!isContinuation(bytes[i + 1]) ||
-                        !isContinuation(bytes[i + 2]) ||
-                        !isContinuation(bytes[i + 3])
-                    ) {
-                        return false
-                    }
-                    i += 4
-                }
-                first == 0xF4 -> {
-                    if (i + 3 >= bytes.size) return false
-                    val second = bytes[i + 1].toInt() and 0xFF
-                    if (second !in 0x80..0x8F) return false
-                    if (!isContinuation(bytes[i + 2]) || !isContinuation(bytes[i + 3])) return false
-                    i += 4
-                }
-                else -> return false
-            }
+            val length = utf8SequenceLength(bytes, i)
+            if (length < 0) return false
+            i += length
         }
         return true
+    }
+
+    /**
+     * Length of the UTF-8 sequence starting at [index], or -1 when invalid.
+     * The second byte range encodes the overlong/surrogate/range rules:
+     * E0 needs A0..BF, ED needs 80..9F (no surrogates), F0 needs 90..BF
+     * and F4 needs 80..8F (cap at U+10FFFF).
+     */
+    private fun utf8SequenceLength(
+        bytes: ByteArray,
+        index: Int,
+    ): Int {
+        val first = bytes[index].toInt() and 0xFF
+        val (length, secondRange) =
+            when {
+                first < 0x80 -> return 1
+                first in 0xC2..0xDF -> 2 to 0x80..0xBF
+                first == 0xE0 -> 3 to 0xA0..0xBF
+                first in 0xE1..0xEC || first in 0xEE..0xEF -> 3 to 0x80..0xBF
+                first == 0xED -> 3 to 0x80..0x9F
+                first == 0xF0 -> 4 to 0x90..0xBF
+                first in 0xF1..0xF3 -> 4 to 0x80..0xBF
+                first == 0xF4 -> 4 to 0x80..0x8F
+                else -> return -1
+            }
+        if (index + length > bytes.size) return -1
+        if ((bytes[index + 1].toInt() and 0xFF) !in secondRange) return -1
+        for (offset in 2 until length) {
+            if (!isContinuation(bytes[index + offset])) return -1
+        }
+        return length
     }
 
     private fun isContinuation(byte: Byte): Boolean = (byte.toInt() and 0xC0) == 0x80
