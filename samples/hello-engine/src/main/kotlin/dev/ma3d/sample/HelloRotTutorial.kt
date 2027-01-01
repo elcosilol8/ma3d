@@ -196,9 +196,9 @@ public class HelloRotTutorial(
             }
         }
 
-    private fun longGlobal(name: String): Long = (module.global(name) as? RotValue.IntValue)?.value ?: 0L
+    internal fun longGlobal(name: String): Long = (module.global(name) as? RotValue.IntValue)?.value ?: 0L
 
-    private fun callScript(
+    internal fun callScript(
         name: String,
         vararg args: RotValue,
     ): RotValue =

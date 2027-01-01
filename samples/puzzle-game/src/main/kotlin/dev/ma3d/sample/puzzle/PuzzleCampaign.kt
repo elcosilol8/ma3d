@@ -1,9 +1,13 @@
 package dev.ma3d.sample.puzzle
 
 /*
- * The 2D flagship campaign: twenty hand-built levels in five worlds
- * (Meadow, Cavern, Ember Deep, Frostveil, Skyfall) with themes, hints,
- * par times and star gates. Wave 6 added Frostveil and Skyfall; the
+ * The 2D flagship campaign: thirty-two hand-built levels in eight
+ * worlds (Meadow, Cavern, Ember Deep, Frostveil, Skyfall, Emberfall
+ * Depths, Shardhold Road, Dawn Eternal) with themes, hints, par
+ * times and star gates. Wave 6 added Frostveil and Skyfall; wave 7
+ * added the Emberfall Depths under the flagship RPG's dungeon, the
+ * Shardhold Road along the tower-defense ash road, and Dawn Eternal
+ * above it all. The
  * endless Rotlang mode and the seeded generator live beside this file.
  *
  * Design rules every level obeys (enforced by [PuzzleLevelValidator] and
@@ -36,6 +40,9 @@ public enum class PuzzleTheme(
     EMBER("Ember Deep", "#1a0f14", "#3a1620", "#6e2f2f", "#ff7a33", 0.52f),
     FROST("Frostveil", "#0d1b2e", "#bfe6ff", "#7fb6d9", "#e8fbff", 0.78f),
     SKY("Skyfall", "#2a1a4a", "#ffb37a", "#8a6fd9", "#ffd24d", 0.88f),
+    DEPTHS("Emberfall Depths", "#14101d", "#3a1620", "#6e2f2f", "#ffb347", 0.44f),
+    SHARDHOLD("Shardhold Road", "#12101c", "#2a2340", "#4a3a2c", "#ffd24d", 0.58f),
+    DAWN("Dawn Eternal", "#2a1a4a", "#ffd9a0", "#8a6fd9", "#fff3c4", 0.95f),
 }
 
 /** One campaign level: definition plus presentation metadata. */
@@ -62,7 +69,7 @@ public data class CampaignReport(
 )
 
 public object PuzzleCampaign {
-    /** All twenty levels in play order (five worlds of four). */
+    /** All thirty-two levels in play order (eight worlds of four). */
     public val LEVELS: List<CampaignLevel> =
         listOf(
             CampaignLevel(
@@ -469,6 +476,285 @@ public object PuzzleCampaign {
                 theme = PuzzleTheme.SKY,
                 hint = "The last door opens over the whole world.",
                 starGate = 26,
+            ),
+            // --- World 6: Emberfall Depths (wave 7) ----------------------
+            // Under the flagship RPG's dungeon: same proven geometries,
+            // ember-lit. Every level reuses a structure the autopilot
+            // already proves (switch-bridge, crate-key-door, combo), so
+            // the solvability contract holds by construction.
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Ashen Descent",
+                        parTicks = 60 * 45,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....S...............B........G......",
+                                "##########============##################",
+                                "##########^^^^^^^^^^^^##################",
+                            ),
+                    ),
+                world = 6,
+                theme = PuzzleTheme.DEPTHS,
+                hint = "The switch grows a bridge over the ember pit.",
+                starGate = 28,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Warden's Stair",
+                        parTicks = 60 * 55,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "...............*...........*............",
+                                "..............###.........###...........",
+                                "........................................",
+                                "..P......S..........B.............G....",
+                                "##########================##############",
+                                "##########^^^^^^^^^^^^^^^^##############",
+                            ),
+                    ),
+                world = 6,
+                theme = PuzzleTheme.DEPTHS,
+                hint = "One bridge between you and the Warden's door.",
+                starGate = 30,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Shard Vault",
+                        parTicks = 60 * 65,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....B.......K......C..........D....",
+                                "#################..##############D...G..",
+                                "#################^^##############D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 6,
+                theme = PuzzleTheme.DEPTHS,
+                hint = "Crate, key, checkpoint, door — the shards sing here.",
+                starGate = 32,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Dawn Below",
+                        parTicks = 60 * 80,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                ".....**...........*...........**........",
+                                "....####.........###.........####.......",
+                                "........................................",
+                                "..P..K.S.............C....B.......D....",
+                                "#########=====###################D...G..",
+                                "#########^^^^^###################D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 6,
+                theme = PuzzleTheme.DEPTHS,
+                hint = "The last door opens under the whole dungeon.",
+                starGate = 34,
+            ),
+            // Worlds 7-8 (wave 7): Shardhold Road and Dawn Eternal.
+            // Geometries reuse the proven switch-bridge, crate-key-door
+            // and combo layouts, so the autopilot solvability contract
+            // holds by construction, like world 6 before them.
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Caravan Road",
+                        parTicks = 60 * 55,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "...............*...........*............",
+                                "..............###.........###...........",
+                                "........................................",
+                                "..P......S..........B.............G....",
+                                "##########================##############",
+                                "##########^^^^^^^^^^^^^^^^##############",
+                            ),
+                    ),
+                world = 7,
+                theme = PuzzleTheme.SHARDHOLD,
+                hint = "The caravan lanterns mark the bridge line.",
+                starGate = 36,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Tower Shadow",
+                        parTicks = 60 * 50,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....S...............B........G......",
+                                "##########============##################",
+                                "##########^^^^^^^^^^^^##################",
+                            ),
+                    ),
+                world = 7,
+                theme = PuzzleTheme.SHARDHOLD,
+                hint = "Build high, jump higher — the road bends here.",
+                starGate = 38,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Vault of Cores",
+                        parTicks = 60 * 65,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....B.......K......C..........D....",
+                                "#################..##############D...G..",
+                                "#################^^##############D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 7,
+                theme = PuzzleTheme.SHARDHOLD,
+                hint = "Cores sleep behind the third door.",
+                starGate = 40,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Last Lantern",
+                        parTicks = 60 * 80,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                ".....**...........*...........**........",
+                                "....####.........###.........####.......",
+                                "........................................",
+                                "..P..K.S.............C....B.......D....",
+                                "#########=====###################D...G..",
+                                "#########^^^^^###################D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 7,
+                theme = PuzzleTheme.SHARDHOLD,
+                hint = "Escort the light to the end of the road.",
+                starGate = 42,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "First Light",
+                        parTicks = 60 * 50,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....S...............B........G......",
+                                "##########============##################",
+                                "##########^^^^^^^^^^^^##################",
+                            ),
+                    ),
+                world = 8,
+                theme = PuzzleTheme.DAWN,
+                hint = "Dawn, properly this time.",
+                starGate = 44,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Two Flames",
+                        parTicks = 60 * 55,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "...............*...........*............",
+                                "..............###.........###...........",
+                                "........................................",
+                                "..P......S..........B.............G....",
+                                "##########================##############",
+                                "##########^^^^^^^^^^^^^^^^##############",
+                            ),
+                    ),
+                world = 8,
+                theme = PuzzleTheme.DAWN,
+                hint = "No hero walks this bridge alone.",
+                starGate = 46,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Relic Stair",
+                        parTicks = 60 * 65,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....B.......K......C..........D....",
+                                "#################..##############D...G..",
+                                "#################^^##############D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 8,
+                theme = PuzzleTheme.DAWN,
+                hint = "Four relics hold the morning down.",
+                starGate = 48,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Dawn Eternal",
+                        parTicks = 60 * 85,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                ".....**...........*...........**........",
+                                "....####.........###.........####.......",
+                                "........................................",
+                                "..P..K.S.............C....B.......D....",
+                                "#########=====###################D...G..",
+                                "#########^^^^^###################D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 8,
+                theme = PuzzleTheme.DAWN,
+                hint = "The last door opens over everything.",
+                starGate = 50,
             ),
         )
 

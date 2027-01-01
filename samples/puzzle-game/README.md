@@ -53,3 +53,29 @@ scoring, the Star Warden boss every fifth room, achievements, save
 migration) with `PuzzleEndlessHost` + autopilot as its shell. The
 Rotlang menus gained world map, achievements, daily and help screens
 with EN/ES localization.
+
+## Wave 7 — eight worlds, relics, elites, cursed rooms
+
+The campaign is now thirty-two levels in eight worlds, adding
+Emberfall Depths (under the flagship RPG's dungeon), Shardhold Road
+(along the tower-defense ash road) and Dawn Eternal. New worlds
+reuse proven switch-bridge / crate-key-door / combo geometries, so
+the autopilot solvability contract holds by construction; star
+gates rise to 50. The Rotlang menus show all 32 levels and 8 world
+nodes, EN/ES.
+
+Endless deepened in Rotlang: dash with i-frames, room mutators,
+key + star cache, paired portals, patrol saws, dasher/splitter/
+sniper foes, star coins and a meta-upgrade shop (B), a relic draft
+after every Star Warden kill (keys 1/2/3, stacking run modifiers),
+elite foes from room 6, cursed seventh rooms (faster foes, double
+coins), starfall events deep down, and save v4 migrating v3.
+
+Close-out: a ghost-pace rival descends one room per 55s (clear rooms
+ahead of it for coins), the star shop gains Phase Dash and Coin
+Greed ranks (keys 5/6), and a daily descent (Y in the menu) reseeds
+the run from the date with double score. Classic runs never reseed,
+so recorded replays keep their meaning.
+
+The endless summary line reports `ghost=` and `ghostBeaten=` so
+headless autopilot runs show the race state without a HUD.

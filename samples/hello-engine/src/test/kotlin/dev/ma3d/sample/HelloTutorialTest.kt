@@ -88,7 +88,7 @@ public class HelloTutorialTest {
         val game = HelloRotTutorial(seed = 5L)
         assertTrue(game.setGlobal("bestScore", RotValue.IntValue(1234L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":2"), save)
+        assertTrue(save.contains("\"version\":4"), save)
         val restored = HelloRotTutorial(seed = 6L)
         assertTrue(restored.loadGame(save))
         assertEquals(1234L, restored.bestScore())
