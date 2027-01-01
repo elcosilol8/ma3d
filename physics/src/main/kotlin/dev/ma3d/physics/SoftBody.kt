@@ -384,6 +384,7 @@ public class SoftBody(
          * [origin] (top-left by convention), structural + shear + bend
          * springs. Pin the top row with [pinTopRow].
          */
+        @Suppress("LongParameterList") // factory with defaulted cloth properties
         public fun cloth(
             columns: Int,
             rows: Int,
@@ -484,11 +485,6 @@ public class SoftBody(
             val spacing = size / (resolution - 1)
             val offset = centre - Vec3(size, size, size) * 0.5f
 
-            fun index(
-                x: Int,
-                y: Int,
-                z: Int,
-            ): Int = (z * resolution + y) * resolution + x
             for (z in 0 until resolution) {
                 for (y in 0 until resolution) {
                     for (x in 0 until resolution) {
@@ -499,6 +495,16 @@ public class SoftBody(
                     }
                 }
             }
+            linkJellySprings(body, resolution, stiffness)
+            return body
+        }
+
+        /** Face-neighbour (structural) + face-diagonal (shear) springs. */
+        private fun linkJellySprings(
+            body: SoftBody,
+            resolution: Int,
+            stiffness: Float,
+        ) {
             val directions =
                 listOf(
                     Triple(1, 0, 0),
@@ -518,32 +524,48 @@ public class SoftBody(
             for (z in 0 until resolution) {
                 for (y in 0 until resolution) {
                     for (x in 0 until resolution) {
-                        for ((dx, dy, dz) in directions) {
-                            val nx = x + dx
-                            val ny = y + dy
-                            val nz = z + dz
-                            if (nx in 0 until resolution &&
-                                ny in 0 until resolution &&
-                                nz in 0 until resolution
-                            ) {
-                                val kind =
-                                    if (abs(dx) + abs(dy) + abs(dz) == 1) {
-                                        SpringKind.STRUCTURAL
-                                    } else {
-                                        SpringKind.SHEAR
-                                    }
-                                body.addSpring(
-                                    index(x, y, z),
-                                    index(nx, ny, nz),
-                                    stiffness,
-                                    kind,
-                                )
-                            }
-                        }
+                        linkJellyParticle(body, resolution, stiffness, directions, x, y, z)
                     }
                 }
             }
-            return body
+        }
+
+        private fun linkJellyParticle(
+            body: SoftBody,
+            resolution: Int,
+            stiffness: Float,
+            directions: List<Triple<Int, Int, Int>>,
+            x: Int,
+            y: Int,
+            z: Int,
+        ) {
+            fun index(
+                px: Int,
+                py: Int,
+                pz: Int,
+            ): Int = (pz * resolution + py) * resolution + px
+            for ((dx, dy, dz) in directions) {
+                val nx = x + dx
+                val ny = y + dy
+                val nz = z + dz
+                if (nx in 0 until resolution &&
+                    ny in 0 until resolution &&
+                    nz in 0 until resolution
+                ) {
+                    val kind =
+                        if (abs(dx) + abs(dy) + abs(dz) == 1) {
+                            SpringKind.STRUCTURAL
+                        } else {
+                            SpringKind.SHEAR
+                        }
+                    body.addSpring(
+                        index(x, y, z),
+                        index(nx, ny, nz),
+                        stiffness,
+                        kind,
+                    )
+                }
+            }
         }
 
         /** Rope/chain of [segments] + 1 particles from [start] toward [direction]. */
