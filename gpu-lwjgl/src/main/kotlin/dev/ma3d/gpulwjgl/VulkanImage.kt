@@ -508,6 +508,32 @@ public object VulkanImages {
         format: Int,
     ): Boolean = formatFeatures(backend, format) and VK10.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT != 0
 
+    /** Whether [format] can be sampled (combined image sampler) with optimal tiling. */
+    public fun formatSupportsSampledImage(
+        backend: VulkanBackend,
+        format: Int,
+    ): Boolean = formatFeatures(backend, format) and VK10.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT != 0
+
+    /**
+     * Best depth format usable both as attachment and as sampled image
+     * (post passes read scene depth), or null when the device offers
+     * none — the caller declares a post fallback, never fakes depth.
+     */
+    public fun sampledDepthFormat(backend: VulkanBackend): Int? {
+        val candidates =
+            listOf(
+                VK10.VK_FORMAT_D32_SFLOAT,
+                VK10.VK_FORMAT_D24_UNORM_S8_UINT,
+                VK10.VK_FORMAT_D16_UNORM,
+            )
+        val needed =
+            VK10.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT or
+                VK10.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+        return candidates.firstOrNull { candidate ->
+            formatFeatures(backend, candidate) and needed == needed
+        }
+    }
+
     /** Whether [format] can back a storage image with optimal tiling. */
     public fun formatSupportsStorageImage(
         backend: VulkanBackend,

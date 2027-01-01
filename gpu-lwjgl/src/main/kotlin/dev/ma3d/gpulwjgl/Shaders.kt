@@ -76,6 +76,17 @@ public object GlslShaders {
         uniform vec3 uGroundColor;
         uniform float uAmbientIntensity;
         uniform float uExposure;
+        // Cascaded shadow maps for directional light 0 (wave 7),
+        // mirroring the Vulkan fragment: cascade by view depth,
+        // 3x3 PCF, slope-scaled bias, blend into the next cascade.
+        uniform sampler2D uShadowAtlas;
+        uniform mat4 uCascadeViewProjection[4];
+        uniform vec4 uCascadeUvRect[4];
+        uniform vec4 uCascadeSplits;
+        uniform vec4 uShadowParams;
+        uniform float uShadowNormalOffset;
+        uniform int uShadowEnabled;
+        uniform mat4 uView;
 
         layout(location = 0) out vec4 fragColor;
 
@@ -113,6 +124,51 @@ public object GlslShaders {
                        step(vec3(0.0031308), c));
         }
 
+        float cascadeFactor(int cascade, vec3 worldPos, float bias) {
+            vec4 clip = uCascadeViewProjection[cascade] * vec4(worldPos, 1.0);
+            vec3 ndc = clip.xyz / max(clip.w, 0.0001);
+            if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0) {
+                return 1.0;
+            }
+            vec4 rect = uCascadeUvRect[cascade];
+            vec2 uv = rect.xy + (ndc.xy * 0.5 + 0.5) * rect.zw;
+            float receiver = ndc.z * 0.5 + 0.5;
+            float texel = uShadowParams.w;
+            float lit = 0.0;
+            for (int y = -1; y <= 1; y++) {
+                for (int x = -1; x <= 1; x++) {
+                    float sampled = texture(
+                        uShadowAtlas, uv + vec2(float(x), float(y)) * texel).r;
+                    lit += step(receiver - bias, sampled);
+                }
+            }
+            return lit / 9.0;
+        }
+
+        float shadowFactor(vec3 worldPos, vec3 n, vec3 l) {
+            if (uShadowEnabled == 0) return 1.0;
+            float viewDepth = max(-(uView * vec4(worldPos, 1.0)).z, 0.0001);
+            int cascade = 0;
+            if (viewDepth > uCascadeSplits.x) cascade = 1;
+            if (viewDepth > uCascadeSplits.y) cascade = 2;
+            if (viewDepth > uCascadeSplits.z) cascade = 3;
+            float ndl = clamp(dot(n, l), 0.0, 1.0);
+            float bias = uShadowParams.y * (1.0 + uShadowParams.z * (1.0 - ndl));
+            vec3 offsetPos = worldPos + n * uShadowNormalOffset * float(cascade + 1);
+            float factor = cascadeFactor(cascade, offsetPos, bias);
+            if (cascade < 3) {
+                float cascadeStart = cascade == 0 ? 0.0 : uCascadeSplits[cascade - 1];
+                float cascadeEnd = uCascadeSplits[cascade];
+                float blendStart =
+                    cascadeEnd - (cascadeEnd - cascadeStart) * uShadowParams.x;
+                float w = clamp((viewDepth - blendStart) /
+                                max(cascadeEnd - blendStart, 0.0001), 0.0, 1.0);
+                vec3 nextPos = worldPos + n * uShadowNormalOffset * float(cascade + 2);
+                factor = mix(factor, cascadeFactor(cascade + 1, nextPos, bias), w);
+            }
+            return factor;
+        }
+
         void main() {
             vec4 base = uAlbedo * vColor;
             if (uUseAlbedoMap != 0) {
@@ -137,7 +193,8 @@ public object GlslShaders {
                 vec3 f = fresnelSchlick(max(dot(h, v), 0.0), f0);
                 vec3 specular = (d * g * f) / max(4.0 * max(dot(n, v), 0.0) * ndl, 0.0001);
                 vec3 kd = (vec3(1.0) - f) * (1.0 - metallic);
-                lo += (kd * albedo / PI + specular) * uLightColor[i] * ndl;
+                float shadow = i == 0 ? shadowFactor(vWorldPos, n, l) : 1.0;
+                lo += (kd * albedo / PI + specular) * uLightColor[i] * ndl * shadow;
             }
             for (int i = 0; i < 16; i++) {
                 if (i >= uPunctualCount) break;
@@ -270,6 +327,29 @@ public object GlslShaders {
         }
         """.trimIndent()
 
+    /** Depth-only cascade rendering: model + cascade view-projection. */
+    public val SHADOW_DEPTH_VERTEX: String =
+        """
+        #version 330 core
+        layout(location = 0) in vec3 aPosition;
+        uniform mat4 uModel;
+        uniform mat4 uCascadeViewProjection;
+        void main() {
+            gl_Position = uCascadeViewProjection * uModel * vec4(aPosition, 1.0);
+        }
+        """.trimIndent()
+
+    public val SHADOW_DEPTH_FRAGMENT: String =
+        """
+        #version 330 core
+        layout(location = 0) out vec4 fragColor;
+        void main() {
+            // Depth-only FBO has no draw buffer; the output is
+            // declared for shader validation and discarded.
+            fragColor = vec4(0.0);
+        }
+        """.trimIndent()
+
     public fun sourceFor(
         program: BuiltinProgram,
         stage: ShaderStage,
@@ -299,6 +379,12 @@ public object GlslShaders {
                     ShaderStage.FRAGMENT -> DEPTH_FRAGMENT
                     else -> throw IllegalArgumentException("DEPTH_DEBUG program has no $stage stage")
                 }
+            BuiltinProgram.SHADOW_DEPTH ->
+                when (stage) {
+                    ShaderStage.VERTEX -> SHADOW_DEPTH_VERTEX
+                    ShaderStage.FRAGMENT -> SHADOW_DEPTH_FRAGMENT
+                    else -> throw IllegalArgumentException("SHADOW_DEPTH program has no $stage stage")
+                }
         }
 }
 
@@ -307,6 +393,7 @@ public enum class BuiltinProgram {
     UNLIT,
     SKY,
     DEPTH_DEBUG,
+    SHADOW_DEPTH,
 }
 
 /**
