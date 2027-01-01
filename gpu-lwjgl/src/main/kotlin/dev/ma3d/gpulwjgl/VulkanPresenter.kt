@@ -1,5 +1,7 @@
 package dev.ma3d.gpulwjgl
 
+import dev.ma3d.math.Vec2
+import dev.ma3d.math.Vec3
 import org.lwjgl.glfw.GLFW
 import org.lwjgl.glfw.GLFWFramebufferSizeCallback
 import org.lwjgl.glfw.GLFWVulkan
@@ -330,7 +332,21 @@ private class FrameSync(
  * [renderFrame] call is one frame: poll, maybe recreate, wait the slot
  * fence, acquire, record, submit with semaphores, present. Outcomes are
  * typed so the game loop can tell a resize skip from a presented frame.
+ *
+ * Wave 7 frame structure: shadow cascades, GPU clustered light
+ * assignment (CPU fallback declared in [clusterFallbackReason]),
+ * optional persistent particles (emission + integration + compaction
+ * + billboards), then either the direct opaque pass into the
+ * swapchain or — when [postSettings] enables any pass and the device
+ * cooperates — opaque into an HDR target, the [VulkanPostStack]
+ * compute chain (decals, froxel volumetrics, SSR, TAA) and an
+ * ACES/sRGB composite into the swapchain. Post/particle/profiler
+ * creation failures are declared reasons with the direct path still
+ * presenting, never a silent fake. Per-slot GPU timestamp profilers
+ * bracket shadow/cluster/particles/opaque/post/composite and resolve
+ * after the slot fence wait into [lastGpuTimings]/[profilerHistory].
  */
+@Suppress("LongParameterList")
 public class VulkanPresenter private constructor(
     public val window: VulkanWindow,
     private val backend: VulkanBackend,
@@ -340,6 +356,13 @@ public class VulkanPresenter private constructor(
     private val frames: List<FrameSync>,
     private val ring: FramesInFlightRing,
     private val lifecycle: SwapchainLifecycle,
+    private val postSettings: PostStackSettings = PostStackSettings(),
+    private val particles: ParticleBillboardRenderer? = null,
+    /** Exact driver failure when particles were requested but rejected. */
+    public val particleFallbackReason: String? = null,
+    private val profilers: List<VulkanGpuProfiler?> = emptyList(),
+    /** Exact reason when GPU timestamp profiling is unavailable. */
+    public val profilerFallbackReason: String? = null,
 ) : AutoCloseable {
     private var swapchain: VulkanSwapchain? = null
     private var depthTarget: VulkanImage? = null
@@ -348,6 +371,39 @@ public class VulkanPresenter private constructor(
     private var pipeline: VulkanGraphicsPipeline? = null
     private var renderFinishedSemaphores: List<Long> = emptyList()
     private var closed: Boolean = false
+    private var postStack: VulkanPostStack? = null
+    private var hdrRenderPass: VulkanRenderPass? = null
+    private var hdrFramebuffer: VulkanFramebuffer? = null
+    private var compositeRenderPass: VulkanRenderPass? = null
+    private var compositeFramebuffers: List<VulkanFramebuffer> = emptyList()
+    private var lastRenderNanos: Long = 0
+
+    /** Exact driver failure when the post stack fell back to direct. */
+    public var postFallbackReason: String? = null
+        private set
+
+    /** True when frames go through the HDR post stack. */
+    public val postActive: Boolean
+        get() = postStack != null
+
+    /** True when persistent particles simulate and draw each frame. */
+    public val particlesActive: Boolean
+        get() = particles != null
+
+    /** Clustered assignment path actually in use. */
+    public val clusterAssignmentMode: ClusterAssignmentMode
+        get() = resources.clusterAssignmentMode
+
+    /** Exact driver failure when clustered assignment fell back to CPU. */
+    public val clusterFallbackReason: String?
+        get() = resources.clusterFallbackReason
+
+    /** Most recent resolved GPU pass timings, when profiling works. */
+    public var lastGpuTimings: GpuFrameTimings? = null
+        private set
+
+    /** Rolling GPU timing history for budget checks. */
+    public val profilerHistory: ProfilerHistory = ProfilerHistory()
 
     public val stats: FrameStats = FrameStats()
     private val timer: FrameTimer = FrameTimer()
@@ -382,16 +438,113 @@ public class VulkanPresenter private constructor(
     public var lastGraphBarriersRecorded: Int = 0
         private set
 
+    @Suppress("LongMethod")
     private fun buildSwapchainResources() {
         val current = swapchain ?: error("swapchain not created")
-        val depth = VulkanImages.createDepthTarget(backend, current.width, current.height, "present-depth")
+        postStack = null
+        postFallbackReason = null
+        var sampledDepth: VulkanImage? = null
+        if (postSettings.anyPassEnabled) {
+            val sampledFormat = VulkanImages.sampledDepthFormat(backend)
+            if (sampledFormat == null) {
+                postFallbackReason =
+                    "post stack unavailable: no depth format supports " +
+                    "attachment+sampled on '${backend.deviceInfo.name}'"
+            } else {
+                sampledDepth =
+                    VulkanImages.create(
+                        backend,
+                        current.width,
+                        current.height,
+                        sampledFormat,
+                        VK10.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT or
+                            VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
+                        "present-depth",
+                    )
+                val (stack, reason) =
+                    VulkanPostStack.createOrNull(
+                        backend,
+                        current.width,
+                        current.height,
+                        postSettings,
+                        slots = frames.size,
+                    )
+                postStack = stack
+                postFallbackReason = reason
+                if (stack == null) {
+                    System.err.println("ma3d presenter: $reason; presenting direct")
+                }
+            }
+        }
+        val depth =
+            sampledDepth
+                ?: VulkanImages.createDepthTarget(
+                    backend,
+                    current.width,
+                    current.height,
+                    "present-depth",
+                )
         depthTarget = depth
+        val sceneColorFormat =
+            if (postStack != null) {
+                VulkanPostStack.HDR_FORMAT
+            } else {
+                current.negotiated.format.format
+            }
         if (dynamicRendering) {
             pipeline =
                 resources.createPipeline(
-                    colorFormat = current.negotiated.format.format,
+                    colorFormat = sceneColorFormat,
                     depthFormat = depth.format,
                     dynamicRendering = true,
+                )
+        } else if (postStack != null) {
+            val hdrPass =
+                VulkanRenderPass.create(
+                    backend,
+                    listOf(
+                        VulkanAttachmentDesc(
+                            format = VulkanPostStack.HDR_FORMAT,
+                            finalLayout = VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        ),
+                        VulkanAttachmentDesc(
+                            format = depth.format,
+                            finalLayout = VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                            storeOp = dev.ma3d.renderpbr.StoreOp.STORE,
+                        ),
+                    ),
+                )
+            hdrRenderPass = hdrPass
+            hdrFramebuffer =
+                VulkanFramebuffer.create(
+                    backend,
+                    hdrPass,
+                    listOf(postStack!!.hdrTarget.view, depth.view),
+                    current.width,
+                    current.height,
+                )
+            val compositePass =
+                VulkanRenderPass.create(
+                    backend,
+                    listOf(VulkanAttachmentDesc(format = current.negotiated.format.format)),
+                )
+            compositeRenderPass = compositePass
+            compositeFramebuffers =
+                current.imageViews.map { view ->
+                    VulkanFramebuffer.create(
+                        backend,
+                        compositePass,
+                        listOf(view),
+                        current.width,
+                        current.height,
+                    )
+                }
+            pipeline =
+                resources.createPipeline(
+                    colorFormat = sceneColorFormat,
+                    depthFormat = depth.format,
+                    dynamicRendering = false,
+                    renderPass = hdrPass,
                 )
         } else {
             val pass =
@@ -419,7 +572,7 @@ public class VulkanPresenter private constructor(
                 }
             pipeline =
                 resources.createPipeline(
-                    colorFormat = current.negotiated.format.format,
+                    colorFormat = sceneColorFormat,
                     depthFormat = depth.format,
                     dynamicRendering = false,
                     renderPass = pass,
@@ -437,6 +590,16 @@ public class VulkanPresenter private constructor(
         framebuffers = emptyList()
         renderPass?.close()
         renderPass = null
+        compositeFramebuffers.forEach { it.close() }
+        compositeFramebuffers = emptyList()
+        compositeRenderPass?.close()
+        compositeRenderPass = null
+        hdrFramebuffer?.close()
+        hdrFramebuffer = null
+        hdrRenderPass?.close()
+        hdrRenderPass = null
+        postStack?.close()
+        postStack = null
         depthTarget?.close()
         depthTarget = null
         renderFinishedSemaphores.forEach { backend.destroySyncObject(it) }
@@ -477,6 +640,25 @@ public class VulkanPresenter private constructor(
         val activeFrame = frames[activeSlot]
         backend.waitForFence(activeFrame.inFlightFence)
         ring.beginCurrentSlot()
+        // The slot fence signalled, so its profiler queries from
+        // frames.size frames ago are readable now.
+        if (frameIndex >= frames.size) {
+            profilers
+                .getOrNull(activeSlot)
+                ?.resolve(frameIndex - frames.size)
+                ?.let { timings ->
+                    lastGpuTimings = timings
+                    profilerHistory.record(timings)
+                }
+        }
+        val nowNanos = System.nanoTime()
+        val dtSeconds =
+            if (lastRenderNanos == 0L) {
+                1f / 60f
+            } else {
+                ((nowNanos - lastRenderNanos) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.05f)
+            }
+        lastRenderNanos = nowNanos
 
         val acquire = currentSwapchain.acquireNextImage(activeFrame.imageAvailable)
         lifecycle.onAcquireResult(acquire.kind)
@@ -499,18 +681,37 @@ public class VulkanPresenter private constructor(
         resources.updateUniforms(
             frameSlot = activeSlot,
             aspect = currentSwapchain.width.toFloat() / currentSwapchain.height.toFloat(),
-            encodeSrgbInShader = !currentSwapchain.negotiated.format.isSrgb,
+            // With the post stack the scene renders linear HDR and
+            // the composite encodes; direct keeps the old behaviour.
+            encodeSrgbInShader =
+                postStack == null && !currentSwapchain.negotiated.format.isSrgb,
             viewportWidth = currentSwapchain.width,
             viewportHeight = currentSwapchain.height,
             shadowsEnabled = true,
+            jitterNdc = postStack?.jitterNdc(frameIndex) ?: Vec2.ZERO,
         )
         backend.beginCommandBuffer(activeFrame.commandBuffer)
         val commandBuffer = activeFrame.commandBuffer
-        recordFramePass(commandBuffer, currentSwapchain, imageIndex, depth, activePipeline, activeSlot)
+        recordFramePass(
+            commandBuffer,
+            currentSwapchain,
+            imageIndex,
+            depth,
+            activePipeline,
+            activeSlot,
+            dtSeconds,
+        )
         return submitAndPresent(commandBuffer, activeFrame, activeSlot, currentSwapchain, imageIndex)
     }
 
-    /** Records shadow + opaque passes, via frame graph (dynamic) or render pass. */
+    /**
+     * Records one frame: shadow, clustered assignment, particles,
+     * opaque (HDR or swapchain), post chain + composite when active.
+     * The dynamic direct path still records frame-graph barriers; the
+     * post path transitions explicitly because its resources are not
+     * in the presenter graph yet.
+     */
+    @Suppress("LongMethod", "CyclomaticComplexMethod", "LongParameterList")
     private fun recordFramePass(
         commandBuffer: VkCommandBuffer,
         currentSwapchain: VulkanSwapchain,
@@ -518,13 +719,180 @@ public class VulkanPresenter private constructor(
         depth: VulkanImage,
         activePipeline: VulkanGraphicsPipeline,
         activeSlot: Int,
+        dtSeconds: Float,
     ) {
         lastGraphBarriersRecorded = 0
+        val profiler = profilers.getOrNull(activeSlot)
+        profiler?.reset(commandBuffer)
+
+        fun profiled(
+            name: String,
+            block: () -> Unit,
+        ) {
+            profiler?.beginPass(commandBuffer, name)
+            block()
+            profiler?.endPass(commandBuffer)
+        }
+        val aspect = currentSwapchain.width.toFloat() / currentSwapchain.height.toFloat()
+        val jitter = postStack?.jitterNdc(frameIndex) ?: Vec2.ZERO
+
+        fun drawParticles(
+            colorFormat: Int,
+            renderPass: VulkanRenderPass?,
+        ) {
+            particles?.recordDraw(
+                commandBuffer = commandBuffer,
+                colorFormat = colorFormat,
+                depthFormat = depth.format,
+                dynamicRendering = dynamicRendering,
+                renderPass = renderPass,
+                camera = scene.camera,
+                aspect = aspect,
+                jitterNdc = jitter,
+            )
+        }
+        val post = postStack
+        if (post != null) {
+            profiled("shadow") {
+                resources.recordShadowPass(commandBuffer, activeSlot, dynamicRendering)
+            }
+            profiled("cluster") {
+                resources.recordClusterAssignment(commandBuffer, activeSlot)
+            }
+            particles?.let { renderer ->
+                profiled("particles") {
+                    renderer.recordSimulate(commandBuffer, activeSlot, dtSeconds, frameIndex)
+                }
+            }
+            profiled("opaque") {
+                if (dynamicRendering) {
+                    post.hdrTarget.transition(
+                        commandBuffer,
+                        VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    )
+                    depth.transition(
+                        commandBuffer,
+                        VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    )
+                    VulkanPipelines.beginDynamicRendering(
+                        commandBuffer,
+                        post.hdrTarget.view,
+                        depth.view,
+                        currentSwapchain.width,
+                        currentSwapchain.height,
+                        clearColorArray(),
+                        depthStoreOp = VK10.VK_ATTACHMENT_STORE_OP_STORE,
+                    )
+                    VulkanPipelines.setViewportAndScissor(
+                        commandBuffer,
+                        currentSwapchain.width,
+                        currentSwapchain.height,
+                    )
+                    activePipeline.bind(commandBuffer)
+                    resources.recordDraws(commandBuffer, activePipeline, activeSlot)
+                    drawParticles(VulkanPostStack.HDR_FORMAT, null)
+                    VulkanPipelines.endDynamicRendering(commandBuffer)
+                } else {
+                    hdrRenderPass!!.begin(
+                        commandBuffer,
+                        hdrFramebuffer!!.handle,
+                        currentSwapchain.width,
+                        currentSwapchain.height,
+                        clearColorArray(),
+                    )
+                    VulkanPipelines.setViewportAndScissor(
+                        commandBuffer,
+                        currentSwapchain.width,
+                        currentSwapchain.height,
+                    )
+                    activePipeline.bind(commandBuffer)
+                    resources.recordDraws(commandBuffer, activePipeline, activeSlot)
+                    drawParticles(VulkanPostStack.HDR_FORMAT, hdrRenderPass)
+                    hdrRenderPass!!.end(commandBuffer)
+                }
+                post.hdrTarget.layout = VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                depth.layout = VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            }
+            // Scene exposure already applied in the PBR fragment;
+            // composite exposure stays 1 to avoid double application.
+            val params =
+                PostFrameParams(
+                    camera = scene.camera,
+                    aspect = aspect,
+                    exposure = 1f,
+                    encodeSrgb = !currentSwapchain.negotiated.format.isSrgb,
+                )
+            profiled("post") {
+                post.record(commandBuffer, activeSlot, depth, params)
+            }
+            profiled("composite") {
+                if (dynamicRendering) {
+                    recordSwapchainBarrier(
+                        commandBuffer,
+                        currentSwapchain.images[imageIndex],
+                        VK10.VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    )
+                    VulkanPipelines.beginDynamicRendering(
+                        commandBuffer,
+                        currentSwapchain.imageViews[imageIndex],
+                        VK10.VK_NULL_HANDLE,
+                        currentSwapchain.width,
+                        currentSwapchain.height,
+                        floatArrayOf(0f, 0f, 0f, 1f),
+                    )
+                    VulkanPipelines.setViewportAndScissor(
+                        commandBuffer,
+                        currentSwapchain.width,
+                        currentSwapchain.height,
+                    )
+                    post.recordCompositeDraw(
+                        commandBuffer,
+                        activeSlot,
+                        post.compositePipeline(currentSwapchain.negotiated.format.format, true),
+                        params,
+                    )
+                    VulkanPipelines.endDynamicRendering(commandBuffer)
+                    recordSwapchainBarrier(
+                        commandBuffer,
+                        currentSwapchain.images[imageIndex],
+                        VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VulkanMapping.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    )
+                } else {
+                    compositeRenderPass!!.begin(
+                        commandBuffer,
+                        compositeFramebuffers[imageIndex].handle,
+                        currentSwapchain.width,
+                        currentSwapchain.height,
+                        floatArrayOf(0f, 0f, 0f, 1f),
+                    )
+                    VulkanPipelines.setViewportAndScissor(
+                        commandBuffer,
+                        currentSwapchain.width,
+                        currentSwapchain.height,
+                    )
+                    post.recordCompositeDraw(
+                        commandBuffer,
+                        activeSlot,
+                        post.compositePipeline(
+                            currentSwapchain.negotiated.format.format,
+                            false,
+                            compositeRenderPass,
+                        ),
+                        params,
+                    )
+                    compositeRenderPass!!.end(commandBuffer)
+                }
+            }
+            return
+        }
         if (dynamicRendering) {
             // Barriers come from the compiled frame graph: cluster SSBO
             // upload->fragment hazard, swapchain UNDEFINED->COLOR,
             // depth UNDEFINED->DEPTH. Depth layout tracking follows the
-            // graph through the binding callback.
+            // graph through the binding callback. The GPU cluster
+            // dispatch records its own precise barriers inside.
             val executor = VulkanFrameGraphExecutor(frameGraph!!)
             val (lightHandle, indexHandle) = resources.clusterBufferHandles(activeSlot)
             val bindings =
@@ -550,46 +918,46 @@ public class VulkanPresenter private constructor(
                 )
             lastGraphBarriersRecorded +=
                 executor.recordBarriersBefore(commandBuffer, "shadowCascades", bindings)
-            resources.recordShadowPass(
-                commandBuffer,
-                frameSlot = activeSlot,
-                dynamicRendering = true,
-                initialTransition = false,
-                finalTransition = false,
-            )
+            profiled("shadow") {
+                resources.recordShadowPass(
+                    commandBuffer,
+                    frameSlot = activeSlot,
+                    dynamicRendering = true,
+                    initialTransition = false,
+                    finalTransition = false,
+                )
+            }
             lastGraphBarriersRecorded +=
                 executor.recordBarriersBefore(commandBuffer, "clusterUpload", bindings)
+            profiled("cluster") {
+                resources.recordClusterAssignment(commandBuffer, activeSlot)
+            }
+            particles?.let { renderer ->
+                profiled("particles") {
+                    renderer.recordSimulate(commandBuffer, activeSlot, dtSeconds, frameIndex)
+                }
+            }
             lastGraphBarriersRecorded +=
                 executor.recordBarriersBefore(commandBuffer, "opaquePbr", bindings)
-            VulkanPipelines.beginDynamicRendering(
-                commandBuffer,
-                currentSwapchain.imageViews[imageIndex],
-                depth.view,
-                currentSwapchain.width,
-                currentSwapchain.height,
-                clearColorArray(),
-            )
-        } else {
-            resources.recordShadowPass(
-                commandBuffer,
-                frameSlot = activeSlot,
-                dynamicRendering = false,
-            )
-            depth.layout = VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-            renderPass!!.begin(
-                commandBuffer,
-                framebuffers[imageIndex].handle,
-                currentSwapchain.width,
-                currentSwapchain.height,
-                clearColorArray(),
-            )
-        }
-        VulkanPipelines.setViewportAndScissor(commandBuffer, currentSwapchain.width, currentSwapchain.height)
-        activePipeline.bind(commandBuffer)
-        resources.recordDraws(commandBuffer, activePipeline, activeSlot)
-        if (dynamicRendering) {
-            VulkanPipelines.endDynamicRendering(commandBuffer)
-            val executor = VulkanFrameGraphExecutor(frameGraph!!)
+            profiled("opaque") {
+                VulkanPipelines.beginDynamicRendering(
+                    commandBuffer,
+                    currentSwapchain.imageViews[imageIndex],
+                    depth.view,
+                    currentSwapchain.width,
+                    currentSwapchain.height,
+                    clearColorArray(),
+                )
+                VulkanPipelines.setViewportAndScissor(
+                    commandBuffer,
+                    currentSwapchain.width,
+                    currentSwapchain.height,
+                )
+                activePipeline.bind(commandBuffer)
+                resources.recordDraws(commandBuffer, activePipeline, activeSlot)
+                drawParticles(currentSwapchain.negotiated.format.format, null)
+                VulkanPipelines.endDynamicRendering(commandBuffer)
+            }
             lastGraphBarriersRecorded +=
                 executor.recordBarriersBefore(
                     commandBuffer,
@@ -605,9 +973,57 @@ public class VulkanPresenter private constructor(
             // Depth returns to UNDEFINED for the next frame's clear.
             depth.layout = VK10.VK_IMAGE_LAYOUT_UNDEFINED
         } else {
-            renderPass!!.end(commandBuffer)
+            profiled("shadow") {
+                resources.recordShadowPass(
+                    commandBuffer,
+                    frameSlot = activeSlot,
+                    dynamicRendering = false,
+                )
+            }
+            profiled("cluster") {
+                resources.recordClusterAssignment(commandBuffer, activeSlot)
+            }
+            particles?.let { renderer ->
+                profiled("particles") {
+                    renderer.recordSimulate(commandBuffer, activeSlot, dtSeconds, frameIndex)
+                }
+            }
+            depth.layout = VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            profiled("opaque") {
+                renderPass!!.begin(
+                    commandBuffer,
+                    framebuffers[imageIndex].handle,
+                    currentSwapchain.width,
+                    currentSwapchain.height,
+                    clearColorArray(),
+                )
+                VulkanPipelines.setViewportAndScissor(
+                    commandBuffer,
+                    currentSwapchain.width,
+                    currentSwapchain.height,
+                )
+                activePipeline.bind(commandBuffer)
+                resources.recordDraws(commandBuffer, activePipeline, activeSlot)
+                drawParticles(currentSwapchain.negotiated.format.format, renderPass)
+                renderPass!!.end(commandBuffer)
+            }
             depth.layout = VK10.VK_IMAGE_LAYOUT_UNDEFINED
         }
+    }
+
+    private fun recordSwapchainBarrier(
+        commandBuffer: VkCommandBuffer,
+        image: Long,
+        oldLayout: Int,
+        newLayout: Int,
+    ) {
+        VulkanImage.recordBarrier(
+            backend,
+            commandBuffer,
+            image,
+            VK10.VK_IMAGE_ASPECT_COLOR_BIT,
+            ImageBarrierPlanner.plan(oldLayout, newLayout),
+        )
     }
 
     private fun submitAndPresent(
@@ -672,6 +1088,8 @@ public class VulkanPresenter private constructor(
             backend.destroySyncObject(frame.imageAvailable)
             backend.destroySyncObject(frame.inFlightFence)
         }
+        profilers.forEach { it?.close() }
+        particles?.close()
         resources.close()
         backend.close()
         window.close()
@@ -684,23 +1102,42 @@ public class VulkanPresenter private constructor(
          * environment failure is a declared reason, never a crash — the
          * headless-CI outcome.
          */
+        @Suppress("LongParameterList")
         public fun create(
             scene: PbrScene,
             windowConfig: WindowConfig = WindowConfig(),
             swapchainConfig: SwapchainConfig? = null,
             framesInFlight: Int = 2,
             visible: Boolean = true,
+            postSettings: PostStackSettings = PostStackSettings(),
+            particleConfig: ParticleEmitterConfig? = null,
+            particleOrigin: Vec3 = Vec3.ZERO,
+            profilerEnabled: Boolean = true,
         ): Pair<VulkanPresenter?, String?> {
             val (window, windowFailure) = VulkanWindow.create(windowConfig, visible)
             if (window == null) return null to windowFailure
-            return createForWindow(window, scene, swapchainConfig, framesInFlight)
+            return createForWindow(
+                window,
+                scene,
+                swapchainConfig,
+                framesInFlight,
+                postSettings,
+                particleConfig,
+                particleOrigin,
+                profilerEnabled,
+            )
         }
 
+        @Suppress("LongParameterList", "LongMethod")
         public fun createForWindow(
             window: VulkanWindow,
             scene: PbrScene,
             swapchainConfig: SwapchainConfig? = null,
             framesInFlight: Int = 2,
+            postSettings: PostStackSettings = PostStackSettings(),
+            particleConfig: ParticleEmitterConfig? = null,
+            particleOrigin: Vec3 = Vec3.ZERO,
+            profilerEnabled: Boolean = true,
         ): Pair<VulkanPresenter?, String?> {
             val extensions = VulkanWindow.requiredInstanceExtensions()
             if (extensions.isEmpty()) {
@@ -715,6 +1152,8 @@ public class VulkanPresenter private constructor(
                 window.close()
                 return null to failure
             }
+            var particleRenderer: ParticleBillboardRenderer? = null
+            var slotProfilers: List<VulkanGpuProfiler?> = emptyList()
             try {
                 val size = window.framebufferSize()
                 val config =
@@ -733,6 +1172,29 @@ public class VulkanPresenter private constructor(
                             inFlightFence = backend.createFence(signaled = true),
                         )
                     }
+                val profilerResults =
+                    if (profilerEnabled) {
+                        List(framesInFlight) { VulkanGpuProfiler.create(backend) }
+                    } else {
+                        emptyList()
+                    }
+                slotProfilers = profilerResults.map { it.first }
+                val profilerReason = profilerResults.firstNotNullOfOrNull { it.second }
+                val (createdParticles, particleReason) =
+                    if (particleConfig != null) {
+                        ParticleBillboardRenderer.createOrNull(
+                            backend,
+                            particleConfig,
+                            framesInFlight,
+                            particleOrigin,
+                        )
+                    } else {
+                        null to null
+                    }
+                particleRenderer = createdParticles
+                if (particleReason != null) {
+                    System.err.println("ma3d presenter: $particleReason; presenting without particles")
+                }
                 val presenter =
                     VulkanPresenter(
                         window = window,
@@ -743,10 +1205,17 @@ public class VulkanPresenter private constructor(
                         frames = frames,
                         ring = FramesInFlightRing(framesInFlight),
                         lifecycle = SwapchainLifecycle(size.first, size.second),
+                        postSettings = postSettings,
+                        particles = particleRenderer,
+                        particleFallbackReason = particleReason,
+                        profilers = slotProfilers,
+                        profilerFallbackReason = profilerReason,
                     )
                 presenter.recreateSwapchain()
                 return presenter to null
             } catch (failure: Throwable) {
+                runCatching { particleRenderer?.close() }
+                slotProfilers.forEach { profiler -> runCatching { profiler?.close() } }
                 backend.close()
                 window.close()
                 return null to "Vulkan presenter creation failed: ${failure.message}"
