@@ -356,7 +356,14 @@ public class RotVm(
                         "List" -> if (value is RotValue.ListValue) value else null
                         "Map" -> if (value is RotValue.MapValue) value else null
                         "Function" -> if (value is RotValue.FunctionValue) value else null
-                        else -> if (value.typeName == type.name) value else null
+                        else ->
+                            if (value.typeName == type.name ||
+                                (value is RotValue.MapValue && taggedAs(value, type.name))
+                            ) {
+                                value
+                            } else {
+                                null
+                            }
                     }
             }
         }
@@ -393,9 +400,25 @@ public class RotVm(
                         "List" -> value is RotValue.ListValue
                         "Map" -> value is RotValue.MapValue
                         "Function" -> value is RotValue.FunctionValue
-                        else -> value.typeName == type.name
+                        else ->
+                            value.typeName == type.name ||
+                                (value is RotValue.MapValue && taggedAs(value, type.name))
                     }
             }
+
+        /**
+         * Data/sealed/enum/object values are tagged maps:
+         * `{type: "Circle", ...}` with a `$super` entry naming the sealed
+         * parent. `x is Circle` and `x is Shape` both hold.
+         */
+        private fun taggedAs(
+            value: RotValue.MapValue,
+            typeName: String,
+        ): Boolean {
+            val tag = (value.entries["type"] as? RotValue.StringValue)?.value
+            val supertype = (value.entries["\$super"] as? RotValue.StringValue)?.value
+            return tag == typeName || supertype == typeName || tag == "object:$typeName"
+        }
 
         private fun newFrame(
             function: CompiledFunction,
@@ -560,7 +583,25 @@ public class RotVm(
                     val target =
                         functionByName[name]
                             ?: fail(VmError.UnknownFunction(name), span)
-                    val allArguments = function.captures + arguments
+                    // Brace lambdas are arity-lenient: an implicit-`it`
+                    // lambda called with no argument sees Unit, and a DSL
+                    // block that ignores its receiver may be passed one.
+                    val adjustedArguments =
+                        if (name.startsWith("\$lambda")) {
+                            val wanted = target.parameterTypes.size - function.captures.size
+                            when {
+                                arguments.size < wanted ->
+                                    arguments +
+                                        List(wanted - arguments.size) {
+                                            RotValue.UnitValue
+                                        }
+                                arguments.size > wanted -> arguments.take(wanted)
+                                else -> arguments
+                            }
+                        } else {
+                            arguments
+                        }
+                    val allArguments = function.captures + adjustedArguments
                     if (allArguments.size != target.parameterTypes.size) {
                         fail(
                             VmError.ArityMismatch(
@@ -1339,7 +1380,10 @@ public class RotVm(
                     when (target) {
                         is RotValue.StringValue -> RotValue.IntValue(target.value.length.toLong())
                         is RotValue.ListValue -> RotValue.IntValue(target.values.size.toLong())
-                        is RotValue.MapValue -> RotValue.IntValue(target.entries.size.toLong())
+                        // A tagged map's own `size`/`length` field wins.
+                        is RotValue.MapValue ->
+                            target.entries[name]
+                                ?: RotValue.IntValue(target.entries.size.toLong())
                         else -> throw Failure(
                             VmError.TypeError(
                                 "Field '$name' needs a String, List or Map, got ${target.typeName}",
@@ -1351,7 +1395,9 @@ public class RotVm(
                     when (target) {
                         is RotValue.StringValue -> RotValue.BoolValue(target.value.isEmpty())
                         is RotValue.ListValue -> RotValue.BoolValue(target.values.isEmpty())
-                        is RotValue.MapValue -> RotValue.BoolValue(target.entries.isEmpty())
+                        is RotValue.MapValue ->
+                            target.entries[name]
+                                ?: RotValue.BoolValue(target.entries.isEmpty())
                         else -> throw Failure(
                             VmError.TypeError(
                                 "Field 'isEmpty' needs a String, List or Map, got ${target.typeName}",

@@ -53,8 +53,13 @@ class ErrorsAndSandboxTest {
         assertEquals(ErrorKind.PARSE, parseErrors[0].kind)
         assertEquals(3, parseErrors[0].span?.line)
 
-        val nested = compileErrors("fn main() { fn inner() { } }")
-        assertTrue("Nested" in nested[0].message, nested.toString())
+        // Local functions are part of the primary syntax now.
+        val nested =
+            Rotlang.compile(
+                "fun main(): Int { fun inner(): Int = 7; return inner() }",
+                HostRegistry(),
+            )
+        assertTrue(nested is CompileResult.Ok, nested.toString())
     }
 
     @Test fun `checker rejects undeclared immutable and duplicate`() {
