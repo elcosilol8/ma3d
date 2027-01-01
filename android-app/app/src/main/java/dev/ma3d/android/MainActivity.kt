@@ -1,48 +1,357 @@
 package dev.ma3d.android
 
-import android.app.Activity
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
+import android.os.Build
 import android.os.Bundle
+import android.view.Choreographer
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.SurfaceHolder
 import android.view.View
-import kotlin.math.sin
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import androidx.games.activity.GameActivity
 
-/** Minimal Ma3d Android surface: software-rendered animated scene. */
-public class MainActivity : Activity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
+/**
+ * Ma3d Android runtime activity, built on AndroidX Jetpack
+ * **GameActivity** (`androidx.games:games-activity`, ADR-0009).
+ *
+ * GameActivity owns the game surface and forwards lifecycle, surface
+ * and input events the way native games expect; this subclass drives
+ * the Kotlin runtime on top of it:
+ *
+ * - surface callbacks ([onSurfaceCreated]/[onSurfaceChanged]/
+ *   [onSurfaceDestroyed]/[onSurfaceRedrawNeeded]) feed [AndroidRuntime],
+ * - a [Choreographer] frame loop steps the simulation at a fixed
+ *   timestep ([FrameClock]) and renders through [SoftwareRenderer]
+ *   until the GPU presenter lands,
+ * - touch is translated into [PointerEvent]s for [GestureRecognizer]
+ *   (tap/drag/pinch/swipe/long-press), gamepads into [GamepadState],
+ * - immersive mode, keep-screen-on and refresh-rate preference come
+ *   from [DisplayPolicy].
+ *
+ * No native library is declared (`android.app.lib_name` absent):
+ * GameActivity runs the surface/lifecycle/input plumbing and the
+ * engine logic is Kotlin. When the native renderer arrives, adding
+ * the meta-data and the `.so` is the only manifest change needed.
+ */
+public class MainActivity :
+    GameActivity(),
+    Choreographer.FrameCallback {
+    /** Runtime state machine; created in [onCreate] with density scaling. */
+    public lateinit var runtime: AndroidRuntime
+        private set
+
+    private val scene = DemoScene()
+    private val renderer = SoftwareRenderer()
+    private var surfaceHolder: SurfaceHolder? = null
+    private var frameLoopRunning: Boolean = false
+
+    public override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(SceneView(this))
-    }
-}
-
-private class SceneView(
-    context: android.content.Context,
-) : View(context) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var frame = 0
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        canvas.drawColor(Color.rgb(16, 20, 28))
-        val cx = width / 2f
-        val cy = height / 2f
-        for (i in 0 until 24) {
-            val angle = frame * 0.02f + i * 0.26f
-            val radius = 60f + i * 14f
-            paint.color = Color.HSVToColor(floatArrayOf((i * 15f + frame) % 360f, 0.7f, 0.95f))
-            canvas.drawCircle(
-                cx + radius * kotlin.math.cos(angle),
-                cy + radius * sin(angle) * 0.6f,
-                18f,
-                paint,
+        val density = resources.displayMetrics.density
+        runtime =
+            AndroidRuntime(
+                gestures =
+                    GestureRecognizer(
+                        tapSlopPx = 24f * density,
+                        swipeMinDistancePx = 64f * density,
+                        swipeMinVelocityPxPerSecond = 800f * density,
+                    ),
             )
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        applyPreferredRefreshRate()
+    }
+
+    public override fun onStart() {
+        super.onStart()
+        runtime.onStart()
+    }
+
+    public override fun onResume() {
+        super.onResume()
+        runtime.onResume()
+        startFrameLoop()
+    }
+
+    public override fun onPause() {
+        stopFrameLoop()
+        runtime.onPause()
+        super.onPause()
+    }
+
+    public override fun onStop() {
+        runtime.onStop()
+        super.onStop()
+    }
+
+    public override fun onDestroy() {
+        stopFrameLoop()
+        runtime.onDestroy()
+        surfaceHolder = null
+        super.onDestroy()
+    }
+
+    public override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        runtime.onWindowFocusChanged(hasFocus)
+        applyImmersiveMode()
+    }
+
+    // -- GameActivity surface callbacks -----------------------------------
+
+    public override fun onSurfaceCreated(holder: SurfaceHolder) {
+        super.onSurfaceCreated(holder)
+        surfaceHolder = holder
+        val frame = holder.surfaceFrame
+        runtime.onSurfaceCreated(frame.width(), frame.height())
+        scene.resize(frame.width(), frame.height())
+        startFrameLoop()
+    }
+
+    public override fun onSurfaceChanged(
+        holder: SurfaceHolder,
+        format: Int,
+        width: Int,
+        height: Int,
+    ) {
+        super.onSurfaceChanged(holder, format, width, height)
+        surfaceHolder = holder
+        runtime.onSurfaceChanged(format, width, height)
+        scene.resize(width, height)
+    }
+
+    public override fun onSurfaceRedrawNeeded(holder: SurfaceHolder) {
+        super.onSurfaceRedrawNeeded(holder)
+        surfaceHolder = holder
+        drawFrame()
+    }
+
+    public override fun onSurfaceDestroyed(holder: SurfaceHolder) {
+        runtime.onSurfaceDestroyed()
+        if (surfaceHolder === holder) surfaceHolder = null
+        super.onSurfaceDestroyed(holder)
+    }
+
+    // -- Frame loop ---------------------------------------------------------
+
+    private fun startFrameLoop() {
+        if (frameLoopRunning || runtime.isDestroyed) return
+        frameLoopRunning = true
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    private fun stopFrameLoop() {
+        frameLoopRunning = false
+        Choreographer.getInstance().removeFrameCallback(this)
+    }
+
+    public override fun doFrame(frameTimeNanos: Long) {
+        if (!frameLoopRunning) return
+        val steps = runtime.onFrame(frameTimeNanos)
+        if (steps >= 0) {
+            repeat(steps) { scene.step(runtime.clock.stepSeconds) }
+            val gestures = runtime.gestures.onFrame(frameTimeNanos / 1_000_000L)
+            gestures.forEach { scene.onGesture(it) }
+            scene.setAttractor(runtime.gestures.primaryPosition())
+            drawFrame()
         }
-        paint.color = Color.WHITE
-        paint.textSize = 64f
-        paint.textAlign = Paint.Align.CENTER
-        canvas.drawText("Ma3d", cx, cy, paint)
-        frame++
-        postInvalidateDelayed(16)
+        if (frameLoopRunning && !runtime.isDestroyed) {
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    private fun drawFrame() {
+        val holder = surfaceHolder ?: return
+        if (!runtime.canRender) return
+        if (renderer.render(holder, scene.drawList())) {
+            runtime.onFrameRendered()
+        }
+    }
+
+    // -- Touch input --------------------------------------------------------
+
+    public override fun onTouchEvent(event: MotionEvent): Boolean {
+        val gestures = mutableListOf<Gesture>()
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val index = event.actionIndex
+                gestures +=
+                    runtime.gestures.onPointerEvent(
+                        PointerEvent(
+                            pointerId = event.getPointerId(index),
+                            phase = PointerPhase.DOWN,
+                            position = Vec2(event.getX(index), event.getY(index)),
+                            timeMillis = event.eventTime,
+                            pressure = event.getPressure(index),
+                        ),
+                    )
+            }
+            MotionEvent.ACTION_MOVE -> {
+                for (index in 0 until event.pointerCount) {
+                    gestures +=
+                        runtime.gestures.onPointerEvent(
+                            PointerEvent(
+                                pointerId = event.getPointerId(index),
+                                phase = PointerPhase.MOVE,
+                                position = Vec2(event.getX(index), event.getY(index)),
+                                timeMillis = event.eventTime,
+                                pressure = event.getPressure(index),
+                            ),
+                        )
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val index = event.actionIndex
+                gestures +=
+                    runtime.gestures.onPointerEvent(
+                        PointerEvent(
+                            pointerId = event.getPointerId(index),
+                            phase = PointerPhase.UP,
+                            position = Vec2(event.getX(index), event.getY(index)),
+                            timeMillis = event.eventTime,
+                            pressure = event.getPressure(index),
+                        ),
+                    )
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                gestures +=
+                    runtime.gestures.onPointerEvent(
+                        PointerEvent(
+                            pointerId = event.getPointerId(0),
+                            phase = PointerPhase.CANCEL,
+                            position = Vec2(event.x, event.y),
+                            timeMillis = event.eventTime,
+                        ),
+                    )
+            }
+        }
+        gestures.forEach { scene.onGesture(it) }
+        scene.setAttractor(runtime.gestures.primaryPosition())
+        return true
+    }
+
+    // -- Gamepad / keyboard input ------------------------------------------
+
+    public override fun onKeyDown(
+        keyCode: Int,
+        event: KeyEvent,
+    ): Boolean {
+        val button = gamepadButtonFor(keyCode)
+        if (button != null && event.repeatCount == 0) {
+            runtime.gamepad.setButton(button, down = true)
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    public override fun onKeyUp(
+        keyCode: Int,
+        event: KeyEvent,
+    ): Boolean {
+        val button = gamepadButtonFor(keyCode)
+        if (button != null) {
+            runtime.gamepad.setButton(button, down = false)
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    public override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        val isGamepad =
+            event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK ||
+                event.source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD
+        if (isGamepad && event.actionMasked == MotionEvent.ACTION_MOVE) {
+            runtime.gamepad.setSticks(
+                left =
+                    Vec2(
+                        event.getAxisValue(MotionEvent.AXIS_X),
+                        event.getAxisValue(MotionEvent.AXIS_Y),
+                    ),
+                right =
+                    Vec2(
+                        event.getAxisValue(MotionEvent.AXIS_Z),
+                        event.getAxisValue(MotionEvent.AXIS_RZ),
+                    ),
+            )
+            runtime.gamepad.setTriggers(
+                left = event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                right = event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+            )
+            val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+            val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+            runtime.gamepad.setButton(GamepadButton.DPAD_LEFT, hatX < -0.5f)
+            runtime.gamepad.setButton(GamepadButton.DPAD_RIGHT, hatX > 0.5f)
+            runtime.gamepad.setButton(GamepadButton.DPAD_UP, hatY < -0.5f)
+            runtime.gamepad.setButton(GamepadButton.DPAD_DOWN, hatY > 0.5f)
+            return true
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
+    private fun gamepadButtonFor(keyCode: Int): GamepadButton? =
+        when (keyCode) {
+            KeyEvent.KEYCODE_BUTTON_A -> GamepadButton.A
+            KeyEvent.KEYCODE_BUTTON_B -> GamepadButton.B
+            KeyEvent.KEYCODE_BUTTON_X -> GamepadButton.X
+            KeyEvent.KEYCODE_BUTTON_Y -> GamepadButton.Y
+            KeyEvent.KEYCODE_BUTTON_L1 -> GamepadButton.L1
+            KeyEvent.KEYCODE_BUTTON_R1 -> GamepadButton.R1
+            KeyEvent.KEYCODE_BUTTON_L2 -> GamepadButton.L2
+            KeyEvent.KEYCODE_BUTTON_R2 -> GamepadButton.R2
+            KeyEvent.KEYCODE_BUTTON_START -> GamepadButton.START
+            KeyEvent.KEYCODE_BUTTON_SELECT -> GamepadButton.SELECT
+            KeyEvent.KEYCODE_DPAD_UP -> GamepadButton.DPAD_UP
+            KeyEvent.KEYCODE_DPAD_DOWN -> GamepadButton.DPAD_DOWN
+            KeyEvent.KEYCODE_DPAD_LEFT -> GamepadButton.DPAD_LEFT
+            KeyEvent.KEYCODE_DPAD_RIGHT -> GamepadButton.DPAD_RIGHT
+            KeyEvent.KEYCODE_BACK -> GamepadButton.BACK
+            else -> null
+        }
+
+    // -- Display ------------------------------------------------------------
+
+    private fun applyImmersiveMode() {
+        val mode = DisplayPolicy.immersiveMode(runtime.hasWindowFocus)
+        if (DisplayPolicy.usesInsetsController(Build.VERSION.SDK_INT)) {
+            val controller = window.insetsController ?: return
+            if (mode == DisplayPolicy.ImmersiveMode.STICKY) {
+                controller.hide(WindowInsets.Type.systemBars())
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                controller.show(WindowInsets.Type.systemBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                if (mode == DisplayPolicy.ImmersiveMode.STICKY) {
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                        View.SYSTEM_UI_FLAG_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                } else {
+                    View.SYSTEM_UI_FLAG_VISIBLE
+                }
+        }
+    }
+
+    private fun applyPreferredRefreshRate() {
+        if (Build.VERSION.SDK_INT < DisplayPolicy.REFRESH_RATE_MIN_SDK) return
+        val display =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+        val rates = display.supportedModes.map { it.refreshRate }
+        val preferred = DisplayPolicy.preferredRefreshRate(rates)
+        val attributes = window.attributes
+        attributes.preferredRefreshRate = preferred
+        window.attributes = attributes
     }
 }
