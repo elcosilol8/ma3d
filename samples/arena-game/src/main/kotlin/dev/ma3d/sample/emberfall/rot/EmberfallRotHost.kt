@@ -301,7 +301,7 @@ public class EmberfallRotHost(
             }
         }
 
-    private fun callScript(
+    internal fun callScript(
         name: String,
         vararg args: RotValue,
     ): RotValue =

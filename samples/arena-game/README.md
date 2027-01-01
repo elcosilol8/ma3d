@@ -43,3 +43,15 @@ Covers menu→game HUD, autopilot determinism (hash), quest progress,
 hot-reload preservation, save/load, snapshot/restore replay, revive
 channel, boss spawn, shop, pause, and co-op rollback converging to the
 lockstep hash plus offline replay verification.
+
+## Wave 6 — Emberfall deepens (all Rotlang)
+
+Talents (9 nodes, 3 branches), crafting/elixirs/runes at the Elder,
+a deterministic bounty board, 15 achievements with party titles,
+weather (ember rain, ash fog, ember wind, shrine surge) plus an event
+director (ambush, gold sprite, shrine gift, trap surge), an ember
+sprite companion, three new foes (hexer, bomber, shielded warden),
+codex/talents/settings scenes with EN/ES and accessibility options,
+procedural banners/arpeggios, and save v3 with v2 migration.
+Keys: T talents, C codex, B bounty, R/Y/O elixirs, 1-9/0 trading at
+the Elder, S settings from the menu.
