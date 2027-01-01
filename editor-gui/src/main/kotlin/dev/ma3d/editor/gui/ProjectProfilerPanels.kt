@@ -212,8 +212,9 @@ public fun formatBytes(bytes: Long): String {
 
 /**
  * Profiler panel over [dev.ma3d.editor.ProfilerModel]: per-scope mean/max
- * with share bars relative to the frame scope. Samples are seeded
- * deterministically by [EditorGuiState] until a live engine loop feeds it.
+ * with share bars relative to the frame scope. Legacy summary view: the
+ * dock shows LiveProfilerPanel (wave 7); this model is fed by the same
+ * real viewport frames through [EditorGuiState.recordViewportFrame].
  */
 @Composable
 public fun ProfilerPanel(

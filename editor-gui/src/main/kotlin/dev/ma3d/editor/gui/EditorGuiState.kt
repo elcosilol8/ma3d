@@ -5,7 +5,12 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import dev.ma3d.core.SceneNode
 import dev.ma3d.editor.AlignMode
+import dev.ma3d.editor.AssetStudioSession
+import dev.ma3d.editor.BudgetAlertTracker
+import dev.ma3d.editor.CommandPaletteModel
 import dev.ma3d.editor.EditorSession
+import dev.ma3d.editor.EntityComponentStore
+import dev.ma3d.editor.EntityInspectorBinding
 import dev.ma3d.editor.Gizmo
 import dev.ma3d.editor.GizmoAxis
 import dev.ma3d.editor.GizmoMode
@@ -14,16 +19,26 @@ import dev.ma3d.editor.InspectorState
 import dev.ma3d.editor.InspectorValidation
 import dev.ma3d.editor.KeyChord
 import dev.ma3d.editor.KeyboardWorkflow
+import dev.ma3d.editor.LayoutPreset
+import dev.ma3d.editor.LayoutPresets
+import dev.ma3d.editor.LiveProfiler
 import dev.ma3d.editor.MaterialGraph
 import dev.ma3d.editor.MultiTransform
 import dev.ma3d.editor.PlayState
+import dev.ma3d.editor.ProfilerComparison
+import dev.ma3d.editor.ProfilerExport
 import dev.ma3d.editor.ProfilerModel
 import dev.ma3d.editor.ProjectBrowser
 import dev.ma3d.editor.SelectionHistory
 import dev.ma3d.editor.SelectionSets
+import dev.ma3d.editor.StudioCommand
+import dev.ma3d.editor.StudioPreferences
+import dev.ma3d.editor.StudioThemeId
 import dev.ma3d.editor.Timeline
 import dev.ma3d.editor.TransformPivot
 import dev.ma3d.editor.WorldAxis
+import dev.ma3d.editor.compareProfilers
+import dev.ma3d.editor.snapshotWindow
 import dev.ma3d.math.Quat
 import dev.ma3d.math.Transform
 import dev.ma3d.math.Vec3
@@ -88,6 +103,34 @@ public class EditorGuiState(
 
     /** Visual-node graph, history, live profiler and deep-inspector state. */
     public val visualScript: VisualScriptGuiState = VisualScriptGuiState()
+
+    /** Components attached to scene entities (deep inspector backing). */
+    public val componentStore: EntityComponentStore = EntityComponentStore()
+
+    /** Deep-inspector binding over [componentStore] + session undo stack. */
+    public val entityInspector: EntityInspectorBinding =
+        EntityInspectorBinding(componentStore, session.commands)
+
+    /** Asset-studio session over source assets (Assets panel backing). */
+    public val assetStudio: AssetStudioSession =
+        AssetStudioSession(DemoScene.buildSourceAssets())
+
+    /** Studio-wide preferences: theme D2, locale, density, profiler… */
+    public val studioPreferences: StudioPreferences = StudioPreferences()
+
+    /** Command palette model (Ctrl+Alt+P). */
+    public val commandPalette: CommandPaletteModel = CommandPaletteModel()
+
+    /** Hysteresis budget verdict for the profiler badge. */
+    public val budgetAlert: BudgetAlertTracker = BudgetAlertTracker()
+
+    /** Saved profiler baseline for A/B comparison, if any. */
+    public var profilerBaseline: LiveProfiler? = null
+        private set
+
+    /** Active layout preset id (see [LayoutPresets]). */
+    public var layoutPresetId: String = LayoutPresets.DEFAULT_ID
+        private set
 
     /** Console command registry (help/completion stay in sync with dispatch). */
     public val consoleCommands: ConsoleCommandRegistry = buildConsoleRegistry()
@@ -167,30 +210,17 @@ public class EditorGuiState(
 
     init {
         DemoScene.seedConsole(console)
-        seedProfiler()
+        // No seeded profiler window: samples arrive from real viewport
+        // renders and play steps through recordViewportFrame /
+        // visualScript.profilerRecorder. An idle editor shows an empty
+        // profiler, which is the honest state.
+        DemoScene.seedEntityComponents(session, componentStore)
+        entityInspector.showAdvanced = studioPreferences.inspectorShowAdvanced
+        assetStudio.thumbnailSizePx = studioPreferences.assetThumbnailPx
+        visualScript.liveProfiler.budgetMs = studioPreferences.profilerBudgetMs
+        budgetAlert.budgetMs = studioPreferences.profilerBudgetMs
+        refreshCommandPalette()
         expandAll()
-    }
-
-    private fun seedProfiler() {
-        // Deterministic synthetic samples so the profiler panel and captures
-        // show realistic rolling stats without a running engine loop.
-        val scopes =
-            listOf(
-                "frame" to 8.4,
-                "update" to 2.1,
-                "physics" to 1.6,
-                "render" to 4.2,
-                "rotlang-vm" to 0.7,
-                "audio" to 0.3,
-            )
-        for ((scope, base) in scopes) {
-            for (i in 0 until 60) {
-                val wave = kotlin.math.sin(i * 0.35 + base) * base * 0.12
-                profiler.record(scope, base + wave)
-                frameProfiler.record(scope, base + wave)
-            }
-        }
-        frameProfiler.record("editor-ui", 1.8)
     }
 
     private fun bump() {
@@ -398,6 +428,7 @@ public class EditorGuiState(
         val node = session.primarySelection ?: return
         runGuarded("Rename") {
             val renamed = session.renameNode(node, newName)
+            if (renamed !== node) componentStore.transfer(node, renamed)
             console.info("Renamed '${node.name}' to '${renamed.name}'")
             status("Renamed to ${renamed.name}")
         }
@@ -922,8 +953,11 @@ public class EditorGuiState(
             EditorAction.ToggleHierarchy, EditorAction.ToggleInspector, EditorAction.ToggleConsole,
             EditorAction.ToggleTimeline, EditorAction.ToggleMaterial, EditorAction.ToggleProject,
             EditorAction.ToggleProfiler, EditorAction.ToggleAssets,
-            EditorAction.ToggleFrameProfiler,
+            EditorAction.ToggleFrameProfiler, EditorAction.ToggleVisualScript,
+            EditorAction.ToggleHistory, EditorAction.ToggleDeepInspector,
+            EditorAction.TogglePreferences,
             -> action.panel?.let { togglePanel(it) }
+            EditorAction.OpenCommandPalette -> openCommandPalette()
             EditorAction.ResetLayout -> resetLayout()
             EditorAction.ShowShortcuts -> {
                 showShortcuts = !showShortcuts
@@ -1211,6 +1245,53 @@ public class EditorGuiState(
                 }
             }
             "assets" -> consoleAssets(args)
+            "theme" -> {
+                val name =
+                    args.firstOrNull()
+                        ?: throw IllegalArgumentException("theme needs d2|classic|contrast")
+                val theme =
+                    when (name.lowercase()) {
+                        "d2", "d2_mono", "mono" -> StudioThemeId.D2_MONO
+                        "classic", "classic_dark", "amber" -> StudioThemeId.CLASSIC_DARK
+                        "contrast", "high_contrast" -> StudioThemeId.HIGH_CONTRAST
+                        else -> throw IllegalArgumentException("unknown theme '$name'")
+                    }
+                setTheme(theme)
+                console.info("Theme: ${theme.displayName}")
+            }
+            "locale" -> {
+                val tag =
+                    args.firstOrNull()
+                        ?: throw IllegalArgumentException("locale needs en|es")
+                setLocale(
+                    dev.ma3d.editor.StudioLocale
+                        .fromTag(tag),
+                )
+                console.info("Locale: ${locale().displayName}")
+            }
+            "layout-preset" -> {
+                val id =
+                    args.firstOrNull()
+                        ?: throw IllegalArgumentException(
+                            "layout-preset needs one of " +
+                                LayoutPresets.all.joinToString { it.id },
+                        )
+                val preset =
+                    LayoutPresets.byId(id)
+                        ?: throw IllegalArgumentException("unknown layout preset '$id'")
+                applyLayoutPreset(preset)
+                console.info("Layout preset: ${preset.id}")
+            }
+            "profiler" -> consoleProfiler(args)
+            "components" -> {
+                val primary = primarySelection()
+                if (primary == null) {
+                    console.warning("No entity selected")
+                } else {
+                    console.info(entityInspector.rotlangFor(primary))
+                }
+            }
+            "palette" -> openCommandPalette()
             else -> return false
         }
         return true
@@ -1408,13 +1489,41 @@ public class EditorGuiState(
 
     private fun consoleAssets(args: List<String>) {
         val query = args.joinToString(" ")
+        assetStudio.setQuery(query)
         assetBrowser.setQuery(query)
-        val visible = assetBrowser.visible()
+        val visible = assetStudio.visibleAssets()
         console.info("${visible.size} asset(s) matching '${query.ifEmpty { "*" }}':")
-        for (item in visible.take(20)) {
-            console.info("  ${item.path} (${item.kind.label}, ${formatBytes(item.sizeBytes)})")
+        for (asset in visible.take(20)) {
+            console.info(
+                "  ${asset.path} (${asset.kind.name.lowercase()}, " +
+                    "${formatBytes(asset.sizeBytes)})",
+            )
         }
         if (visible.size > 20) console.info("  … and ${visible.size - 20} more")
+        bump()
+    }
+
+    private fun consoleProfiler(args: List<String>) {
+        when (args.firstOrNull()?.lowercase()) {
+            null, "show" -> {
+                console.info(visualScript.liveProfiler.summaryLine())
+                profilerComparison()?.let { console.info(it.summaryLine()) }
+            }
+            "record" -> setProfilerRecording(true)
+            "pause" -> setProfilerRecording(false)
+            "clear" -> clearProfiler()
+            "baseline" -> saveProfilerBaseline()
+            "frames" -> {
+                val count = args.getOrNull(1)?.toIntOrNull() ?: 60
+                val recorded = renderRealProfilerFrames(count)
+                console.info("Recorded $recorded real viewport frame(s)")
+                console.info(visualScript.liveProfiler.summaryLine())
+            }
+            "export" -> console.info(exportProfilerJson())
+            else -> throw IllegalArgumentException(
+                "profiler needs show|record|pause|clear|baseline|frames [n]|export",
+            )
+        }
         bump()
     }
 
@@ -1649,6 +1758,276 @@ public class EditorGuiState(
         return count
     }
 
+    // ----- studio: theme, locale, preferences, layouts -----
+
+    /** Active theme (D2 white-on-black by default). */
+    public fun theme(): StudioThemeId = studioPreferences.theme
+
+    public fun setTheme(theme: StudioThemeId) {
+        studioPreferences.theme = theme
+        status("Theme: ${theme.displayName}")
+        bump()
+    }
+
+    /** Active Studio locale; EN/ES are first-class. */
+    public fun locale(): dev.ma3d.editor.StudioLocale = studioPreferences.locale
+
+    public fun setLocale(locale: dev.ma3d.editor.StudioLocale) {
+        studioPreferences.locale = locale
+        visualScript.setLocale(locale)
+        status("Language: ${locale.displayName}")
+        bump()
+    }
+
+    /**
+     * Applies one studio preference by key with its side effects
+     * (theme/locale/profiler budget/thumbnail size/inspector advanced).
+     * Returns an error message, or null on success.
+     */
+    public fun applyStudioPreference(
+        key: String,
+        rawValue: String,
+    ): String? =
+        try {
+            studioPreferences.set(key, rawValue)
+            syncStudioPreferences()
+            bump()
+            null
+        } catch (e: IllegalArgumentException) {
+            console.error("Preference $key: ${e.message}")
+            e.message
+        }
+
+    /** Pushes studio preferences into the models they configure. */
+    public fun syncStudioPreferences() {
+        visualScript.setAccessibility(studioPreferences.accessibility())
+        visualScript.liveProfiler.budgetMs = studioPreferences.profilerBudgetMs
+        budgetAlert.budgetMs = studioPreferences.profilerBudgetMs
+        visualScript.profilerRecorder.recording = studioPreferences.profilerAutoRecord
+        assetStudio.thumbnailSizePx = studioPreferences.assetThumbnailPx
+        entityInspector.showAdvanced = studioPreferences.inspectorShowAdvanced
+    }
+
+    public fun resetStudioPreferenceCategory(category: String) {
+        studioPreferences.resetCategory(category)
+        syncStudioPreferences()
+        bump()
+    }
+
+    /** Applies a layout preset: panel visibility, ratios, active tab. */
+    public fun applyLayoutPreset(preset: LayoutPreset) {
+        dock.resetToDefault()
+        dock.setRatio(emptyList(), preset.bottomRatio)
+        dock.setRatio(listOf(0), preset.leftRatio)
+        dock.setRatio(listOf(0, 1), preset.rightRatio)
+        for (panel in EditorPanel.entries) {
+            val wanted = preset.shows(panel.id)
+            val visible = dock.isVisible(panel)
+            if (wanted && !visible) dock.showPanel(panel)
+            if (!wanted && visible && panel != EditorPanel.Viewport) {
+                dock.hidePanel(panel)
+            }
+        }
+        EditorPanel.byId(preset.activeBottomTab)?.let { dock.activateTab(it.id) }
+        layoutPresetId = preset.id
+        studioPreferences.set(
+            StudioPreferences.KEY_LAYOUT,
+            preset.id,
+        )
+        status("Layout: ${preset.id}")
+        bump()
+    }
+
+    public fun applyLayoutPresetById(id: String) {
+        applyLayoutPreset(LayoutPresets.resolve(id))
+    }
+
+    // ----- studio: real profiler feed -----
+
+    /**
+     * Records one real viewport frame into every profiler model: the
+     * scope summary, the frame-budget model and the live window. Called
+     * by the viewport bridge with the renderer's own measured numbers.
+     */
+    public fun recordViewportFrame(
+        renderMillis: Double,
+        drawCalls: Int,
+        triangles: Int,
+    ) {
+        profiler.record("render", renderMillis)
+        profiler.record("frame", renderMillis)
+        frameProfiler.record("render", renderMillis)
+        frameProfiler.recordFrame(renderMillis)
+        visualScript.profilerRecorder.recordExternalFrame(
+            totalMs = renderMillis,
+            scopesMs = mapOf("render" to renderMillis),
+            drawCalls = drawCalls,
+            triangles = triangles.toLong(),
+        )
+        budgetAlert.update(visualScript.liveProfiler.stats().p95Ms)
+    }
+
+    /**
+     * Renders [count] real viewport frames (orbiting slightly between
+     * them) so captures and the profiler panel show measured data.
+     * Returns how many frames were recorded.
+     */
+    public fun renderRealProfilerFrames(count: Int = 48): Int {
+        require(count > 0) { "frame count must be positive" }
+        val before = visualScript.profilerRecorder.framesRecorded
+        val originalCamera = camera
+        for (index in 0 until count) {
+            camera =
+                originalCamera.copy(
+                    yawDegrees = originalCamera.yawDegrees + index * 1.5f,
+                )
+            viewportBridge.invalidate()
+            viewportBridge.renderIfNeeded(this, 960f, 600f, 1f)
+        }
+        camera = originalCamera
+        viewportBridge.invalidate()
+        bump()
+        return (visualScript.profilerRecorder.framesRecorded - before).toInt()
+    }
+
+    public fun setProfilerRecording(recording: Boolean) {
+        visualScript.profilerRecorder.recording = recording
+        studioPreferences.setBoolean(
+            StudioPreferences.KEY_PROFILER_AUTO,
+            recording,
+        )
+        status(if (recording) "Profiler recording" else "Profiler paused")
+        bump()
+    }
+
+    public fun clearProfiler() {
+        visualScript.profilerRecorder.clear()
+        budgetAlert.reset()
+        status("Profiler cleared")
+        bump()
+    }
+
+    /** Saves the current window as the A/B baseline. */
+    public fun saveProfilerBaseline() {
+        profilerBaseline = visualScript.liveProfiler.snapshotWindow()
+        console.info(
+            "Profiler baseline saved (${profilerBaseline?.size ?: 0} frames)",
+        )
+        status("Profiler baseline saved")
+        bump()
+    }
+
+    /** Current window vs saved baseline, or null without a baseline. */
+    public fun profilerComparison(): ProfilerComparison? =
+        profilerBaseline?.let { baseline ->
+            compareProfilers(baseline, visualScript.liveProfiler)
+        }
+
+    /** JSON export of the live window (local bug-report text). */
+    public fun exportProfilerJson(): String =
+        ProfilerExport.toJson(
+            visualScript.liveProfiler,
+            visualScript.profilerRecorder.markers(),
+        )
+
+    // ----- studio: command palette -----
+
+    /** Rebuilds palette commands from actions, layouts and themes. */
+    public fun refreshCommandPalette() {
+        val commands = mutableListOf<StudioCommand>()
+        for (action in EditorAction.entries) {
+            commands.add(
+                StudioCommand(
+                    id = "action:${action.name}",
+                    title = action.label,
+                    category = action.menu,
+                    shortcutText = action.shortcutText,
+                    keywords = listOf(action.menu.lowercase()),
+                    enabled = isEnabled(action),
+                ),
+            )
+        }
+        for (preset in LayoutPresets.all) {
+            commands.add(
+                StudioCommand(
+                    id = "layout:${preset.id}",
+                    title = "Layout: ${preset.id.replace('-', ' ')}",
+                    category = "Workspace",
+                    keywords = listOf("layout", "workspace", "panels"),
+                ),
+            )
+        }
+        for (theme in StudioThemeId.entries) {
+            commands.add(
+                StudioCommand(
+                    id = "theme:${theme.name}",
+                    title = "Theme: ${theme.displayName}",
+                    category = "Appearance",
+                    keywords = listOf("theme", "d2", "colour", "color"),
+                ),
+            )
+        }
+        for (panel in EditorPanel.entries) {
+            commands.add(
+                StudioCommand(
+                    id = "panel:${panel.id}",
+                    title = "Toggle ${panel.title} Panel",
+                    category = "View",
+                    keywords = listOf("panel", "show", "hide"),
+                ),
+            )
+        }
+        commandPalette.setCommands(commands)
+    }
+
+    public fun openCommandPalette() {
+        refreshCommandPalette()
+        commandPalette.open()
+        bump()
+    }
+
+    public fun closeCommandPalette() {
+        commandPalette.close()
+        bump()
+    }
+
+    public fun setCommandPaletteQuery(query: String) {
+        commandPalette.setQuery(query)
+        bump()
+    }
+
+    /** Executes the highlighted palette command; returns its id. */
+    public fun confirmCommandPalette(): String? {
+        val command = commandPalette.confirm() ?: return null
+        executeStudioCommand(command.id)
+        bump()
+        return command.id
+    }
+
+    /** Executes one palette command id (`action:…`, `layout:…`, …). */
+    public fun executeStudioCommand(id: String) {
+        when {
+            id.startsWith("action:") -> {
+                val name = id.removePrefix("action:")
+                EditorAction.entries
+                    .firstOrNull { it.name == name }
+                    ?.let { dispatch(it) }
+            }
+            id.startsWith("layout:") -> applyLayoutPresetById(id.removePrefix("layout:"))
+            id.startsWith("theme:") -> {
+                StudioThemeId
+                    .fromName(id.removePrefix("theme:"))
+                    ?.let { setTheme(it) }
+            }
+            id.startsWith("panel:") -> {
+                EditorPanel
+                    .byId(id.removePrefix("panel:"))
+                    ?.let { togglePanel(it) }
+            }
+            else -> console.warning("Unknown command '$id'")
+        }
+    }
+
     // ----- workspace persistence -----
 
     /** Current workspace snapshot (preferences/layout/camera/bookmarks/…). */
@@ -1660,6 +2039,13 @@ public class EditorGuiState(
             bookmarks = viewportController.bookmarks.toMap(),
             recentScenes = recentScenes,
             consoleHistory = consoleHistory.entries(),
+            extraKeys =
+                mapOf(
+                    "studio.preferences" to studioPreferences.encode(),
+                    "studio.assets" to assetStudio.encodeUserState(),
+                    "studio.commandRecents" to commandPalette.encodeRecents(),
+                    "studio.layoutPreset" to layoutPresetId,
+                ),
         )
 
     /** Applies a loaded workspace; returns warnings worth showing. */
@@ -1677,6 +2063,20 @@ public class EditorGuiState(
         viewportController.bookmarks.clear()
         viewportController.bookmarks.putAll(workspace.bookmarks)
         recentScenes = workspace.recentScenes
+        workspace.extraKeys["studio.preferences"]?.let { encoded ->
+            val (decoded, decodeWarnings) = StudioPreferences.decode(encoded)
+            for (descriptor in StudioPreferences.DESCRIPTORS) {
+                studioPreferences.set(descriptor.key, decoded.get(descriptor.key))
+            }
+            warnings += decodeWarnings
+            syncStudioPreferences()
+        }
+        workspace.extraKeys["studio.assets"]?.let { assetStudio.decodeUserState(it) }
+        workspace.extraKeys["studio.commandRecents"]?.let {
+            refreshCommandPalette()
+            commandPalette.decodeRecents(it)
+        }
+        workspace.extraKeys["studio.layoutPreset"]?.let { layoutPresetId = it }
         consoleHistory.clear()
         for (line in workspace.consoleHistory) {
             consoleHistory.record(line)
@@ -1820,6 +2220,16 @@ public fun buildConsoleRegistry(): ConsoleCommandRegistry {
     spec("set-list", "set-list", "List selection sets")
     spec("set-delete", "set-delete <name>", "Delete a selection set")
     spec("history", "history", "Show console command history")
+    spec("theme", "theme <d2|classic|contrast>", "Switch Studio theme (D2 default)")
+    spec("locale", "locale <en|es>", "Switch Studio language")
+    spec("layout-preset", "layout-preset <id>", "Apply a workspace layout preset")
+    spec(
+        "profiler",
+        "profiler [show|record|pause|clear|baseline|frames n|export]",
+        "Real-frame profiler controls",
+    )
+    spec("components", "components", "Rotlang for the selected entity's components")
+    spec("palette", "palette", "Open the command palette")
     spec("workspace-save", "workspace-save [file]", "Persist layout/preferences/camera")
     spec("workspace-load", "workspace-load [file]", "Restore layout/preferences/camera")
     return registry
