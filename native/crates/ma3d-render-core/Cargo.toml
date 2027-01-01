@@ -1,0 +1,16 @@
+[package]
+name = "ma3d-render-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Ma3d native core: ma3d-render-core (ADR-0044)"
+
+[lints]
+workspace = true
+
+[dependencies]
+ma3d-physics = { path = "../ma3d-physics" }
+
+[dev-dependencies]
+ma3d-codecs = { path = "../ma3d-codecs" }
