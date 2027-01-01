@@ -24,6 +24,7 @@ import dev.ma3d.renderpbr.TextureDesc
 import dev.ma3d.renderpbr.TextureDimension
 import dev.ma3d.renderpbr.TextureHandle
 import org.lwjgl.opengl.GL11
+import org.lwjgl.opengl.GL12
 import org.lwjgl.opengl.GL13
 import org.lwjgl.opengl.GL14
 import org.lwjgl.opengl.GL15
@@ -32,6 +33,7 @@ import org.lwjgl.opengl.GL30
 import org.lwjgl.opengl.GL31
 import org.lwjgl.opengl.GL32
 import org.lwjgl.opengl.GL33
+import org.lwjgl.opengl.GL40
 import org.lwjgl.system.MemoryUtil
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -266,10 +268,10 @@ public class GlBackend private constructor(
         val handle = registry.createTexture(desc)
         val name = GL11.glGenTextures()
         val target = GlEnums.textureTarget(desc.dimension, desc.arrayLayers, desc.sampleCount)
-        GL11.glBindTexture(target, name)
-        allocateTextureStorage(desc, target, formatInfo, initialPixels)
-        applyDefaultTextureParameters(desc, target)
-        GL11.glBindTexture(target, 0)
+        withTextureBound(target, name) {
+            allocateTextureStorage(desc, target, formatInfo, initialPixels)
+            applyDefaultTextureParameters(desc, target)
+        }
         textures[handle.handle.pack()] = GlTextureObject(name, desc, target)
         registerNative(NativeResourceKind.TEXTURE, name, desc.label) { GL11.glDeleteTextures(it) }
         checkErrors("createTexture '${desc.label}'")
@@ -395,36 +397,74 @@ public class GlBackend private constructor(
             "image ${image.width}x${image.height} does not match texture ${texture.desc.width}x${texture.desc.height}"
         }
         val formatInfo = GlEnums.formatInfo(texture.desc.format)
-        GL11.glBindTexture(texture.target, texture.name)
-        // Image rows are top-first, GL texture rows bottom-first: flip so
-        // UV (0,0) samples the image's bottom-left as authored.
-        val direct = directBytes(image.flippedVertically().pixels)
-        try {
-            GL11.glTexSubImage2D(
-                texture.target,
-                0,
-                0,
-                0,
-                image.width,
-                image.height,
-                formatInfo.format,
-                formatInfo.type,
-                direct,
-            )
-        } finally {
-            MemoryUtil.memFree(direct)
+        withTextureBound(texture.target, texture.name) {
+            // Image rows are top-first, GL texture rows bottom-first: flip so
+            // UV (0,0) samples the image's bottom-left as authored.
+            val direct = directBytes(image.flippedVertically().pixels)
+            try {
+                GL11.glTexSubImage2D(
+                    texture.target,
+                    0,
+                    0,
+                    0,
+                    image.width,
+                    image.height,
+                    formatInfo.format,
+                    formatInfo.type,
+                    direct,
+                )
+            } finally {
+                MemoryUtil.memFree(direct)
+            }
+            if (texture.desc.mipLevels > 1) GL30.glGenerateMipmap(texture.target)
         }
-        if (texture.desc.mipLevels > 1) GL30.glGenerateMipmap(texture.target)
-        GL11.glBindTexture(texture.target, 0)
         checkErrors("uploadTextureImage")
     }
 
     public fun generateMipmaps(handle: TextureHandle) {
         val texture = textureObject(handle)
-        GL11.glBindTexture(texture.target, texture.name)
-        GL30.glGenerateMipmap(texture.target)
-        GL11.glBindTexture(texture.target, 0)
+        withTextureBound(texture.target, texture.name) {
+            GL30.glGenerateMipmap(texture.target)
+        }
     }
+
+    /**
+     * Binds [name] on the active texture unit for [block], then restores
+     * whatever texture that unit had bound before. Texture creation and
+     * upload must never clobber a caller's binding: the PBR renderer
+     * keeps the shadow atlas bound on unit 1 while lazily uploading a
+     * first-frame albedo map, and unbinding to 0 there left the atlas
+     * unit textureless (sampled depth 0, fully shadowed light 0) for
+     * the rest of that frame only — frame 1 differed from frame 2.
+     */
+    private inline fun <T> withTextureBound(
+        target: Int,
+        name: Int,
+        block: () -> T,
+    ): T {
+        val query = textureBindingQuery(target)
+        val previous = if (query != 0) GL11.glGetInteger(query) else 0
+        GL11.glBindTexture(target, name)
+        try {
+            return block()
+        } finally {
+            GL11.glBindTexture(target, previous)
+        }
+    }
+
+    private fun textureBindingQuery(target: Int): Int =
+        when (target) {
+            GL11.GL_TEXTURE_1D -> GL11.GL_TEXTURE_BINDING_1D
+            GL11.GL_TEXTURE_2D -> GL11.GL_TEXTURE_BINDING_2D
+            GL12.GL_TEXTURE_3D -> GL12.GL_TEXTURE_BINDING_3D
+            GL13.GL_TEXTURE_CUBE_MAP -> GL13.GL_TEXTURE_BINDING_CUBE_MAP
+            GL30.GL_TEXTURE_1D_ARRAY -> GL30.GL_TEXTURE_BINDING_1D_ARRAY
+            GL30.GL_TEXTURE_2D_ARRAY -> GL30.GL_TEXTURE_BINDING_2D_ARRAY
+            GL32.GL_TEXTURE_2D_MULTISAMPLE -> GL32.GL_TEXTURE_BINDING_2D_MULTISAMPLE
+            GL32.GL_TEXTURE_2D_MULTISAMPLE_ARRAY -> GL32.GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY
+            GL40.GL_TEXTURE_CUBE_MAP_ARRAY -> GL40.GL_TEXTURE_BINDING_CUBE_MAP_ARRAY
+            else -> 0
+        }
 
     public fun destroyTexture(handle: TextureHandle) {
         val texture = textureObject(handle)
