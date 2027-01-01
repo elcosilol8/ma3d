@@ -12,6 +12,8 @@
 #   bloodmotion 0.5.0  - preview/Reels video rendering, user-level binary
 #   impeccable         - design skill used for editor/preview assets
 #   fast-compose       - reference only, not a build dependency
+#   rust/cargo         - native core workspace in native/ (ADR-0044),
+#                        std-only, no crates; CI stable toolchain
 #   mise               - toolchain manager, see ../mise.toml (prepared,
 #                        not used by Muse in the current VM)
 
@@ -20,6 +22,8 @@
 kotlin = "2.0.21"
 gradle = "8.14.3"
 java = "21"
+# Rust native core (ADR-0044): stable toolchain, std-only workspace
+rust = "stable"
 # Tests
 junit = "5.13.4"
 junit-platform = "1.13.4"
