@@ -1,5 +1,10 @@
 package dev.ma3d.android
 
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
 import android.view.Choreographer
@@ -48,7 +53,8 @@ import com.google.androidgamesdk.GameActivity
  */
 public class MainActivity :
     GameActivity(),
-    Choreographer.FrameCallback {
+    Choreographer.FrameCallback,
+    SensorEventListener {
     /** Runtime state machine; created in [onCreate] with density scaling. */
     public lateinit var runtime: AndroidRuntime
         private set
@@ -57,6 +63,8 @@ public class MainActivity :
     private val renderer = SoftwareRenderer()
     private var surfaceHolder: SurfaceHolder? = null
     private var frameLoopRunning: Boolean = false
+    private var sensorManager: SensorManager? = null
+    private var lastGyroTimestampNanos: Long = 0L
 
     public override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,10 +90,12 @@ public class MainActivity :
     public override fun onResume() {
         super.onResume()
         runtime.onResume()
+        registerGyro()
         startFrameLoop()
     }
 
     public override fun onPause() {
+        unregisterGyro()
         stopFrameLoop()
         runtime.onPause()
         super.onPause()
@@ -319,6 +329,50 @@ public class MainActivity :
             KeyEvent.KEYCODE_BACK -> GamepadButton.BACK
             else -> null
         }
+
+    // -- Gyroscope aim --------------------------------------------------------
+
+    private fun registerGyro() {
+        val manager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        sensorManager = manager
+        val gyro = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) ?: return
+        lastGyroTimestampNanos = 0L
+        manager.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME)
+    }
+
+    private fun unregisterGyro() {
+        sensorManager?.unregisterListener(this)
+        sensorManager = null
+        lastGyroTimestampNanos = 0L
+    }
+
+    public override fun onSensorChanged(event: SensorEvent) {
+        if (event.sensor.type != Sensor.TYPE_GYROSCOPE) return
+        val x = event.values[0]
+        val y = event.values[1]
+        val z = event.values[2]
+        if (!runtime.gyroAim.isCalibrated && runtime.gyroAim.isStill(x, y, z)) {
+            runtime.gyroAim.calibrate(x, y, z)
+        }
+        val previous = lastGyroTimestampNanos
+        lastGyroTimestampNanos = event.timestamp
+        if (previous == 0L) return
+        val dtSeconds = (event.timestamp - previous) / 1_000_000_000f
+        if (dtSeconds <= 0f || dtSeconds > 0.1f) return
+        @Suppress("DEPRECATION")
+        val rotation = windowManager.defaultDisplay.rotation
+        val delta = runtime.gyroAim.update(dtSeconds, x, y, z, rotation)
+        if (delta != Vec2.ZERO) {
+            scene.applyGyroAim(delta)
+        }
+    }
+
+    public override fun onAccuracyChanged(
+        sensor: Sensor,
+        accuracy: Int,
+    ) {
+        // Gyro accuracy changes need no action; bias calibration absorbs drift.
+    }
 
     // -- Display ------------------------------------------------------------
 
