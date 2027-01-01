@@ -5,10 +5,14 @@
 // `./gradlew qualityCheck` once the binaries are provisioned there.
 // Tasks skip themselves when the binary is absent, mirroring quality.sh.
 
-val ktlintBin = providers.environmentVariable("KTLINT")
-    .orElse("${System.getProperty("user.home")}/.local/bin/ktlint")
-val detektBin = providers.environmentVariable("DETEKT")
-    .orElse("${System.getProperty("user.home")}/.local/bin/detekt")
+val ktlintBin =
+    providers
+        .environmentVariable("KTLINT")
+        .orElse("${System.getProperty("user.home")}/.local/bin/ktlint")
+val detektBin =
+    providers
+        .environmentVariable("DETEKT")
+        .orElse("${System.getProperty("user.home")}/.local/bin/detekt")
 
 tasks.register<Exec>("ktlintCheck") {
     group = "verification"
@@ -25,9 +29,12 @@ tasks.register<Exec>("detektCheck") {
     workingDir = rootDir
     commandLine(
         detektBin.get(),
-        "--input", ".",
-        "--config", "detekt.yml",
-        "--excludes", "**/build/**,**/tools/**",
+        "--input",
+        ".",
+        "--config",
+        "detekt.yml",
+        "--excludes",
+        "**/build/**,**/tools/**",
     )
 }
 
