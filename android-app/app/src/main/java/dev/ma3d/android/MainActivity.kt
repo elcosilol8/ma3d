@@ -7,6 +7,9 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.view.Choreographer
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -59,6 +62,9 @@ public class MainActivity :
     public lateinit var runtime: AndroidRuntime
         private set
 
+    /** Pure input bridge: multitouch velocity, gamepad shaping, gyro, haptics. */
+    public val inputBridge: InputBridge = InputBridge()
+
     private val scene = DemoScene()
     private val renderer = SoftwareRenderer()
     private var surfaceHolder: SurfaceHolder? = null
@@ -95,6 +101,7 @@ public class MainActivity :
     }
 
     public override fun onPause() {
+        inputBridge.reset()
         unregisterGyro()
         stopFrameLoop()
         runtime.onPause()
@@ -193,6 +200,7 @@ public class MainActivity :
     // -- Touch input --------------------------------------------------------
 
     public override fun onTouchEvent(event: MotionEvent): Boolean {
+        feedInputBridge(event)
         val gestures = mutableListOf<Gesture>()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -299,6 +307,18 @@ public class MainActivity :
                 left = event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
                 right = event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
             )
+            inputBridge.onGamepadAxes(
+                GamepadAxes(
+                    leftX = event.getAxisValue(MotionEvent.AXIS_X),
+                    leftY = event.getAxisValue(MotionEvent.AXIS_Y),
+                    rightX = event.getAxisValue(MotionEvent.AXIS_Z),
+                    rightY = event.getAxisValue(MotionEvent.AXIS_RZ),
+                    leftTrigger = event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                    rightTrigger = event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+                    hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X),
+                    hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y),
+                ),
+            )
             val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
             val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
             runtime.gamepad.setButton(GamepadButton.DPAD_LEFT, hatX < -0.5f)
@@ -359,6 +379,7 @@ public class MainActivity :
         if (previous == 0L) return
         val dtSeconds = (event.timestamp - previous) / 1_000_000_000f
         if (dtSeconds <= 0f || dtSeconds > 0.1f) return
+        inputBridge.onGyro(x, y, z, dtSeconds)
         @Suppress("DEPRECATION")
         val rotation = windowManager.defaultDisplay.rotation
         val delta = runtime.gyroAim.update(dtSeconds, x, y, z, rotation)
@@ -417,5 +438,82 @@ public class MainActivity :
         val attributes = window.attributes
         attributes.preferredRefreshRate = preferred
         window.attributes = attributes
+    }
+
+    // -- Input bridge / haptics -------------------------------------------
+
+    private fun feedInputBridge(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val index = event.actionIndex
+                inputBridge.onPointerDown(
+                    PointerSample(
+                        pointerId = event.getPointerId(index),
+                        position = Vec2(event.getX(index), event.getY(index)),
+                        timeMillis = event.eventTime,
+                        pressure = event.getPressure(index),
+                        size = event.getSize(index),
+                    ),
+                )
+            }
+            MotionEvent.ACTION_MOVE -> {
+                // Historical samples first: they carry the sub-frame motion
+                // velocity tracking needs.
+                for (history in 0 until event.historySize) {
+                    for (index in 0 until event.pointerCount) {
+                        inputBridge.onPointerSample(
+                            PointerSample(
+                                pointerId = event.getPointerId(index),
+                                position =
+                                    Vec2(
+                                        event.getHistoricalX(index, history),
+                                        event.getHistoricalY(index, history),
+                                    ),
+                                timeMillis = event.getHistoricalEventTime(history),
+                                pressure = event.getHistoricalPressure(index, history),
+                            ),
+                        )
+                    }
+                }
+                for (index in 0 until event.pointerCount) {
+                    inputBridge.onPointerSample(
+                        PointerSample(
+                            pointerId = event.getPointerId(index),
+                            position = Vec2(event.getX(index), event.getY(index)),
+                            timeMillis = event.eventTime,
+                            pressure = event.getPressure(index),
+                            size = event.getSize(index),
+                        ),
+                    )
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                inputBridge.onPointerUp(event.getPointerId(event.actionIndex))
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                inputBridge.reset()
+            }
+        }
+    }
+
+    /**
+     * Plays a named haptic pattern ("tap", "damage", ...) through the
+     * device vibrator. No-op when haptics are disabled or unavailable.
+     */
+    public fun playHaptic(patternName: String) {
+        val waveform = inputBridge.haptics.waveform(patternName) ?: return
+        val vibrator: Vibrator? =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val manager =
+                    getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                manager?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+        if (vibrator == null || !vibrator.hasVibrator()) return
+        vibrator.vibrate(
+            VibrationEffect.createWaveform(waveform.timingsMillis, waveform.amplitudes, -1),
+        )
     }
 }
