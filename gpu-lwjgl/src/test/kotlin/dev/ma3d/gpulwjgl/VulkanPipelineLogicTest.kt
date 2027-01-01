@@ -136,8 +136,11 @@ public class VulkanPipelineLogicTest {
         val layout = VulkanSceneResources.descriptorLayoutDesc()
         val sizes = DescriptorPoolPlan.sizesFor(listOf(layout), setsPerLayout = 10)
         assertEquals(10, sizes[DescriptorKind.UNIFORM_BUFFER])
-        assertEquals(10, sizes[DescriptorKind.COMBINED_TEXTURE_SAMPLER])
-        assertEquals(20, DescriptorPoolPlan.totalDescriptors(listOf(layout), setsPerLayout = 10))
+        // Texture sampler + shadow atlas sampler.
+        assertEquals(20, sizes[DescriptorKind.COMBINED_TEXTURE_SAMPLER])
+        // Cluster lights + cluster indices SSBOs.
+        assertEquals(20, sizes[DescriptorKind.STORAGE_BUFFER])
+        assertEquals(50, DescriptorPoolPlan.totalDescriptors(listOf(layout), setsPerLayout = 10))
         // Two layouts share one pool plan.
         val doubled = DescriptorPoolPlan.sizesFor(listOf(layout, layout), setsPerLayout = 3)
         assertEquals(6, doubled[DescriptorKind.UNIFORM_BUFFER])
@@ -145,7 +148,7 @@ public class VulkanPipelineLogicTest {
             DescriptorPoolPlan.sizesFor(listOf(layout), setsPerLayout = 0)
         }
         // The scene layout matches the shader's set/binding declarations.
-        assertEquals(2, layout.bindings.size)
+        assertEquals(5, layout.bindings.size)
         assertEquals(VulkanShaderLayout.UNIFORM_BINDING, layout.bindings[0].binding)
         assertEquals(VulkanShaderLayout.SAMPLER_BINDING, layout.bindings[1].binding)
         assertTrue(ShaderStage.VERTEX in layout.bindings[0].stages)
