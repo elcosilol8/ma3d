@@ -9,8 +9,11 @@
 // as the level-select cursor, so designers can restyle menus mid-session.
 //
 // Screens: 0 title, 1 level HUD, 2 pause, 3 results, 4 level select,
-// 5 settings. The shell owns which screen is active; this script owns
-// how it looks and how menu keys move.
+// 5 settings, 6 world map, 7 achievements, 8 daily challenge, 9 help.
+// The shell owns which screen is active; this script owns how it looks
+// and how menu keys move. Wave 6 added the five-world campaign surfaces
+// (world map, achievements, daily) plus EN/ES localization: press L on
+// the title or in settings to switch language live.
 
 val viewWidth = 1280.0
 val viewHeight = 720.0
@@ -42,9 +45,9 @@ var hint = ""
 var doorOpen = 0
 var bridgeActive = 0
 var totalStars = 0
-var starsAvailable = 30
+var starsAvailable = 54
 var unlockedLevels = 1
-var levelCount = 12
+var levelCount = 20
 var completed = 0
 var beatPar = 0
 var masterVolume = 0.8
@@ -52,6 +55,18 @@ var musicVolume = 0.6
 var highContrast = 0
 var reducedShake = 0
 var showGhost = 1
+var language = 0
+var achievementsUnlocked = 0
+var achievementsTotal = 18
+var dailyLevelIndex = 0
+var dailyModifier = 0
+var dailyStreak = 0
+var dailyBestStreak = 0
+var medalGold = 0
+var medalSilver = 0
+var medalBronze = 0
+var worldCount = 5
+var selectedWorld = 1
 
 // Script-owned menu state.
 var selected = 0
@@ -88,6 +103,9 @@ fun starFraction(): Float {
     return stars * 1.0 / (starsTotal * 1.0)
 }
 
+fun tr(english: String, spanish: String): String =
+    if (language == 1) { spanish } else { english }
+
 fun toast(text: String) {
     toastText = text
     toastTimer = 2.6
@@ -107,7 +125,9 @@ fun drawTitle() {
     drawRect(0.0, 0.0, viewWidth, viewHeight, "#66000000", 18)
     panel(320.0, 130.0, 640.0, 460.0)
     centeredText(640.0, 230.0, "PUZZLE PLATFORMS", 46.0, Palette.accent)
-    centeredText(640.0, 272.0, "The 2D flagship — twelve levels, three worlds",
+    centeredText(640.0, 272.0,
+        tr("The 2D flagship — twenty levels, five worlds",
+            "El insignia 2D — veinte niveles, cinco mundos"),
         19.0, Palette.muted)
     drawRect(360.0, 300.0, 560.0, 2.0, Palette.muted, 21)
     val summary = "Stars " + toString(totalStars) + "/" + toString(starsAvailable) +
@@ -118,8 +138,16 @@ fun drawTitle() {
         Palette.good)
     val pulseSize = 24.0 + sin(pulse * 3.0) * 2.0
     centeredText(640.0, 448.0, "ENTER — play", pulseSize, Palette.text)
-    centeredText(640.0, 496.0, "L — level select     S — settings", 19.0, Palette.text)
-    centeredText(640.0, 544.0, "Arrows move, SPACE jumps. Coyote time included.",
+    centeredText(640.0, 496.0,
+        tr("L — levels   W — world map   A — achievements",
+            "L — niveles   W — mapa   A — logros"), 19.0, Palette.text)
+    centeredText(640.0, 530.0,
+        tr("D — daily   H — help   S — settings   I — idioma/language",
+            "D — diario   H — ayuda   S — ajustes   I — language/idioma"),
+        17.0, Palette.text)
+    centeredText(640.0, 562.0,
+        tr("Arrows move, SPACE jumps. Coyote time included.",
+            "Flechas para moverte, ESPACIO salta. Con coyote time."),
         16.0, Palette.muted)
 }
 
@@ -193,16 +221,53 @@ fun levelDisplayName(index: Int): String = when (index) {
     8 -> "Ember Steps"
     9 -> "Keymaster"
     10 -> "Bridge Over Embers"
-    else -> "Dawn Gate"
+    11 -> "Dawn Gate"
+    12 -> "First Frost"
+    13 -> "Frozen Bridge"
+    14 -> "Crate Glacier"
+    15 -> "Aurora Gate"
+    16 -> "Cloud Steps"
+    17 -> "Sky Bridge"
+    18 -> "Star Vault"
+    else -> "Dawn Above"
+}
+
+fun worldDisplayName(world: Int): String = when (world) {
+    1 -> tr("Meadow", "Prado")
+    2 -> tr("Cavern", "Caverna")
+    3 -> tr("Ember Deep", "Profundidad de brasas")
+    4 -> tr("Frostveil", "Velo de escarcha")
+    else -> tr("Skyfall", "Caida del cielo")
+}
+
+fun worldAccent(world: Int): String = when (world) {
+    1 -> "#ffd24d"
+    2 -> "#9d7bff"
+    3 -> "#ff7a33"
+    4 -> "#aee9ff"
+    else -> "#ffb37a"
+}
+
+fun dailyModifierName(modifier: Int): String = when (modifier) {
+    0 -> tr("Classic — finish any way", "Clasico — termina como quieras")
+    1 -> tr("Flawless — no deaths", "Perfecto — sin muertes")
+    2 -> tr("Star Hunt — every star", "Caza de estrellas — todas")
+    3 -> tr("Speedrun — under par", "Velocidad — bajo el par")
+    else -> tr("Ghost Race — beat your best", "Carrera fantasma — supera tu marca")
 }
 
 fun drawLevelSelect() {
     drawRect(0.0, 0.0, viewWidth, viewHeight, Palette.dim, 18)
-    panel(210.0, 60.0, 860.0, 600.0)
-    centeredText(640.0, 118.0, "LEVEL SELECT", 34.0, Palette.accent)
-    drawRect(250.0, 138.0, 780.0, 2.0, Palette.muted, 21)
+    panel(150.0, 50.0, 980.0, 620.0)
+    centeredText(640.0, 108.0, tr("LEVEL SELECT", "ELEGIR NIVEL"), 34.0,
+        Palette.accent)
+    drawRect(190.0, 128.0, 900.0, 2.0, Palette.muted, 21)
+    // Twenty levels, two columns of ten; worlds tint their rows.
     for (index in 0 until levelCount) {
-        val y = 178.0 + index * 36.0
+        val col = int(index / 10)
+        val row = index % 10
+        val x = 230.0 + col * 470.0
+        val y = 176.0 + row * 44.0
         val unlocked = index < unlockedLevels
         val marker = if (index == selected) { ">" } else { " " }
         val state = if (unlocked) { "" } else { "  [LOCKED]" }
@@ -211,14 +276,170 @@ fun drawLevelSelect() {
             unlocked -> Palette.text
             else -> Palette.muted
         }
+        if (index == selected) {
+            drawRect(x - 18.0, y - 24.0, 430.0, 34.0, "#33ffd24d", 21)
+        }
+        drawCircle(x + 4.0, y - 7.0, 6.0, worldAccent(int(index / 4) + 1), 22)
         val line = marker + " " + toString(index + 1) + ". " +
             levelDisplayName(index) + state
-        drawText(300.0, y, line, 20.0, color, 22)
-        if (index == selected) {
-            drawRect(280.0, y - 22.0, 720.0, 30.0, "#33ffd24d", 21)
+        drawText(x + 20.0, y, line, 20.0, color, 22)
+    }
+    centeredText(640.0, 640.0,
+        tr("ENTER — play selected     ESC — back",
+            "ENTER — jugar     ESC — volver"), 17.0, Palette.muted)
+}
+
+fun drawWorldMap() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Palette.dim, 18)
+    panel(140.0, 60.0, 1000.0, 600.0)
+    centeredText(640.0, 130.0, tr("WORLD MAP", "MAPA DE MUNDOS"), 36.0,
+        Palette.accent)
+    // A winding path of five world nodes; cleared worlds glow, the
+    // current frontier pulses, locked worlds stay dim.
+    for (world in 0 until worldCount) {
+        val w = world + 1
+        val x = 250.0 + world * 195.0
+        val y = if (world % 2 == 0) { 330.0 } else { 250.0 }
+        val firstLevel = world * 4
+        val unlocked = firstLevel < unlockedLevels
+        val cleared = unlockedLevels > firstLevel + 4
+        val radius = if (w == selectedWorld) {
+            52.0 + sin(pulse * 4.0) * 4.0
+        } else {
+            46.0
+        }
+        val fill = if (unlocked) { worldAccent(w) } else { "#3a2f57" }
+        drawCircle(x, y, radius, fill, 21)
+        drawCircle(x, y, radius - 12.0, Palette.panel, 22)
+        centeredText(x, y + 8.0, toString(w), 30.0,
+            if (unlocked) { Palette.text } else { Palette.muted })
+        centeredText(x, y + 92.0, worldDisplayName(w), 19.0,
+            if (w == selectedWorld) { Palette.accent } else { Palette.text })
+        val state = when {
+            cleared -> tr("CLEARED", "COMPLETO")
+            unlocked -> tr("OPEN", "ABIERTO")
+            else -> tr("LOCKED", "CERRADO")
+        }
+        centeredText(x, y + 120.0, state, 15.0, Palette.muted)
+        if (world < worldCount - 1) {
+            val nextY = if ((world + 1) % 2 == 0) { 330.0 } else { 250.0 }
+            drawRect(x + 52.0, (y + nextY) / 2.0 - 3.0, 92.0, 6.0,
+                Palette.muted, 20)
         }
     }
-    centeredText(640.0, 640.0, "ENTER — play selected     ESC — back", 17.0,
+    val summaryLine = tr("Stars ", "Estrellas ") + toString(totalStars) +
+        "/" + toString(starsAvailable) + "    " +
+        tr("Medals: gold ", "Medallas: oro ") + toString(medalGold) +
+        "  silver " + toString(medalSilver) +
+        "  bronze " + toString(medalBronze)
+    centeredText(640.0, 540.0, summaryLine, 20.0, Palette.text)
+    centeredText(640.0, 600.0,
+        tr("Left/Right — choose world     ENTER — levels     ESC — back",
+            "Izq/Der — elegir mundo     ENTER — niveles     ESC — volver"),
+        17.0, Palette.muted)
+}
+
+fun achievementLine(index: Int): String = when (index) {
+    0 -> tr("First Steps — complete a level", "Primeros pasos — completa un nivel")
+    1 -> tr("Star Collector — hold 10 stars", "Coleccionista — 10 estrellas")
+    2 -> tr("Star Master — every star", "Maestro — todas las estrellas")
+    3 -> tr("Flawless — no deaths", "Perfecto — sin muertes")
+    4 -> tr("Untouchable — five flawless", "Intocable — cinco perfectos")
+    5 -> tr("Speedrunner — beat par", "Velocista — bajo el par")
+    6 -> tr("Speed Demon — six pars", "Demonio veloz — seis pares")
+    7 -> tr("World Traveller — unlock world 3", "Viajero — desbloquea el mundo 3")
+    8 -> tr("Dawn Above — complete the campaign", "Alba alta — completa la campana")
+    9 -> tr("Ghost Racer — record a ghost", "Fantasma — graba un fantasma")
+    10 -> tr("Persistent — 50 deaths", "Persistente — 50 muertes")
+    11 -> tr("Marathon — one hour played", "Maraton — una hora jugada")
+    12 -> tr("Frostwalker — unlock world 4", "Caminante helado — mundo 4")
+    13 -> tr("Skyfaller — unlock world 5", "Caido del cielo — mundo 5")
+    14 -> tr("Star Hoard — hold 30 stars", "Tesoro — 30 estrellas")
+    15 -> tr("Constellation — hold 45 stars", "Constelacion — 45 estrellas")
+    16 -> tr("Ghostless — ten flawless", "Sin fantasmas — diez perfectos")
+    else -> tr("Paragon — twelve pars", "Paragon — doce pares")
+}
+
+fun drawAchievements() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Palette.dim, 18)
+    panel(190.0, 50.0, 900.0, 620.0)
+    centeredText(640.0, 112.0, tr("ACHIEVEMENTS", "LOGROS"), 34.0,
+        Palette.accent)
+    centeredText(640.0, 150.0, toString(achievementsUnlocked) + "/" +
+        toString(achievementsTotal) + "   " +
+        tr("Medals: gold ", "Medallas: oro ") + toString(medalGold) +
+        "  silver " + toString(medalSilver) +
+        "  bronze " + toString(medalBronze), 19.0, Palette.text)
+    bar(390.0, 166.0, 500.0,
+        if (achievementsTotal > 0) {
+            achievementsUnlocked * 1.0 / (achievementsTotal * 1.0)
+        } else {
+            0.0
+        }, Palette.good)
+    for (index in 0 until achievementsTotal) {
+        val col = int(index / 9)
+        val row = index % 9
+        val x = 250.0 + col * 440.0
+        val y = 232.0 + row * 44.0
+        drawText(x, y, achievementLine(index), 17.0, Palette.text, 22)
+    }
+    centeredText(640.0, 640.0, tr("ESC — back", "ESC — volver"), 17.0,
+        Palette.muted)
+}
+
+fun drawDaily() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Palette.dim, 18)
+    panel(290.0, 110.0, 700.0, 500.0)
+    centeredText(640.0, 200.0, tr("DAILY CHALLENGE", "DESAFIO DIARIO"), 36.0,
+        Palette.accent)
+    centeredText(640.0, 262.0,
+        tr("Today: ", "Hoy: ") + levelDisplayName(dailyLevelIndex) +
+            "  (" + worldDisplayName(int(dailyLevelIndex / 4) + 1) + ")",
+        24.0, Palette.text)
+    centeredText(640.0, 312.0, dailyModifierName(dailyModifier), 21.0,
+        Palette.good)
+    centeredText(640.0, 392.0,
+        tr("Streak ", "Racha ") + toString(dailyStreak) +
+            tr(" days    Best ", " dias    Mejor ") +
+            toString(dailyBestStreak), 21.0, Palette.text)
+    centeredText(640.0, 440.0,
+        tr("Same challenge for everyone, derived from the date.",
+            "El mismo desafio para todos, derivado de la fecha."),
+        17.0, Palette.muted)
+    centeredText(640.0, 540.0,
+        tr("ENTER — play today's level     ESC — back",
+            "ENTER — jugar el nivel de hoy     ESC — volver"),
+        19.0, Palette.accent)
+}
+
+fun drawHelp() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Palette.dim, 18)
+    panel(240.0, 70.0, 800.0, 580.0)
+    centeredText(640.0, 150.0, tr("HOW TO PLAY", "COMO JUGAR"), 36.0,
+        Palette.accent)
+    val lines = 8
+    for (index in 0 until lines) {
+        val line = when (index) {
+            0 -> tr("Arrows move, SPACE jumps (coyote time + buffer).",
+                "Flechas para moverte, ESPACIO salta (coyote + buffer).")
+            1 -> tr("Keys open doors. Switches grow bridges over spikes.",
+                "Las llaves abren puertas. Los interruptores crean puentes.")
+            2 -> tr("Crates are pushable stairs. Checkpoints remember you.",
+                "Las cajas son escaleras. Los checkpoints te recuerdan.")
+            3 -> tr("Stars are optional detours that unlock later worlds.",
+                "Las estrellas son desvios que desbloquean mundos.")
+            4 -> tr("Gold medal: par + every star + no deaths.",
+                "Medalla de oro: par + todas las estrellas + sin muertes.")
+            5 -> tr("Race your ghost, or take the daily challenge.",
+                "Corre contra tu fantasma o toma el desafio diario.")
+            6 -> tr("Endless mode: descend rooms, bank stars, mind the Warden.",
+                "Modo infinito: desciende, junta estrellas, cuidado el Guardian.")
+            else -> tr("Settings hold accessibility: contrast, shake, ghost.",
+                "Ajustes: contraste, vibracion y fantasma accesibles.")
+        }
+        drawText(320.0, 220.0 + index * 48.0, line, 19.0, Palette.text, 22)
+    }
+    centeredText(640.0, 620.0, tr("ESC — back", "ESC — volver"), 17.0,
         Palette.muted)
 }
 
@@ -262,6 +483,27 @@ fun updateMenus() {
                 playSound("menu-open", 0.6, 1.0)
                 emitEvent("settings", 0)
             }
+            if (keyPressed("w")) {
+                playSound("menu-open", 0.6, 1.0)
+                emitEvent("world-map", 0)
+            }
+            if (keyPressed("a")) {
+                playSound("menu-open", 0.6, 1.0)
+                emitEvent("achievements", 0)
+            }
+            if (keyPressed("d")) {
+                playSound("menu-open", 0.6, 1.0)
+                emitEvent("daily", 0)
+            }
+            if (keyPressed("h")) {
+                playSound("menu-open", 0.6, 1.0)
+                emitEvent("help", 0)
+            }
+            if (keyPressed("i")) {
+                language = if (language == 1) { 0 } else { 1 }
+                playSound("menu-move", 0.6, 1.1)
+                emitEvent("language", language)
+            }
         }
         4 -> {
             if (keyPressed("down") || keyPressed("s")) {
@@ -271,6 +513,14 @@ fun updateMenus() {
             if (keyPressed("up") || keyPressed("w")) {
                 selected = (selected + levelCount - 1) % levelCount
                 playSound("menu-move", 0.5, 1.05)
+            }
+            if (keyPressed("right")) {
+                selected = (selected + 10) % levelCount
+                playSound("menu-move", 0.5, 1.02)
+            }
+            if (keyPressed("left")) {
+                selected = (selected + levelCount - 10) % levelCount
+                playSound("menu-move", 0.5, 1.02)
             }
             if (keyPressed("enter") || keyPressed("space")) {
                 if (selected < unlockedLevels) {
@@ -305,9 +555,48 @@ fun updateMenus() {
                 emitEvent("level-select", 0)
             }
         }
+        6 -> {
+            if (keyPressed("right")) {
+                selectedWorld = selectedWorld % worldCount + 1
+                playSound("menu-move", 0.5, 1.0)
+            }
+            if (keyPressed("left")) {
+                selectedWorld = (selectedWorld + worldCount - 2) % worldCount + 1
+                playSound("menu-move", 0.5, 1.05)
+            }
+            if (keyPressed("enter") || keyPressed("space")) {
+                selected = (selectedWorld - 1) * 4
+                emitEvent("level-select", selected)
+            }
+            if (keyPressed("escape")) {
+                emitEvent("back", 0)
+            }
+        }
+        7 -> {
+            if (keyPressed("escape") || keyPressed("enter")) {
+                emitEvent("back", 0)
+            }
+        }
+        8 -> {
+            if (keyPressed("enter") || keyPressed("space")) {
+                emitEvent("start-level", dailyLevelIndex)
+            }
+            if (keyPressed("escape")) {
+                emitEvent("back", 0)
+            }
+        }
+        9 -> {
+            if (keyPressed("escape") || keyPressed("enter")) {
+                emitEvent("back", 0)
+            }
+        }
         5 -> {
             if (keyPressed("escape")) {
                 emitEvent("back", 0)
+            }
+            if (keyPressed("i")) {
+                language = if (language == 1) { 0 } else { 1 }
+                emitEvent("language", language)
             }
             if (keyPressed("left")) {
                 masterVolume = clamp(masterVolume - 0.1, 0.0, 1.0)
@@ -348,6 +637,10 @@ fun onTick(dt: Float) {
         2 -> drawPause()
         3 -> drawResults()
         4 -> drawLevelSelect()
+        6 -> drawWorldMap()
+        7 -> drawAchievements()
+        8 -> drawDaily()
+        9 -> drawHelp()
         else -> drawSettings()
     }
     drawToast()
