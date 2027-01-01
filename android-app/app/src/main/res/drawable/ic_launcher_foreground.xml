@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- D2 wordmark simplified for the adaptive-icon safe zone: bold white
+     "Ma3d" with a gray extrusion offset, on transparent. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#3A3A3E"
+        android:pathData="M19,70 L19,42 L24,42 L30,54 L36,42 L41,42 L41,70 L36,70 L36,52 L30,63 L24,52 L24,70 Z M47,70 L47,58 Q47,52 53,52 Q58,52 58,57 L58,70 L53,70 L53,66 Q51,70 47,70 Z M64,52 L74,52 L74,56 L69,60 Q75,61 75,66 Q75,71 68,71 L63,71 L63,67 L68,67 Q70,67 70,65 Q70,63 67,63 L65,63 L65,59 L68,56 L64,56 Z M82,70 L82,58 Q82,52 87,52 Q90,52 91,54 L91,42 L96,42 L96,70 L91,70 L91,67 Q89,70 86,70 Q82,70 82,70 Z"/>
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M17,68 L17,40 L22,40 L28,52 L34,40 L39,40 L39,68 L34,68 L34,50 L28,61 L22,50 L22,68 Z M45,68 L45,56 Q45,50 51,50 Q56,50 56,55 L56,68 L51,68 L51,64 Q49,68 45,68 Z M62,50 L72,50 L72,54 L67,58 Q73,59 73,64 Q73,69 66,69 L61,69 L61,65 L66,65 Q68,65 68,63 Q68,61 65,61 L63,61 L63,57 L66,54 L62,54 Z M80,68 L80,56 Q80,50 85,50 Q88,50 89,52 L89,40 L94,40 L94,68 L89,68 L89,65 Q87,68 84,68 Q80,68 80,68 Z"/>
+</vector>

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="brand/ma3d-logo.png" alt="Ma3d" width="560">
+</p>
+
 # Ma3d
 
 Ma3d is a deterministic-first, Unreal-lite game engine in Kotlin with its own
