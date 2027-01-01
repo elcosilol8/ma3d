@@ -113,20 +113,23 @@ public class KeyboardWorkflow(
 
     public fun handle(chord: KeyChord): String? {
         val key = chord.key.lowercase()
+        return handleCtrl(chord, key) ?: handlePlain(key)
+    }
+
+    private fun handleCtrl(
+        chord: KeyChord,
+        key: String,
+    ): String? {
+        if (!chord.ctrl) return null
         return when {
-            chord.ctrl && key == "z" && !chord.shift -> session.undo()?.let { "undo:$it" }
-            chord.ctrl && (key == "y" || (key == "z" && chord.shift)) ->
+            key == "z" && !chord.shift -> session.undo()?.let { "undo:$it" }
+            key == "y" || (key == "z" && chord.shift) ->
                 session.redo()?.let { "redo:$it" }
-            chord.ctrl && key == "d" ->
+            key == "d" ->
                 session.primarySelection?.let {
                     "duplicate:${session.duplicateNode(it).name}"
                 }
-            key == "delete" || key == "backspace" ->
-                if (session.deleteSelected() > 0) "delete" else null
-            key == "arrowdown" -> moveSelection(1)
-            key == "arrowup" -> moveSelection(-1)
-            key == " " || key == "space" -> togglePrimary()
-            key == "p" && chord.ctrl -> {
+            key == "p" -> {
                 if (session.playState == PlayState.Playing) {
                     session.stop()
                     "stop"
@@ -135,6 +138,17 @@ public class KeyboardWorkflow(
                     "play"
                 }
             }
+            else -> null
+        }
+    }
+
+    private fun handlePlain(key: String): String? =
+        when {
+            key == "delete" || key == "backspace" ->
+                if (session.deleteSelected() > 0) "delete" else null
+            key == "arrowdown" -> moveSelection(1)
+            key == "arrowup" -> moveSelection(-1)
+            key == " " || key == "space" -> togglePrimary()
             key == "arrowleft" -> nudge(Vec3(-nudgeStep, 0f, 0f))
             key == "arrowright" -> nudge(Vec3(nudgeStep, 0f, 0f))
             key == "pageup" -> nudge(Vec3(0f, nudgeStep, 0f))
@@ -145,7 +159,6 @@ public class KeyboardWorkflow(
             }
             else -> null
         }
-    }
 
     private fun moveSelection(delta: Int): String? {
         val entries = session.hierarchy()
