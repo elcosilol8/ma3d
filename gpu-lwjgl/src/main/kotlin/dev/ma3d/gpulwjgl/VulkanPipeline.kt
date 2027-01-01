@@ -244,6 +244,32 @@ public class VulkanDescriptorPool internal constructor(
         }
     }
 
+    /** Writes a storage-image descriptor (GENERAL layout) into [set]. */
+    public fun writeStorageImage(
+        set: Long,
+        binding: Int,
+        imageView: Long,
+    ) {
+        MemoryStack.stackPush().use { stack ->
+            val imageInfo =
+                VkDescriptorImageInfo
+                    .calloc(1, stack)
+                    .imageView(imageView)
+                    .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+            val write =
+                VkWriteDescriptorSet
+                    .calloc(1, stack)
+                    .sType(VK10.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+                    .dstSet(set)
+                    .dstBinding(binding)
+                    .dstArrayElement(0)
+                    .descriptorCount(1)
+                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                    .pImageInfo(imageInfo)
+            VK10.vkUpdateDescriptorSets(backend.device, write, null)
+        }
+    }
+
     public fun writeCombinedImageSampler(
         set: Long,
         binding: Int,
@@ -1073,7 +1099,7 @@ public object VulkanPipelines {
                         .imageView(depthView)
                         .imageLayout(VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                         .loadOp(VK10.VK_ATTACHMENT_LOAD_OP_CLEAR)
-                        .storeOp(VK10.VK_ATTACHMENT_STORE_OP_DONT_CARE)
+                        .storeOp(depthStoreOp)
                 depthAttachment
                     .clearValue()
                     .depthStencil()

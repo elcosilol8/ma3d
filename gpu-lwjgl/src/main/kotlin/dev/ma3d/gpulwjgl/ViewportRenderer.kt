@@ -198,6 +198,7 @@ public class VulkanViewportRenderer private constructor(
         val dynamicRendering = backend.features.dynamicRendering
         backend.submitAndWait { commandBuffer ->
             sceneResources.recordShadowPass(commandBuffer, frameSlot = 0, dynamicRendering)
+            sceneResources.recordClusterAssignment(commandBuffer, frameSlot = 0)
             if (dynamicRendering) {
                 color.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
                 depth.transition(
