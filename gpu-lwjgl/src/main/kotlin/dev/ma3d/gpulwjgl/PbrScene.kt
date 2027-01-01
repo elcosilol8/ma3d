@@ -9,6 +9,8 @@ import dev.ma3d.render.Mesh
 import dev.ma3d.renderpbr.DirectionalLight
 import dev.ma3d.renderpbr.HemisphereAmbient
 import dev.ma3d.renderpbr.PbrMaterial
+import dev.ma3d.renderpbr.PointLight
+import dev.ma3d.renderpbr.SpotLight
 import kotlin.math.PI
 
 /**
@@ -82,11 +84,26 @@ public class PbrScene(
     public val clearColor: Color = Color(0.05f, 0.07f, 0.10f),
     public val exposure: Float = 1f,
     public val drawSky: Boolean = true,
+    /** Punctual lights shaded through the clustered SSBO path (Vulkan). */
+    public val pointLights: List<PointLight> = emptyList(),
+    public val spotLights: List<SpotLight> = emptyList(),
 ) {
     init {
         require(lights.size <= MAX_LIGHTS) { "at most $MAX_LIGHTS directional lights, got ${lights.size}" }
+        require(pointLights.size + spotLights.size <= VulkanShaderLayout.MAX_PUNCTUAL_LIGHTS) {
+            "at most ${VulkanShaderLayout.MAX_PUNCTUAL_LIGHTS} punctual lights, " +
+                "got ${pointLights.size + spotLights.size}"
+        }
         require(exposure > 0f) { "exposure must be positive" }
     }
+
+    public val punctualLightCount: Int
+        get() = pointLights.size + spotLights.size
+
+    /** Punctual lights flattened for clustered assignment, points first. */
+    public fun clusterLights(): List<ClusterLight> =
+        pointLights.map { ClusterLight.fromPointLight(it) } +
+            spotLights.map { ClusterLight.fromSpotLight(it) }
 
     public val totalTriangles: Int
         get() = instances.sumOf { it.triangleCount }
@@ -120,8 +137,35 @@ public class PbrScene(
         return out
     }
 
+    /** Punctual records for the GL uniform-array path (cap 16). */
+    public fun packedPunctualArrays(): List<FloatArray> {
+        val lights = clusterLights().take(GL_MAX_PUNCTUAL_LIGHTS)
+        val posRadius = FloatArray(GL_MAX_PUNCTUAL_LIGHTS * 4)
+        val colorIntensity = FloatArray(GL_MAX_PUNCTUAL_LIGHTS * 4)
+        val spotDir = FloatArray(GL_MAX_PUNCTUAL_LIGHTS * 4)
+        val params = FloatArray(GL_MAX_PUNCTUAL_LIGHTS * 4)
+        lights.forEachIndexed { index, light ->
+            posRadius[index * 4] = light.position.x
+            posRadius[index * 4 + 1] = light.position.y
+            posRadius[index * 4 + 2] = light.position.z
+            posRadius[index * 4 + 3] = light.radius
+            colorIntensity[index * 4] = light.color.r
+            colorIntensity[index * 4 + 1] = light.color.g
+            colorIntensity[index * 4 + 2] = light.color.b
+            colorIntensity[index * 4 + 3] = light.intensity
+            val spot = if (light.isSpot) light.spotDirection.normalized() else Vec3.ZERO
+            spotDir[index * 4] = spot.x
+            spotDir[index * 4 + 1] = spot.y
+            spotDir[index * 4 + 2] = spot.z
+            spotDir[index * 4 + 3] = light.cosOuterCone
+            params[index * 4] = light.cosInnerCone
+        }
+        return listOf(posRadius, colorIntensity, spotDir, params)
+    }
+
     public companion object {
         public const val MAX_LIGHTS: Int = 4
+        public const val GL_MAX_PUNCTUAL_LIGHTS: Int = 16
 
         /**
          * Built-in demo/capture scene: a metallic sphere, a rough dielectric
@@ -210,6 +254,33 @@ public class PbrScene(
                         DirectionalLight(Vec3(-0.7f, 0.35f, -0.4f), Color(0.55f, 0.7f, 1f), 1.1f),
                     ),
                 instances = instances,
+                pointLights =
+                    listOf(
+                        PointLight(
+                            position = Vec3(0.15f, 2.15f, -0.8f),
+                            color = Color(0.2f, 0.9f, 1f),
+                            intensity = 6f,
+                            range = 7f,
+                        ),
+                        PointLight(
+                            position = Vec3(-2.4f, 0.6f, 1.8f),
+                            color = Color(1f, 0.45f, 0.2f),
+                            intensity = 4f,
+                            range = 6f,
+                        ),
+                    ),
+                spotLights =
+                    listOf(
+                        SpotLight(
+                            position = Vec3(2.6f, 4.2f, 0.9f),
+                            direction = Vec3(0f, -1f, 0f),
+                            innerConeRadians = 0.35f,
+                            outerConeRadians = 0.65f,
+                            color = Color.WHITE,
+                            intensity = 18f,
+                            range = 9f,
+                        ),
+                    ),
             )
         }
     }

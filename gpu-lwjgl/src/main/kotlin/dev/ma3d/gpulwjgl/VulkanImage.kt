@@ -444,6 +444,43 @@ public object VulkanImages {
         )
     }
 
+    /**
+     * Shadow atlas: depth attachment that is also sampled by the PBR
+     * fragment. Format must support both uses; D32_SFLOAT first.
+     */
+    public fun createShadowAtlas(
+        backend: VulkanBackend,
+        size: Int,
+        label: String = "shadow-atlas",
+    ): VulkanImage {
+        require(size > 0) { "shadow atlas size must be positive" }
+        val candidates =
+            listOf(
+                VK10.VK_FORMAT_D32_SFLOAT,
+                VK10.VK_FORMAT_D24_UNORM_S8_UINT,
+                VK10.VK_FORMAT_D16_UNORM,
+            )
+        val needed =
+            VK10.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT or
+                VK10.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+        val format =
+            candidates.firstOrNull { candidate ->
+                formatFeatures(backend, candidate) and needed == needed
+            } ?: throw VulkanCallException(
+                "no depth format supports attachment+sampled for shadow atlas",
+                VK10.VK_ERROR_FORMAT_NOT_SUPPORTED,
+            )
+        return create(
+            backend,
+            size,
+            size,
+            format,
+            VK10.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT or
+                VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
+            label,
+        )
+    }
+
     public fun supportedDepthFormat(backend: VulkanBackend): Int? {
         val candidates =
             listOf(

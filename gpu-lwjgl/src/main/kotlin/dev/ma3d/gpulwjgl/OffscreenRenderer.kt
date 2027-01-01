@@ -105,6 +105,20 @@ public class UniformSetter internal constructor(
             MemoryUtil.memFree(direct)
         }
     }
+
+    public fun setVec4Array(
+        name: String,
+        values: FloatArray,
+    ) {
+        val location = program.uniformLocation(name)
+        if (location < 0) return
+        val direct = directFloats(values)
+        try {
+            GL20.glUniform4fv(location, direct)
+        } finally {
+            MemoryUtil.memFree(direct)
+        }
+    }
 }
 
 internal class GpuMeshBuffers(
@@ -289,6 +303,15 @@ public class PbrGlRenderer(
         uniforms.setVec3Array("uLightDir", scene.packedLightDirections())
         uniforms.setVec3Array("uLightColor", scene.packedLightColors())
         uniforms.setInt("uLightCount", scene.lights.size)
+        val punctual = scene.packedPunctualArrays()
+        uniforms.setVec4Array("uPunctualPosRadius", punctual[0])
+        uniforms.setVec4Array("uPunctualColorIntensity", punctual[1])
+        uniforms.setVec4Array("uPunctualSpotDir", punctual[2])
+        uniforms.setVec4Array("uPunctualParams", punctual[3])
+        uniforms.setInt(
+            "uPunctualCount",
+            minOf(scene.punctualLightCount, PbrScene.GL_MAX_PUNCTUAL_LIGHTS),
+        )
         uniforms.setVec3("uSkyColor", scene.ambient.skyColor)
         uniforms.setVec3("uGroundColor", scene.ambient.groundColor)
         uniforms.setFloat("uAmbientIntensity", scene.ambient.intensity)

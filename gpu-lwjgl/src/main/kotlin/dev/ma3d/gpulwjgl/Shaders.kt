@@ -64,6 +64,14 @@ public object GlslShaders {
         uniform vec3 uLightDir[4];
         uniform vec3 uLightColor[4];
         uniform int uLightCount;
+        // Punctual lights (GL path cap 16; Vulkan clustered path takes
+        // 256): positionRadius, colorIntensity, spotDirCosOuter,
+        // spotCosInnerPad — same records as the clustered SSBO.
+        uniform vec4 uPunctualPosRadius[16];
+        uniform vec4 uPunctualColorIntensity[16];
+        uniform vec4 uPunctualSpotDir[16];
+        uniform vec4 uPunctualParams[16];
+        uniform int uPunctualCount;
         uniform vec3 uSkyColor;
         uniform vec3 uGroundColor;
         uniform float uAmbientIntensity;
@@ -130,6 +138,37 @@ public object GlslShaders {
                 vec3 specular = (d * g * f) / max(4.0 * max(dot(n, v), 0.0) * ndl, 0.0001);
                 vec3 kd = (vec3(1.0) - f) * (1.0 - metallic);
                 lo += (kd * albedo / PI + specular) * uLightColor[i] * ndl;
+            }
+            for (int i = 0; i < 16; i++) {
+                if (i >= uPunctualCount) break;
+                vec3 toLight = uPunctualPosRadius[i].xyz - vWorldPos;
+                float distance = max(length(toLight), 0.01);
+                float radius = max(uPunctualPosRadius[i].w, 0.01);
+                if (distance > radius) continue;
+                vec3 l = toLight / distance;
+                float ndl = max(dot(n, l), 0.0);
+                if (ndl <= 0.0) continue;
+                float ratio = clamp(distance / radius, 0.0, 1.0);
+                float window = 1.0 - ratio * ratio * ratio * ratio;
+                float attenuation = window * window / (distance * distance);
+                vec3 spotDir = uPunctualSpotDir[i].xyz;
+                if (length(spotDir) > 0.5) {
+                    float cosAngle = dot(spotDir, -l);
+                    float cosOuter = uPunctualSpotDir[i].w;
+                    float cosInner = uPunctualParams[i].x;
+                    float t = clamp((cosAngle - cosOuter) /
+                                    max(cosInner - cosOuter, 0.0001), 0.0, 1.0);
+                    attenuation *= t * t * (3.0 - 2.0 * t);
+                }
+                vec3 radiance = uPunctualColorIntensity[i].rgb *
+                                uPunctualColorIntensity[i].w * attenuation;
+                vec3 h = normalize(v + l);
+                float d = distributionGgx(n, h, roughness);
+                float g = geometrySmith(n, v, l, roughness);
+                vec3 f = fresnelSchlick(max(dot(h, v), 0.0), f0);
+                vec3 specular = (d * g * f) / max(4.0 * max(dot(n, v), 0.0) * ndl, 0.0001);
+                vec3 kd = (vec3(1.0) - f) * (1.0 - metallic);
+                lo += (kd * albedo / PI + specular) * radiance * ndl;
             }
 
             float hemi = n.y * 0.5 + 0.5;
