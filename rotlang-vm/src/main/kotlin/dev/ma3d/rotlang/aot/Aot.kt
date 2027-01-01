@@ -47,13 +47,19 @@ import dev.ma3d.rotlang.vm.SourceSpan
  * - Data/sealed/enum/object declarations only insofar as the parser
  *   desugars them to tagged maps plus generated `__rot_` functions/globals;
  *   that path is generated but not yet execution-verified (see warnings).
+ * - Generators (`yield`): the VM collects eagerly into a list, and the
+ *   generated Rust does the same, including `yield` inside `try`/`match`.
+ * - The `jsonParse`/`jsonStringify` and `regexMatch`/`regexFind`/
+ *   `regexReplace` builtins, via a JSON reader/writer and a Thompson-NFA
+ *   regex engine embedded in the Rust runtime mirroring `RotJson` /
+ *   `RotRegex` semantics (step budget included).
  *
  * ## Not supported yet (reported as diagnostics, never silently miscompiled)
  * - `import` (needs the module linker to run before AOT), host functions
  *   (the Kotlin host registry has no Rust counterpart yet; see FFI notes),
- *   generators (`yield`), named arguments on closure calls, and the
- *   `jsonParse`/`jsonStringify`/`regex*` builtins (they need a JSON/regex
- *   engine in the Rust runtime).
+ *   named arguments on closure calls, and suspend functions/lambdas plus
+ *   the coroutine intrinsics (the deterministic scheduler has no Rust
+ *   counterpart yet; coroutine code uses the bytecode export).
  *
  * ## Trade-offs
  * - **Memory / GC**: values are a tagged enum; heap payloads (strings,
@@ -167,17 +173,17 @@ public sealed interface AotResult {
 /** Entry point of the Rotlang -> Rust AOT backend. */
 public object RotlangAot {
     /**
-     * Builtins implemented by the embedded Rust runtime. Every other
-     * builtin (`jsonParse`, `jsonStringify`, `regexMatch`, `regexFind`,
-     * `regexReplace`) is reported as an unsupported diagnostic.
+     * Builtins implemented by the embedded Rust runtime, including the
+     * JSON and regex builtins. Any builtin outside this set is reported
+     * as an unsupported diagnostic.
      */
     public val supportedBuiltins: Set<String> = AotRuntime.supportedBuiltins
 
     /** One-paragraph subset summary for tooling/CLI display. */
     public val subsetSummary: String =
         "Functions, val/var, control flow, strings, lists/maps, closures, match, " +
-            "try/catch/throw and ${supportedBuiltins.size} builtins; no imports, host " +
-            "functions, generators, or json/regex builtins yet."
+            "try/catch/throw, generators, json/regex and ${supportedBuiltins.size} " +
+            "builtins; no imports, host functions, or suspend/coroutines yet."
 
     /** Generates Rust for Rotlang [source]; see the package docs for the subset. */
     public fun generate(
