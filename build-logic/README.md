@@ -11,6 +11,7 @@ plugin and library versions are pinned in exactly one place.
 |---|---|---|
 | `dev.ma3d.build.jvm-library` | Applied by all modules | `java-library` + Kotlin JVM, JDK 21 toolchain, explicit API, warnings as errors, JUnit Platform test config |
 | `dev.ma3d.build.quality` | Prepared, not applied yet | Registers `ktlintCheck`, `detektCheck` and `qualityCheck` Exec tasks over the pinned user-level binaries; skips when a binary is absent, mirroring `tools/quality.sh` |
+| `dev.ma3d.build.maven-publish` | Prepared, not applied yet | Maven publishing for runtime modules (ADR-0012): `dev.ma3d:*` coordinates, POM, sources/javadoc jars, conditional GPG signing and GitHub Packages / Sonatype repositories from environment credentials only; core Gradle plugins only, see `../docs/distribution.md` |
 
 ## Adding a convention
 
