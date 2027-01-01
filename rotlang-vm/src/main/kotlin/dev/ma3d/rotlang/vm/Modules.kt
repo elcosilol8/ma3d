@@ -115,6 +115,7 @@ public object ModuleLinker {
 
             val functions = mutableListOf<FunctionDecl>()
             val body = mutableListOf<Stmt>()
+            val types = mutableListOf<TypeDecl>()
             val infos = mutableListOf<LinkedModuleInfo>()
 
             // Dependencies first, in load-completion order.
@@ -124,6 +125,7 @@ public object ModuleLinker {
                 val renamed = renameProgram(module.program, renames, moduleName)
                 functions += renamed.functions
                 body += renamed.body
+                types += renamed.types
                 infos +=
                     LinkedModuleInfo(
                         name = moduleName,
@@ -136,8 +138,9 @@ public object ModuleLinker {
             val renamedEntry = renameProgram(entry, entryRenames, moduleName = null)
             functions += renamedEntry.functions
             body += renamedEntry.body
+            types += renamedEntry.types
             return LinkResult.Ok(
-                Program(functions, body, imports = emptyList()),
+                Program(functions, body, imports = emptyList(), types = types),
                 infos,
             )
         }
@@ -348,7 +351,7 @@ public object ModuleLinker {
                         renameStatement(statement, renames, mutableSetOf())
                     }
                 }
-            return Program(functions, body, imports = emptyList())
+            return Program(functions, body, imports = emptyList(), types = program.types)
         }
 
         private fun renameStatements(

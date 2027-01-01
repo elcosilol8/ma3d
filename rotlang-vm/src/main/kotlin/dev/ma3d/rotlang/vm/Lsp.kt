@@ -183,6 +183,7 @@ public class RotlangLanguageServer(
         val container: String? = null,
     )
 
+    @Suppress("CyclomaticComplexMethod") // exhaustive declaration-kind dispatch
     private fun declarations(program: Program): List<Declaration> {
         val result = mutableListOf<Declaration>()
         for (function in program.functions) {
@@ -201,7 +202,8 @@ public class RotlangLanguageServer(
                     function.name,
                     "function",
                     function.span,
-                    "fn ${function.name}$typeParams($params) -> " +
+                    "fun ${function.receiverType?.let { "$it." } ?: ""}" +
+                        "${function.name}$typeParams($params): " +
                         (function.richReturnType?.render() ?: "Any"),
                 )
             for (parameter in function.parameters) {
@@ -216,6 +218,40 @@ public class RotlangLanguageServer(
             }
             collectLocalDeclarations(function.body, function.name, result)
         }
+        for (decl in program.types) {
+            val kindLabel =
+                when (decl.kind) {
+                    TypeDeclKind.DATA_CLASS -> "data class"
+                    TypeDeclKind.SEALED_CLASS -> "sealed class"
+                    TypeDeclKind.SEALED_INTERFACE -> "sealed interface"
+                    TypeDeclKind.ENUM_CLASS -> "enum class"
+                    TypeDeclKind.OBJECT -> "object"
+                    TypeDeclKind.SCENE -> "scene"
+                    TypeDeclKind.ARCHETYPE -> "archetype"
+                }
+            result +=
+                Declaration(
+                    decl.name,
+                    "class",
+                    decl.span,
+                    "$kindLabel ${decl.name}",
+                )
+            for (field in decl.fields) {
+                result +=
+                    Declaration(
+                        field.name,
+                        "field",
+                        field.span,
+                        "${if (field.mutable) "var" else "val"} ${field.name}: " +
+                            (field.richType?.render() ?: "Any"),
+                        container = decl.name,
+                    )
+            }
+            for (entry in decl.enumEntries) {
+                result +=
+                    Declaration(entry, "enumMember", decl.span, "${decl.name}.$entry", decl.name)
+            }
+        }
         for (statement in program.body) {
             if (statement is Stmt.Declare) {
                 result +=
@@ -223,7 +259,7 @@ public class RotlangLanguageServer(
                         statement.name,
                         if (statement.mutable) "variable" else "constant",
                         statement.span,
-                        "${if (statement.mutable) "var" else "let"} ${statement.name}: " +
+                        "${if (statement.mutable) "var" else "val"} ${statement.name}: " +
                             (statement.richType?.render() ?: "Any"),
                     )
             }
@@ -246,7 +282,7 @@ public class RotlangLanguageServer(
                                 statement.name,
                                 if (statement.mutable) "variable" else "constant",
                                 statement.span,
-                                "${if (statement.mutable) "var" else "let"} ${statement.name}: " +
+                                "${if (statement.mutable) "var" else "val"} ${statement.name}: " +
                                     (statement.richType?.render() ?: "Any"),
                                 container,
                             )
@@ -284,7 +320,7 @@ public class RotlangLanguageServer(
                                     binding.name,
                                     "variable",
                                     binding.span,
-                                    "match ${binding.name}",
+                                    "when ${binding.name}",
                                     container,
                                 )
                         }
@@ -573,7 +609,7 @@ public class RotlangLanguageServer(
         return when {
             userFunction != null ->
                 LspSignatureHelp(
-                    label = "fn $name(${userFunction.parameters.joinToString(", ") {
+                    label = "fun $name(${userFunction.parameters.joinToString(", ") {
                         it.name + ": " + (it.richType?.render() ?: "Any")
                     }}) -> ${userFunction.richReturnType?.render() ?: "Any"}",
                     parameters =
@@ -1118,11 +1154,23 @@ public class RotlangLanguageServer(
     private companion object {
         val KEYWORDS: Set<String> =
             setOf(
-                "let",
                 "val",
                 "var",
-                "fn",
                 "fun",
+                "data",
+                "sealed",
+                "enum",
+                "object",
+                "companion",
+                "scene",
+                "archetype",
+                "infix",
+                "operator",
+                "by",
+                "lazy",
+                "observable",
+                "let",
+                "fn",
                 "if",
                 "else",
                 "while",
@@ -1153,10 +1201,28 @@ public class RotlangLanguageServer(
         val SNIPPETS: List<LspCompletionItem> =
             listOf(
                 LspCompletionItem(
-                    "fn",
+                    "fun",
                     LspKinds.SNIPPET_COMPLETION,
                     "function",
-                    insertText = "fn name() {\n    \n}",
+                    insertText = "fun name() {\n    \n}",
+                ),
+                LspCompletionItem(
+                    "data class",
+                    LspKinds.SNIPPET_COMPLETION,
+                    "data class",
+                    insertText = "data class Name(val field: Int)",
+                ),
+                LspCompletionItem(
+                    "scene",
+                    LspKinds.SNIPPET_COMPLETION,
+                    "scene declaration",
+                    insertText = "scene name {\n    tick {\n        \n    }\n}",
+                ),
+                LspCompletionItem(
+                    "archetype",
+                    LspKinds.SNIPPET_COMPLETION,
+                    "archetype declaration",
+                    insertText = "archetype name { hp = 10.0 }",
                 ),
                 LspCompletionItem(
                     "for",
@@ -1165,10 +1231,10 @@ public class RotlangLanguageServer(
                     insertText = "for item in items {\n    \n}",
                 ),
                 LspCompletionItem(
-                    "match",
+                    "when",
                     LspKinds.SNIPPET_COMPLETION,
-                    "match expression",
-                    insertText = "match value {\n    _ -> \n}",
+                    "when expression",
+                    insertText = "when (value) {\n    else -> \n}",
                 ),
                 LspCompletionItem(
                     "try",

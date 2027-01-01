@@ -19,6 +19,7 @@ public object AstWalk {
                 },
             body = transformStatements(program.body, exprHook, stmtHook),
             imports = program.imports,
+            types = program.types,
         )
 
     public fun transformStatements(

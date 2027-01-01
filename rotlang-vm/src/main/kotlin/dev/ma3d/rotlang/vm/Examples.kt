@@ -23,7 +23,7 @@ public object RotExamples {
                 title = "Hello, templates and arithmetic",
                 source =
                     """
-                    let name = "Rotlang"
+                    val name = "Rotlang"
                     print("Hello, ${'$'}name!")
                     print("2 + 3 * 4 = ${'$'}{2 + 3 * 4}")
                     """.trimIndent(),
@@ -34,12 +34,12 @@ public object RotExamples {
                 title = "Recursive and iterative Fibonacci",
                 source =
                     """
-                    fn fib(n: Int) -> Int {
+                    fun fib(n: Int): Int {
                         if n < 2 { return n }
                         return fib(n - 1) + fib(n - 2)
                     }
-                    fn main() -> List<Int> {
-                        return map(range(10), fn(n) => fib(n))
+                    fun main(): List<Int> {
+                        return map(range(10)) { fib(it) }
                     }
                     print(main())
                     """.trimIndent(),
@@ -54,11 +54,11 @@ public object RotExamples {
                 title = "Tail calls do not grow the stack",
                 source =
                     """
-                    fn sumTo(n: Int, acc: Int) -> Int {
+                    fun sumTo(n: Int, acc: Int): Int {
                         if n == 0 { return acc }
                         return sumTo(n - 1, acc + n)
                     }
-                    fn main() -> Int { return sumTo(100000, 0) }
+                    fun main(): Int { return sumTo(100000, 0) }
                     print(main())
                     """.trimIndent(),
                 expectedOutput = listOf("5000050000"),
@@ -69,17 +69,17 @@ public object RotExamples {
                 title = "Closures capture by value",
                 source =
                     """
-                    fn makeCounter(start: Int) {
+                    fun makeCounter(start: Int) {
                         var count = start
-                        return fn() {
+                        return {
                             count = count + 1
-                            return count
+                            count
                         }
                     }
-                    let a = makeCounter(10)
+                    val a = makeCounter(10)
                     print(a())
                     print(a())
-                    let b = makeCounter(100)
+                    val b = makeCounter(100)
                     print(b())
                     """.trimIndent(),
                 expectedOutput = listOf("11", "12", "101"),
@@ -89,13 +89,13 @@ public object RotExamples {
                 title = "map/filter/reduce pipelines",
                 source =
                     """
-                    let numbers = range(1, 21)
-                    let evens = filter(numbers, fn(n) => n % 2 == 0)
-                    let squares = map(evens, fn(n) => n * n)
-                    let total = reduce(squares, 0, fn(acc, n) => acc + n)
+                    val numbers = range(1, 21)
+                    val evens = filter(numbers) { it % 2 == 0 }
+                    val squares = map(evens) { it * it }
+                    val total = reduce(squares, 0) { acc, n -> acc + n }
                     print(evens)
                     print(total)
-                    print(numbers |> filter(fn(n) => n % 3 == 0) |> sum())
+                    print(numbers |> filter { it % 3 == 0 } |> sum())
                     """.trimIndent(),
                 expectedOutput = listOf("[2, 4, 6, 8, 10, 12, 14, 16, 18, 20]", "1540", "63"),
             ),
@@ -125,14 +125,14 @@ public object RotExamples {
                 title = "Pattern matching",
                 source =
                     """
-                    fn describe(value) -> String {
-                        return match value {
+                    fun describe(value): String {
+                        return when (value) {
                             0 -> "zero"
-                            1 | 2 | 3 -> "small"
+                            1, 2, 3 -> "small"
                             4..10 -> "medium"
                             n is Int -> "big int ${'$'}n"
                             s is String -> "string of ${'$'}{len(s)}"
-                            _ -> "something else"
+                            else -> "something else"
                         }
                     }
                     print(describe(0))
@@ -157,7 +157,7 @@ public object RotExamples {
                 title = "try/catch/throw",
                 source =
                     """
-                    fn risky(n: Int) -> Int {
+                    fun risky(n: Int): Int {
                         if n < 0 { throw {code: 400, message: "negative"} }
                         return 100 / n
                     }
@@ -181,12 +181,12 @@ public object RotExamples {
                 title = "Generators with yield",
                 source =
                     """
-                    fn squares(limit: Int) {
+                    fun squares(limit: Int) {
                         for n in 1..limit {
                             yield n * n
                         }
                     }
-                    fn evens(limit: Int) {
+                    fun evens(limit: Int) {
                         var n = 0
                         while n < limit {
                             n += 2
@@ -204,16 +204,16 @@ public object RotExamples {
                 title = "Quicksort with closures",
                 source =
                     """
-                    fn quicksort(items: List<Int>) -> List<Int> {
+                    fun quicksort(items: List<Int>): List<Int> {
                         if len(items) <= 1 { return items }
-                        let pivot = items[0]
-                        let rest = drop(items, 1)
-                        let smaller = filter(rest, fn(x) => x < pivot)
-                        let bigger = filter(rest, fn(x) => x >= pivot)
+                        val pivot = items[0]
+                        val rest = drop(items, 1)
+                        val smaller = filter(rest) { it < pivot }
+                        val bigger = filter(rest) { it >= pivot }
                         return quicksort(smaller) + [pivot] + quicksort(bigger)
                     }
                     print(quicksort([9, 3, 7, 1, 8, 2, 6, 5, 4, 0]))
-                    print(sortBy(["banana", "kiwi", "fig"], fn(s) => len(s)))
+                    print(sortBy(["banana", "kiwi", "fig"]) { len(it) })
                     """.trimIndent(),
                 expectedOutput = listOf("[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]", "[fig, kiwi, banana]"),
             ),
@@ -222,7 +222,7 @@ public object RotExamples {
                 title = "String processing",
                 source =
                     """
-                    let text = "  The quick brown fox  "
+                    val text = "  The quick brown fox  "
                     print(trim(text))
                     print(upper("rotlang"))
                     print(split("a,b,c", ","))
@@ -247,7 +247,7 @@ public object RotExamples {
                 title = "JSON round trip",
                 source =
                     """
-                    let data = jsonParse("{\"name\": \"Ada\", \"scores\": [10, 20, 30], \"active\": true}")
+                    val data = jsonParse("{\"name\": \"Ada\", \"scores\": [10, 20, 30], \"active\": true}")
                     print(data.name)
                     print(sum(data.scores))
                     print(jsonStringify({total: sum(data.scores), ok: data.active}))
@@ -270,12 +270,12 @@ public object RotExamples {
                 title = "Nullables, safe access and elvis",
                 source =
                     """
-                    fn findUser(id: Int) -> Map<String, Any>? {
+                    fun findUser(id: Int): Map<String, Any>? {
                         if id == 1 { return {name: "Ada", email: "ada@example.com"} }
                         return null
                     }
-                    let ada = findUser(1)
-                    let ghost = findUser(99)
+                    val ada = findUser(1)
+                    val ghost = findUser(99)
                     print(ada?.name ?: "unknown")
                     print(ghost?.name ?: "unknown")
                     print(ghost?.["email"] ?: "no email")
@@ -287,8 +287,8 @@ public object RotExamples {
                 title = "Generic functions",
                 source =
                     """
-                    fn identity<T>(value: T) -> T { return value }
-                    fn firstOr<T>(items: List<T>, fallback: T) -> T {
+                    fun identity<T>(value: T): T { return value }
+                    fun firstOr<T>(items: List<T>, fallback: T): T {
                         if isEmpty(items) { return fallback }
                         return items[0]
                     }
@@ -304,7 +304,7 @@ public object RotExamples {
                 title = "Default and named arguments",
                 source =
                     """
-                    fn greet(name: String, greeting: String = "Hello", punct: String = "!") -> String {
+                    fun greet(name: String, greeting: String = "Hello", punct: String = "!"): String {
                         return greeting + ", " + name + punct
                     }
                     print(greet("Ada"))
@@ -318,8 +318,8 @@ public object RotExamples {
                 title = "Destructuring declarations",
                 source =
                     """
-                    let [x, y, z] = [10, 20, 30]
-                    let {name, hp} = {name: "Ada", hp: 30}
+                    val [x, y, z] = [10, 20, 30]
+                    val {name, hp} = {name: "Ada", hp: 30}
                     print(x + y + z)
                     print(name + " " + str(hp))
                     for [key, value] in entries({a: 1, b: 2}) {
@@ -333,10 +333,10 @@ public object RotExamples {
                 title = "Spread in list and map literals",
                 source =
                     """
-                    let base = [1, 2, 3]
-                    let extended = [0, ...base, 4]
-                    let defaults = {volume: 10, muted: false}
-                    let settings = {...defaults, volume: 3}
+                    val base = [1, 2, 3]
+                    val extended = [0, ...base, 4]
+                    val defaults = {volume: 10, muted: false}
+                    val settings = {...defaults, volume: 3}
                     print(extended)
                     print(settings)
                     """.trimIndent(),
@@ -347,10 +347,10 @@ public object RotExamples {
                 title = "Bitwise operations and flags",
                 source =
                     """
-                    let read = 1
-                    let write = 2
-                    let execute = 4
-                    let permissions = read | execute
+                    val read = 1
+                    val write = 2
+                    val execute = 4
+                    val permissions = read | execute
                     print(permissions & write)
                     print(permissions & execute)
                     print(1 << 10)
@@ -369,7 +369,7 @@ public object RotExamples {
                         {name: "player", x: 0.0, vx: 2.5, hp: 100},
                         {name: "enemy", x: 10.0, vx: -1.0, hp: 30},
                     ]
-                    fn tick(dt: Float) {
+                    fun tick(dt: Float) {
                         var updated = []
                         for entity in entities {
                             var next = entity
@@ -388,26 +388,26 @@ public object RotExamples {
             ),
             RotExample(
                 name = "state-machine",
-                title = "State machine with match",
+                title = "State machine with when",
                 source =
                     """
-                    fn transition(state: String, event: String) -> String {
-                        return match state {
-                            "idle" -> match event {
+                    fun transition(state: String, event: String): String {
+                        return when (state) {
+                            "idle" -> when (event) {
                                 "start" -> "running"
-                                _ -> "idle"
+                                else -> "idle"
                             }
-                            "running" -> match event {
+                            "running" -> when (event) {
                                 "pause" -> "paused"
                                 "stop" -> "idle"
-                                _ -> "running"
+                                else -> "running"
                             }
-                            "paused" -> match event {
+                            "paused" -> when (event) {
                                 "resume" -> "running"
                                 "stop" -> "idle"
-                                _ -> "paused"
+                                else -> "paused"
                             }
-                            _ -> "idle"
+                            else -> "idle"
                         }
                     }
                     var state = "idle"
@@ -429,7 +429,7 @@ public object RotExamples {
                 title = "Word frequency with maps",
                 source =
                     """
-                    let text = "the cat sat on the mat the cat"
+                    val text = "the cat sat on the mat the cat"
                     var counts = {}
                     for word in split(text, " ") {
                         counts[word] = getOr(counts, word, 0) + 1
@@ -445,7 +445,7 @@ public object RotExamples {
                 title = "Nested lists as a matrix",
                 source =
                     """
-                    fn transpose(matrix) {
+                    fun transpose(matrix) {
                         var result = []
                         for col in range(len(matrix[0])) {
                             var row = []
@@ -465,17 +465,17 @@ public object RotExamples {
                 title = "Memoisation with a closure cache",
                 source =
                     """
-                    fn memoize(f) {
+                    fun memoize(f) {
                         var cache = {}
-                        return fn(n) {
-                            let key = str(n)
+                        return { n ->
+                            val key = str(n)
                             if hasKey(cache, key) { return cache[key] }
-                            let value = f(n)
+                            val value = f(n)
                             cache = mapPut(cache, key, value)
                             return value
                         }
                     }
-                    let square = memoize(fn(n) => n * n)
+                    val square = memoize { it * it }
                     print(square(9))
                     print(square(9))
                     print(square(12))
@@ -487,12 +487,12 @@ public object RotExamples {
                 title = "Function composition",
                 source =
                     """
-                    let shout = compose(fn(s) => s + "!", fn(s) => upper(s))
+                    val shout = compose({ it + "!" }, { upper(it) })
                     print(shout("rotlang"))
-                    let addOne = fn(n) => n + 1
-                    let double = fn(n) => n * 2
+                    val addOne = { n: Int -> n + 1 }
+                    val double = { n: Int -> n * 2 }
                     print(map([1, 2, 3], compose(double, addOne)))
-                    print(apply(fn(a, b) => a + b, [20, 22]))
+                    print(apply({ a, b -> a + b }, [20, 22]))
                     """.trimIndent(),
                 expectedOutput = listOf("ROTLANG!", "[4, 6, 8]", "42"),
             ),

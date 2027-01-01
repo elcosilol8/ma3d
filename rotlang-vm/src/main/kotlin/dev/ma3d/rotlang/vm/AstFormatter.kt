@@ -7,9 +7,12 @@ import dev.ma3d.rotlang.RotValues
 /**
  * AST-based Rotlang formatter. Unlike the token formatter in [RotlangFormatter]
  * it normalises structure (parentheses by precedence, branch layout, type
- * annotations) and is idempotent: formatting formatted output changes nothing,
- * and the output reparses to a structurally equal program. Comments are not
- * preserved (they are not part of the AST).
+ * annotations) and is idempotent: formatting formatted output changes nothing.
+ * Output uses Rotlang's primary Kotlin-inspired syntax (`fun`/`val`/`when`,
+ * brace lambdas, trailing lambdas, data/sealed/enum/object/scene/archetype
+ * declarations), so formatting a legacy `fn`/`let`/`match` script migrates it.
+ * Generated `__rot_` declarations are folded back into their sugar.
+ * Comments are not preserved (they are not part of the AST).
  */
 public object AstFormatter {
     public data class Options(
@@ -40,6 +43,9 @@ public object AstFormatter {
         return printer.printProgram(program)
     }
 
+    /** Formats a single expression (used for archetype table generation). */
+    public fun formatExpression(expr: Expr): String = Printer(Options()).expr(expr, 0, 0)
+
     private class Printer(
         private val options: Options,
     ) {
@@ -56,14 +62,242 @@ public object AstFormatter {
                         else -> "import ${RotJson.quote(import.module)}"
                     }
             }
+            val sealedNames =
+                program.types
+                    .filter {
+                        it.kind == TypeDeclKind.SEALED_CLASS ||
+                            it.kind == TypeDeclKind.SEALED_INTERFACE
+                    }.map { it.name }
+                    .toSet()
+            for (decl in program.types) {
+                // Sealed variants print inside their sealed declaration.
+                if (decl.supertype in sealedNames) continue
+                parts += printTypeDecl(decl, program, 0)
+            }
+            val constructorNames =
+                program.types
+                    .filter { it.kind == TypeDeclKind.DATA_CLASS }
+                    .map { it.name }
+                    .toSet()
+            val hasScenes = program.types.any { it.kind == TypeDeclKind.SCENE }
+            val hasArchetypes = program.types.any { it.kind == TypeDeclKind.ARCHETYPE }
+            val generatedNames =
+                buildSet {
+                    if (hasScenes) {
+                        addAll(listOf("sceneHas", "sceneNames", "sceneEnter", "sceneTick", "sceneDraw"))
+                    }
+                    if (hasArchetypes) {
+                        addAll(listOf("archetype", "archetypeNames", "hasArchetype"))
+                    }
+                }
             for (function in program.functions) {
+                if (function.name.startsWith("__rot_")) continue
+                if (function.name in constructorNames) continue
+                if (function.name in generatedNames) continue
                 parts += printFunction(function)
             }
-            if (program.body.isNotEmpty()) {
-                parts += printStatements(program.body, 0)
+            val singletonNames =
+                program.types
+                    .filter {
+                        it.kind == TypeDeclKind.ENUM_CLASS || it.kind == TypeDeclKind.OBJECT
+                    }.map { it.name }
+                    .toSet()
+            val visibleBody =
+                program.body.filter { statement ->
+                    !(
+                        statement is Stmt.Declare &&
+                            (
+                                statement.name.startsWith("__rot_") ||
+                                    statement.name in singletonNames
+                            )
+                    )
+                }
+            if (visibleBody.isNotEmpty()) {
+                parts += printStatements(visibleBody, 0)
             }
             val text = parts.filter { it.isNotBlank() }.joinToString("\n\n")
             return if (text.isEmpty()) "" else text + "\n"
+        }
+
+        @Suppress("CyclomaticComplexMethod", "LongMethod") // exhaustive decl-kind dispatch
+        private fun printTypeDecl(
+            decl: TypeDecl,
+            program: Program,
+            level: Int,
+        ): String {
+            val pad = indent(level)
+            val out = StringBuilder()
+            when (decl.kind) {
+                TypeDeclKind.DATA_CLASS -> {
+                    out.append(pad).append("data class ").append(decl.name)
+                    if (decl.typeParameters.isNotEmpty()) {
+                        out.append("<").append(decl.typeParameters.joinToString(", ")).append(">")
+                    }
+                    val constructorFields = decl.fields.filter { it.constructorField }
+                    out.append("(")
+                    out.append(
+                        constructorFields.joinToString(", ") { field ->
+                            buildString {
+                                append(if (field.mutable) "var " else "val ")
+                                append(field.name)
+                                field.richType?.let { append(": ").append(it.render()) }
+                                field.defaultValue?.let {
+                                    append(" = ").append(expr(it, 0, level))
+                                }
+                            }
+                        },
+                    )
+                    out.append(")")
+                    decl.supertype?.let { out.append(" : ").append(it) }
+                    appendClassBody(out, decl, level)
+                }
+                TypeDeclKind.SEALED_CLASS, TypeDeclKind.SEALED_INTERFACE -> {
+                    out.append(pad).append("sealed ")
+                    out.append(
+                        if (decl.kind == TypeDeclKind.SEALED_INTERFACE) "interface " else "class ",
+                    )
+                    out.append(decl.name)
+                    if (decl.typeParameters.isNotEmpty()) {
+                        out.append("<").append(decl.typeParameters.joinToString(", ")).append(">")
+                    }
+                    out.append(" {\n")
+                    val variants = program.types.filter { it.supertype == decl.name }
+                    out.append(
+                        variants.joinToString("\n") { printTypeDecl(it, program, level + 1) },
+                    )
+                    if (variants.isNotEmpty()) out.append("\n")
+                    out.append(pad).append("}")
+                }
+                TypeDeclKind.ENUM_CLASS -> {
+                    out.append(pad).append("enum class ").append(decl.name)
+                    if (decl.fields.isNotEmpty()) {
+                        out.append("(")
+                        out.append(
+                            decl.fields.joinToString(", ") { field ->
+                                buildString {
+                                    append(if (field.mutable) "var " else "val ")
+                                    append(field.name)
+                                    field.richType?.let { append(": ").append(it.render()) }
+                                }
+                            },
+                        )
+                        out.append(")")
+                    }
+                    out.append(" {\n")
+                    val entries =
+                        decl.enumEntries.mapIndexed { index, entry ->
+                            val values = decl.enumEntryValues.getOrNull(index) ?: emptyMap()
+                            val args =
+                                decl.fields.mapNotNull { field ->
+                                    values[field.name]?.let { literal(it) }
+                                }
+                            indent(level + 1) + entry +
+                                if (args.isEmpty()) "" else "(${args.joinToString(", ")})"
+                        }
+                    out.append(entries.joinToString(",\n"))
+                    if (decl.methods.isNotEmpty() || decl.companionMethods.isNotEmpty()) {
+                        out.append(";\n")
+                        out.append(printMethods(decl, level + 1))
+                    }
+                    out.append("\n").append(pad).append("}")
+                }
+                TypeDeclKind.OBJECT -> {
+                    out.append(pad).append("object ").append(decl.name)
+                    decl.supertype?.let { out.append(" : ").append(it) }
+                    appendClassBody(out, decl, level)
+                }
+                TypeDeclKind.SCENE -> {
+                    out
+                        .append(pad)
+                        .append("scene ")
+                        .append(decl.name)
+                        .append(" {\n")
+                    out.append(
+                        decl.methods.joinToString("\n") { section ->
+                            val params =
+                                if (section.name == "tick" &&
+                                    section.parameters.map { it.name } == listOf("dt")
+                                ) {
+                                    ""
+                                } else if (section.parameters.isEmpty()) {
+                                    ""
+                                } else {
+                                    "(${printParameters(section.parameters)})"
+                                }
+                            indent(level + 1) + section.name + params + " " +
+                                printBlock(section.body, level + 1)
+                        },
+                    )
+                    if (decl.methods.isNotEmpty()) out.append("\n")
+                    out.append(pad).append("}")
+                }
+                TypeDeclKind.ARCHETYPE -> {
+                    out
+                        .append(pad)
+                        .append("archetype ")
+                        .append(decl.name)
+                        .append(" {\n")
+                    out.append(
+                        decl.fields.joinToString("\n") { field ->
+                            indent(level + 1) + field.name + " = " +
+                                expr(field.defaultValue!!, 0, level + 1)
+                        },
+                    )
+                    if (decl.fields.isNotEmpty()) out.append("\n")
+                    out.append(pad).append("}")
+                }
+            }
+            return out.toString()
+        }
+
+        private fun appendClassBody(
+            out: StringBuilder,
+            decl: TypeDecl,
+            level: Int,
+        ) {
+            val bodyFields = decl.fields.filter { !it.constructorField }
+            if (bodyFields.isEmpty() &&
+                decl.methods.isEmpty() &&
+                decl.companionMethods.isEmpty()
+            ) {
+                return
+            }
+            out.append(" {\n")
+            val parts = mutableListOf<String>()
+            for (field in bodyFields) {
+                parts +=
+                    indent(level + 1) +
+                    (if (field.mutable) "var " else "val ") + field.name +
+                    (field.richType?.let { ": ${it.render()}" } ?: "") +
+                    " = " + expr(field.defaultValue!!, 0, level + 1)
+            }
+            val methods = printMethods(decl, level + 1)
+            if (methods.isNotEmpty()) parts += methods
+            out.append(parts.joinToString("\n"))
+            out.append("\n").append(indent(level)).append("}")
+        }
+
+        private fun printMethods(
+            decl: TypeDecl,
+            level: Int,
+        ): String {
+            val parts = mutableListOf<String>()
+            for (method in decl.methods) {
+                parts += indent(level) + printFunction(method).replace("\n", "\n" + indent(level))
+            }
+            if (decl.companionMethods.isNotEmpty()) {
+                val companion = StringBuilder()
+                companion.append(indent(level)).append("companion object {\n")
+                companion.append(
+                    decl.companionMethods.joinToString("\n") { method ->
+                        indent(level + 1) +
+                            printFunction(method).replace("\n", "\n" + indent(level + 1))
+                    },
+                )
+                companion.append("\n").append(indent(level)).append("}")
+                parts += companion.toString()
+            }
+            return parts.joinToString("\n")
         }
 
         private fun indent(level: Int): String = options.indent.repeat(level)
@@ -71,12 +305,27 @@ public object AstFormatter {
         private fun printFunction(function: FunctionDecl): String {
             val out = StringBuilder()
             if (function.exported) out.append("export ")
-            out.append("fn ").append(name(function.name))
+            if (function.infix) out.append("infix ")
+            if (function.operator) out.append("operator ")
+            out.append("fun ")
+            function.receiverType?.let { out.append(it).append(".") }
+            out.append(name(function.name))
             if (function.typeParameters.isNotEmpty()) {
                 out.append("<").append(function.typeParameters.joinToString(", ")).append(">")
             }
-            out.append("(").append(printParameters(function.parameters)).append(")")
-            function.richReturnType?.let { out.append(" -> ").append(it.render()) }
+            val parameters =
+                if (function.receiverType != null) {
+                    function.parameters.drop(1)
+                } else {
+                    function.parameters
+                }
+            out.append("(").append(printParameters(parameters)).append(")")
+            function.richReturnType?.let { out.append(": ").append(it.render()) }
+            val singleReturn = function.body.singleOrNull() as? Stmt.Return
+            if (singleReturn?.value != null && function.richReturnType != null) {
+                out.append(" = ").append(expr(singleReturn.value, 0, 0))
+                return out.toString()
+            }
             out.append(" {\n")
             out.append(printStatements(function.body, 1))
             if (function.body.isNotEmpty()) out.append("\n")
@@ -116,7 +365,7 @@ public object AstFormatter {
                     is Stmt.Declare ->
                         buildString {
                             if (statement.exported) append("export ")
-                            append(if (statement.mutable) "var " else "let ")
+                            append(if (statement.mutable) "var " else "val ")
                             append(name(statement.name))
                             statement.richType?.let { append(": ").append(it.render()) }
                             append(" = ").append(expr(statement.initializer, 0, level))
@@ -172,16 +421,37 @@ public object AstFormatter {
             branches: List<Expr.MatchBranch>,
             level: Int,
         ): String {
+            val subjectless =
+                (subject as? Expr.Literal)?.value == RotValue.BoolValue(true) &&
+                    branches.all { it.pattern is Pattern.Wildcard }
             val out = StringBuilder()
-            out.append("match ").append(expr(subject, 0, level)).append(" {\n")
+            if (subjectless) {
+                out.append("when {\n")
+            } else {
+                out.append("when (").append(expr(subject, 0, level)).append(") {\n")
+            }
             for (branch in branches) {
-                out.append(indent(level + 1)).append(pattern(branch.pattern))
-                branch.guard?.let { out.append(" if ").append(expr(it, 0, level + 1)) }
+                out.append(indent(level + 1))
+                if (subjectless) {
+                    if (branch.guard == null) {
+                        out.append("else")
+                    } else {
+                        out.append(expr(branch.guard, 0, level + 1))
+                    }
+                } else {
+                    out.append(pattern(branch.pattern))
+                    branch.guard?.let { out.append(" if ").append(expr(it, 0, level + 1)) }
+                }
                 out.append(" -> ")
                 if (branch.value != null) {
                     out.append(expr(branch.value, 0, level + 1))
                 } else {
-                    out.append(printBlock(branch.body, level + 1))
+                    val single = branch.body.singleOrNull()
+                    if (single is Stmt.Expression) {
+                        out.append(expr(single.expr, 0, level + 1))
+                    } else {
+                        out.append(printBlock(branch.body, level + 1))
+                    }
                 }
                 out.append("\n")
             }
@@ -191,15 +461,24 @@ public object AstFormatter {
 
         private fun pattern(pattern: Pattern): String =
             when (pattern) {
-                is Pattern.Literal -> literal(pattern.value)
+                is Pattern.Literal -> {
+                    val value = pattern.value
+                    if (value is RotValue.MapValue) {
+                        val type = (value.entries["type"] as? RotValue.StringValue)?.value
+                        val entry = (value.entries["name"] as? RotValue.StringValue)?.value
+                        if (type != null && entry != null) "$type.$entry" else literal(value)
+                    } else {
+                        literal(value)
+                    }
+                }
                 is Pattern.Range ->
                     "${pattern.start}..${if (pattern.inclusive) "" else "<"}${pattern.end}"
-                is Pattern.Wildcard -> "_"
+                is Pattern.Wildcard -> "else"
                 is Pattern.Binding ->
                     name(pattern.name) +
                         (pattern.type?.let { " is ${it.render()}" } ?: "")
                 is Pattern.TypePattern -> "is ${pattern.type.render()}"
-                is Pattern.Or -> pattern.alternatives.joinToString(" | ") { pattern(it) }
+                is Pattern.Or -> pattern.alternatives.joinToString(", ") { pattern(it) }
             }
 
         private fun name(raw: String): String = raw.replace("$", "_").replace("::", "_")
@@ -301,12 +580,21 @@ public object AstFormatter {
                             expr(expr.right, rightPrecedence, level)
                     }
                     is Expr.Call -> {
+                        val trailing = expr.arguments.lastOrNull() as? Expr.Lambda
+                        val shown =
+                            if (trailing != null) expr.arguments.dropLast(1) else expr.arguments
                         val args =
-                            expr.arguments.mapIndexed { index, argument ->
+                            shown.mapIndexed { index, argument ->
                                 val argName = expr.argumentNames.getOrNull(index)
                                 (if (argName != null) "$argName = " else "") + expr(argument, 0, level)
                             }
-                        "${name(expr.name)}(${args.joinToString(", ")})"
+                        val call =
+                            if (args.isEmpty() && trailing != null) {
+                                name(expr.name)
+                            } else {
+                                "${name(expr.name)}(${args.joinToString(", ")})"
+                            }
+                        if (trailing != null) "$call ${printLambda(trailing, level)}" else call
                     }
                     is Expr.CallValue -> {
                         val callee =
@@ -315,7 +603,16 @@ public object AstFormatter {
                             } else {
                                 expr(expr.callee, 16, level)
                             }
-                        "$callee(${expr.arguments.joinToString(", ") { expr(it, 0, level) }})"
+                        val trailing = expr.arguments.lastOrNull() as? Expr.Lambda
+                        val shown =
+                            if (trailing != null) expr.arguments.dropLast(1) else expr.arguments
+                        val args =
+                            shown.mapIndexed { index, argument ->
+                                val argName = expr.argumentNames.getOrNull(index)
+                                (if (argName != null) "$argName = " else "") + expr(argument, 0, level)
+                            }
+                        val call = "$callee(${args.joinToString(", ")})"
+                        if (trailing != null) "$call ${printLambda(trailing, level)}" else call
                     }
                     is Expr.Index -> "${expr(expr.target, 16, level)}[${expr(expr.index, 0, level)}]"
                     is Expr.SafeIndex ->
@@ -391,13 +688,48 @@ public object AstFormatter {
             expr: Expr.Lambda,
             level: Int,
         ): String {
-            val params = printParameters(expr.parameters)
-            val returnType = expr.richReturnType?.let { " -> ${it.render()}" } ?: ""
-            val singleReturn = expr.body.singleOrNull() as? Stmt.Return
-            return if (singleReturn?.value != null) {
-                "fn($params)$returnType => ${expr(singleReturn.value, 0, level)}"
-            } else {
-                "fn($params)$returnType ${printBlock(expr.body, level)}"
+            // Drop the generated `this` alias; it is implicit in brace form.
+            val body =
+                if ((expr.body.firstOrNull() as? Stmt.Declare)?.name == "this") {
+                    expr.body.drop(1)
+                } else {
+                    expr.body
+                }
+            val implicitIt =
+                expr.parameters.size == 1 &&
+                    expr.parameters[0].name == "it" &&
+                    expr.parameters[0].richType == null
+            val header =
+                if (implicitIt) {
+                    ""
+                } else {
+                    printParameters(expr.parameters) + " -> "
+                }
+            val singleReturn = body.singleOrNull() as? Stmt.Return
+            return when {
+                body.isEmpty() -> "{ }"
+                singleReturn?.value != null ->
+                    "{ $header${expr(singleReturn.value, 0, level)} }"
+                body.size == 1 && body[0] is Stmt.Expression ->
+                    "{ $header${expr((body[0] as Stmt.Expression).expr, 0, level)} }"
+                else -> {
+                    val statements =
+                        body.map { statement ->
+                            if (statement is Stmt.Return && statement.value != null) {
+                                Stmt.Expression(statement.value, statement.span)
+                            } else {
+                                statement
+                            }
+                        }
+                    val inner =
+                        if (header.isEmpty()) {
+                            printBlock(statements, level)
+                        } else {
+                            "{ $header\n" + printStatements(statements, level + 1) +
+                                "\n" + indent(level) + "}"
+                        }
+                    inner
+                }
             }
         }
     }

@@ -166,6 +166,60 @@ internal class Checker(
         java.util.IdentityHashMap()
     private var lambdaCounter: Int = 0
 
+    /** Kotlin-style type declarations (data/sealed/enum/object) by name. */
+    private val declaredTypes: Map<String, TypeDecl> =
+        program.types.associateBy { it.name }
+
+    /**
+     * Assignability with declared types: a data/sealed/enum/object value is
+     * a tagged map, variants fit their sealed parent, and a plain Map fits a
+     * declared type (the runtime tag is checked by `is`/`when`).
+     */
+    private fun assignable(
+        actual: TypeExpr,
+        expected: TypeExpr,
+    ): Boolean {
+        if (isAssignableRich(actual, expected)) return true
+        val actualName =
+            (actual as? TypeExpr.Named)?.name
+                ?: (actual as? TypeExpr.Generic)?.name
+        val expectedName =
+            (expected as? TypeExpr.Named)?.name
+                ?: (expected as? TypeExpr.Generic)?.name
+        if (actualName != null && expectedName != null) {
+            if (declaredTypes[actualName]?.supertype == expectedName) return true
+            if (actualName in declaredTypes && expectedName == "Map") return true
+            if (actualName == "Map" && expectedName in declaredTypes) return true
+        }
+        if (actual is TypeExpr.Generic &&
+            expected is TypeExpr.Generic &&
+            actual.name == expected.name &&
+            actual.arguments.size == expected.arguments.size
+        ) {
+            return actual.arguments
+                .zip(expected.arguments)
+                .all { (a, e) -> assignable(a, e) }
+        }
+        if (actual is TypeExpr.FunctionType &&
+            expected is TypeExpr.FunctionType &&
+            actual.parameters.size == expected.parameters.size
+        ) {
+            val paramsOk =
+                actual.parameters
+                    .zip(expected.parameters)
+                    .all { (a, e) -> assignable(e, a) }
+            return paramsOk && assignable(actual.returnType, expected.returnType)
+        }
+        if (expected is TypeExpr.Nullable) return assignable(actual, expected.inner)
+        if (expected is TypeExpr.Union) {
+            return expected.members.any { assignable(actual, it) }
+        }
+        if (actual is TypeExpr.Union) {
+            return actual.members.all { assignable(it, expected) }
+        }
+        return false
+    }
+
     fun check(): CheckResult {
         collectFunctions()
         collectGlobals()
@@ -216,7 +270,10 @@ internal class Checker(
     ) {
         when (type) {
             is TypeExpr.Named -> {
-                if (type.name !in KNOWN_TYPE_NAMES && type.name !in typeParameters) {
+                if (type.name !in KNOWN_TYPE_NAMES &&
+                    type.name !in typeParameters &&
+                    type.name !in declaredTypes
+                ) {
                     error(
                         "Unknown type '${type.name}' (known: Int, Float, Bool, String, Unit, " +
                             "List, Map, Null, Function, Any" +
@@ -230,6 +287,10 @@ internal class Checker(
                 }
             }
             is TypeExpr.Generic -> {
+                if (type.name in declaredTypes) {
+                    type.arguments.forEach { validateType(it, span, typeParameters) }
+                    return
+                }
                 if (type.name != "List" && type.name != "Map") {
                     error("Type '${type.name}' does not take type arguments", span)
                 }
@@ -408,7 +469,12 @@ internal class Checker(
 
     private fun closeScope(scope: Scope) {
         for ((name, symbol) in scope.symbols) {
-            if (!symbol.used && !name.startsWith("$") && !name.startsWith("_")) {
+            if (!symbol.used &&
+                !name.startsWith("$") &&
+                !name.startsWith("_") &&
+                name != "this" &&
+                name != "it"
+            ) {
                 when (symbol.kind) {
                     "local" -> warn("Unused variable '$name'", symbol.span)
                     "parameter" -> warn("Unused parameter '$name'", symbol.span)
@@ -453,7 +519,7 @@ internal class Checker(
             if (statement is Stmt.Declare) {
                 val initType = checkExpr(statement.initializer, listOf(scope))
                 val declared = statement.richType ?: initType
-                if (!isAssignableRich(initType, declared)) {
+                if (!assignable(initType, declared)) {
                     error(
                         "Global '${statement.name}' declared as ${declared.render()} " +
                             "but initialized with ${initType.render()}",
@@ -658,7 +724,7 @@ internal class Checker(
                 val initType = checkExpr(statement.initializer, scopes)
                 val declared = statement.richType ?: initType
                 statement.richType?.let { validateType(it, statement.span, currentTypeParameters) }
-                if (!isAssignableRich(initType, declared)) {
+                if (!assignable(initType, declared)) {
                     error(
                         "Variable '${statement.name}' declared as ${declared.render()} " +
                             "but initialized with ${initType.render()}",
@@ -694,7 +760,7 @@ internal class Checker(
                                 "(declared with let, a parameter, or a captured value)",
                             statement.span,
                         )
-                    !isAssignableRich(valueType, symbol.type) ->
+                    !assignable(valueType, symbol.type) ->
                         error(
                             "Cannot assign ${valueType.render()} to '${statement.name}' of type " +
                                 symbol.type.render(),
@@ -725,7 +791,7 @@ internal class Checker(
                                 error("List index must be Int, got ${indexType.render()}", statement.index.span)
                             }
                             val element = container.arguments.firstOrNull() ?: TypeExpr.ANY
-                            if (!isAssignableRich(valueType, element)) {
+                            if (!assignable(valueType, element)) {
                                 error(
                                     "Cannot store ${valueType.render()} in ${container.render()}",
                                     statement.span,
@@ -737,7 +803,7 @@ internal class Checker(
                                 error("Map key must be String, got ${indexType.render()}", statement.index.span)
                             }
                             val element = container.arguments.getOrNull(1) ?: TypeExpr.ANY
-                            if (!isAssignableRich(valueType, element)) {
+                            if (!assignable(valueType, element)) {
                                 error(
                                     "Cannot store ${valueType.render()} in ${container.render()}",
                                     statement.span,
@@ -770,13 +836,17 @@ internal class Checker(
                     val container = symbol.type
                     if (container is TypeExpr.Generic && container.name == "Map") {
                         val element = container.arguments.getOrNull(1) ?: TypeExpr.ANY
-                        if (!isAssignableRich(valueType, element)) {
+                        if (!assignable(valueType, element)) {
                             error(
                                 "Cannot store ${valueType.render()} in ${container.render()}",
                                 statement.span,
                             )
                         }
-                    } else if (container != TypeExpr.ANY && container != TypeExpr.Named("Map")) {
+                    } else if (container != TypeExpr.ANY &&
+                        container != TypeExpr.Named("Map") &&
+                        !(container is TypeExpr.Named && container.name in declaredTypes) &&
+                        !(container is TypeExpr.Generic && container.name in declaredTypes)
+                    ) {
                         error(
                             "Field assignment needs a Map, got ${container.render()}",
                             statement.span,
@@ -864,7 +934,7 @@ internal class Checker(
                                 "use 'yield'",
                             statement.span,
                         )
-                    } else if (expected != null && !isAssignableRich(actual, expected)) {
+                    } else if (expected != null && !assignable(actual, expected)) {
                         error(
                             "Function '$currentFunctionName' declares return ${expected.render()} " +
                                 "but returns ${actual.render()}",
@@ -920,8 +990,8 @@ internal class Checker(
                 val literalType = literalType(pattern.value)
                 if (subjectType != TypeExpr.ANY &&
                     literalType != TypeExpr.ANY &&
-                    !isAssignableRich(literalType, subjectType) &&
-                    !isAssignableRich(subjectType, literalType)
+                    !assignable(literalType, subjectType) &&
+                    !assignable(subjectType, literalType)
                 ) {
                     warn(
                         "Match pattern ${pattern.value} of type ${literalType.render()} can never " +
@@ -949,6 +1019,51 @@ internal class Checker(
     }
 
     private fun isCatchAll(pattern: Pattern): Boolean = pattern is Pattern.Wildcard || (pattern is Pattern.Binding && pattern.type == null)
+
+    /**
+     * True when branches cover every variant of a sealed type (`is Circle`,
+     * `is Square`, ...) or every entry of an enum (`Kind.BAT`, ...), so no
+     * `else` is needed — Kotlin's exhaustive `when` over sealed/enum.
+     */
+    private fun sealedOrEnumExhaustive(branches: List<Expr.MatchBranch>): Boolean {
+        val unguarded = branches.filter { it.guard == null }
+        val typePatterns =
+            unguarded
+                .flatMap { branch ->
+                    when (val pattern = branch.pattern) {
+                        is Pattern.TypePattern -> listOf(pattern.type)
+                        is Pattern.Binding -> listOfNotNull(pattern.type)
+                        is Pattern.Or ->
+                            pattern.alternatives
+                                .filterIsInstance<Pattern.TypePattern>()
+                                .map { it.type }
+                        else -> emptyList()
+                    }
+                }.mapNotNull { (it as? TypeExpr.Named)?.name }
+                .toSet()
+        val sealedCovered =
+            declaredTypes.values.any { decl ->
+                (
+                    decl.kind == TypeDeclKind.SEALED_CLASS ||
+                        decl.kind == TypeDeclKind.SEALED_INTERFACE
+                ) &&
+                    decl.variants.isNotEmpty() &&
+                    typePatterns.containsAll(decl.variants)
+            }
+        if (sealedCovered) return true
+        val enumLiterals =
+            unguarded.mapNotNull { branch ->
+                val value = (branch.pattern as? Pattern.Literal)?.value as? RotValue.MapValue
+                val type = (value?.entries?.get("type") as? RotValue.StringValue)?.value
+                val entry = (value?.entries?.get("name") as? RotValue.StringValue)?.value
+                if (type != null && entry != null) type to entry else null
+            }
+        return declaredTypes.values.any { decl ->
+            decl.kind == TypeDeclKind.ENUM_CLASS &&
+                decl.enumEntries.isNotEmpty() &&
+                decl.enumEntries.all { entry -> (decl.name to entry) in enumLiterals }
+        }
+    }
 
     private fun checkMatch(
         subject: Expr,
@@ -989,9 +1104,12 @@ internal class Checker(
                         (it.pattern as? Pattern.Literal)?.value as? RotValue.BoolValue
                     }.map { it.value }
                     .toSet()
-            if (!(subjectType == TypeExpr.BOOL && literals == setOf(true, false))) {
+            val boolExhaustive =
+                subjectType == TypeExpr.BOOL && literals == setOf(true, false)
+            if (!boolExhaustive && !sealedOrEnumExhaustive(branches)) {
                 warn(
-                    "Match may not be exhaustive; add a '_' branch (a non-matching subject throws)",
+                    "when may not be exhaustive; add an 'else' branch " +
+                        "(a non-matching subject throws)",
                     span,
                 )
             }
@@ -1142,7 +1260,7 @@ internal class Checker(
                             )
                         } else {
                             calleeType.parameters.zip(argumentTypes).forEachIndexed { index, (expected, actual) ->
-                                if (!isAssignableRich(actual, expected)) {
+                                if (!assignable(actual, expected)) {
                                     error(
                                         "Argument ${index + 1} expects ${expected.render()}, " +
                                             "got ${actual.render()}",
@@ -1236,6 +1354,7 @@ internal class Checker(
             }
         }
 
+    @Suppress("CyclomaticComplexMethod") // exhaustive field-type dispatch
     private fun fieldResultType(
         target: TypeExpr,
         name: String,
@@ -1246,6 +1365,16 @@ internal class Checker(
                 (target is TypeExpr.Generic && (target.name == "List" || target.name == "Map")) ||
                 target == TypeExpr.Named("List") ||
                 target == TypeExpr.Named("Map")
+        // A declared type's own field wins over the builtin container
+        // fields: `kind.size` on an enum with a `size` field is that field.
+        if (target is TypeExpr.Named && target.name in declaredTypes) {
+            val decl = declaredTypes.getValue(target.name)
+            val field = decl.fields.firstOrNull { it.name == name }
+            if (field != null) return field.richType ?: TypeExpr.ANY
+            if (decl.kind == TypeDeclKind.ENUM_CLASS && name in decl.enumEntries) {
+                return TypeExpr.Named(decl.name)
+            }
+        }
         return when (name) {
             "length", "size" -> {
                 if (!isContainer && target != TypeExpr.ANY) {
@@ -1267,6 +1396,19 @@ internal class Checker(
             }
             else ->
                 when {
+                    target is TypeExpr.Named && target.name in declaredTypes -> {
+                        val decl = declaredTypes.getValue(target.name)
+                        when {
+                            decl.kind == TypeDeclKind.ENUM_CLASS && name in decl.enumEntries ->
+                                TypeExpr.Named(decl.name)
+                            name == "type" || name == "name" -> TypeExpr.STRING
+                            name == "ordinal" -> TypeExpr.INT
+                            else ->
+                                decl.fields.firstOrNull { it.name == name }?.richType
+                                    ?: TypeExpr.ANY
+                        }
+                    }
+                    target is TypeExpr.Generic && target.name in declaredTypes -> TypeExpr.ANY
                     target is TypeExpr.Generic && target.name == "Map" ->
                         target.arguments.getOrNull(1) ?: TypeExpr.ANY
                     target == TypeExpr.ANY || target == TypeExpr.Named("Map") -> TypeExpr.ANY
@@ -1420,7 +1562,9 @@ internal class Checker(
                         left is TypeExpr.Nullable ||
                         right is TypeExpr.Nullable ||
                         left is TypeExpr.Union ||
-                        right is TypeExpr.Union
+                        right is TypeExpr.Union ||
+                        assignable(left, right) ||
+                        assignable(right, left)
                 if (!comparable) {
                     error(
                         "Cannot compare ${left.render()} with ${right.render()} for equality",
@@ -1530,7 +1674,7 @@ internal class Checker(
                         )
                     } else {
                         type.parameters.zip(argumentTypes).forEachIndexed { index, (expected, actual) ->
-                            if (!isAssignableRich(actual, expected)) {
+                            if (!assignable(actual, expected)) {
                                 error(
                                     "Argument ${index + 1} of '${expr.name}' expects " +
                                         "${expected.render()}, got ${actual.render()}",
@@ -1590,7 +1734,7 @@ internal class Checker(
                         null
                     }
                 val expected = paramType.substitute(bindings)
-                if (actual != null && !isAssignableRich(actual, expected)) {
+                if (actual != null && !assignable(actual, expected)) {
                     error(
                         "Argument ${index + 1} of '${expr.name}' expects ${expected.render()}, " +
                             "got ${actual.render()}",
@@ -1622,7 +1766,7 @@ internal class Checker(
             if (expr.argumentNames.all { it == null }) {
                 signature.parameters.zip(argumentTypes).forEachIndexed { index, (parameter, actual) ->
                     val expected = hostType(parameter.typeName)
-                    if (!isAssignableRich(actual, expected)) {
+                    if (!assignable(actual, expected)) {
                         error(
                             "Argument ${index + 1} of '${expr.name}' expects ${expected.render()}, " +
                                 "got ${actual.render()}",
@@ -1659,7 +1803,7 @@ internal class Checker(
             signature.parameterTypes.zip(argumentTypes).forEachIndexed { index, (param, actual) ->
                 val expected = param.substitute(bindings)
                 // Generic parameters that stayed unbound accept anything.
-                if (expected !is TypeExpr.Variable && !isAssignableRich(actual, expected)) {
+                if (expected !is TypeExpr.Variable && !assignable(actual, expected)) {
                     error(
                         "Argument ${index + 1} of '${expr.name}' expects ${expected.render()}, " +
                             "got ${actual.render()}",

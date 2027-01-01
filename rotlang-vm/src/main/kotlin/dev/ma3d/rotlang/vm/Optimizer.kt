@@ -49,6 +49,7 @@ public object RotlangOptimizer {
                     },
                 body = optimizer.optimizeBlock(program.body, topLevel = true),
                 imports = program.imports,
+                types = program.types,
             )
         return optimized to optimizer.stats
     }
