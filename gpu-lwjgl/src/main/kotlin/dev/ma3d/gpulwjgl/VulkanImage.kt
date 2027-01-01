@@ -261,6 +261,9 @@ public class VulkanImage internal constructor(
         commandBuffer: VkCommandBuffer,
         newLayout: Int,
     ) {
+        // Persistent targets (editor viewport) re-enter the same layout
+        // every frame; that is a no-op, not a barrier.
+        if (layout == newLayout) return
         recordBarrier(backend, commandBuffer, handle, aspectMask, layout, newLayout)
         layout = newLayout
     }
