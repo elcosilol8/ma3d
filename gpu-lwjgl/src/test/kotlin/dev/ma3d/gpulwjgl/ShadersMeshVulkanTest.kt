@@ -42,7 +42,7 @@ public class ShadersMeshVulkanTest {
         assertTrue(reflection.hasUniform("uAlbedoMap"))
         assertEquals(4, reflection.uniform("uLightDir")?.arraySize)
         assertEquals("vec3", reflection.uniform("uLightDir")?.type)
-        assertEquals(listOf("uAlbedoMap"), reflection.samplers.map { it.name })
+        assertEquals(listOf("uAlbedoMap", "uShadowAtlas"), reflection.samplers.map { it.name })
         assertEquals(listOf(0, 1, 2, 3, 4), reflection.attributes.map { it.location })
         assertEquals(listOf("fragColor"), reflection.outputs)
     }

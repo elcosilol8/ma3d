@@ -1410,8 +1410,47 @@ public object VulkanShaders {
                     function.select(floatType, pastSplit, const(1f), const(0f)),
                 )
         }
+        // Slope-scaled bias: shadowParams = (blendFraction,
+        // slopeBiasScale, bias, texel). Grazing angles get up to
+        // (1 + slopeBiasScale)x the base bias, which is what stops
+        // acne on surfaces nearly parallel to the light without
+        // peter-panning front-facing ones. The shadow pipeline adds
+        // rasterizer depth bias (ShadowBias.DEFAULT) on top.
+        val shadowLightDirection =
+            normalize3(
+                xyz(
+                    loadArrayElement(
+                        module,
+                        function,
+                        vec4Type,
+                        blocks.uniformVariable,
+                        2,
+                        0,
+                    ),
+                ),
+            )
+        val shadowNdl =
+            clampScalar(
+                function.dot(floatType, normal, shadowLightDirection),
+                0f,
+                1f,
+            )
+        val slopeBias =
+            function.fMul(
+                floatType,
+                component(shadowParams, 2),
+                function.fAdd(
+                    floatType,
+                    const(1f),
+                    function.fMul(
+                        floatType,
+                        component(shadowParams, 1),
+                        function.fSub(floatType, const(1f), shadowNdl),
+                    ),
+                ),
+            )
         val shadowSampledImage = function.load(module.typeSampledImage2D(), shadowSamplerVariable)
-        var shadowFactor = const(1f)
+        val cascadeFactors = mutableListOf<Int>()
         for (cascade in 0 until VulkanShaderLayout.SHADOW_CASCADES) {
             val cascadeMatrix =
                 loadArrayElement(
@@ -1464,7 +1503,7 @@ public object VulkanShaders {
                     const(0.5f),
                     function.fMul(floatType, ndcZ, const(0.5f)),
                 )
-            val bias = component(shadowParams, 2)
+            val bias = slopeBias
             val texel = component(shadowParams, 3)
             var pcfSum = const(0f)
             for (tapY in -1..1) {
@@ -1521,6 +1560,15 @@ public object VulkanShaders {
                 function.binary(SpirvOp.LOGICAL_AND, boolType, insideX, insideY)
             cascadeFactor =
                 function.select(floatType, inside, cascadeFactor, const(1f))
+            cascadeFactors += cascadeFactor
+        }
+        // Cascade blend mirroring ShadowCascadePlanner.cascadeBlend:
+        // in the last blendFraction of the selected cascade's depth
+        // range, mix toward the next cascade's factor so the split
+        // seam disappears instead of popping.
+        val blendFraction = component(shadowParams, 0)
+        var shadowFactor = const(1f)
+        for (cascade in 0 until VulkanShaderLayout.SHADOW_CASCADES) {
             val isSelected =
                 function.binary(
                     SpirvOp.F_ORD_EQUAL,
@@ -1528,8 +1576,51 @@ public object VulkanShaders {
                     cascadeIndexFloat,
                     const(cascade.toFloat()),
                 )
+            var blended = cascadeFactors[cascade]
+            if (cascade < VulkanShaderLayout.SHADOW_CASCADES - 1) {
+                val cascadeStart =
+                    if (cascade == 0) const(0f) else component(shadowSplits, cascade - 1)
+                val cascadeEnd = component(shadowSplits, cascade)
+                val blendStart =
+                    function.fSub(
+                        floatType,
+                        cascadeEnd,
+                        function.fMul(
+                            floatType,
+                            function.fSub(floatType, cascadeEnd, cascadeStart),
+                            blendFraction,
+                        ),
+                    )
+                val blendWeight =
+                    clampScalar(
+                        function.fDiv(
+                            floatType,
+                            function.fSub(floatType, shadowViewDepth, blendStart),
+                            maxScalar(
+                                function.fSub(floatType, cascadeEnd, blendStart),
+                                0.0001f,
+                            ),
+                        ),
+                        0f,
+                        1f,
+                    )
+                blended =
+                    function.fAdd(
+                        floatType,
+                        function.fMul(
+                            floatType,
+                            cascadeFactors[cascade],
+                            function.fSub(floatType, const(1f), blendWeight),
+                        ),
+                        function.fMul(
+                            floatType,
+                            cascadeFactors[cascade + 1],
+                            blendWeight,
+                        ),
+                    )
+            }
             shadowFactor =
-                function.select(floatType, isSelected, cascadeFactor, shadowFactor)
+                function.select(floatType, isSelected, blended, shadowFactor)
         }
         val shadowsOn = function.fOrdGreaterThan(boolType, shadowEnabled, const(0.5f))
         shadowFactor = function.select(floatType, shadowsOn, shadowFactor, const(1f))

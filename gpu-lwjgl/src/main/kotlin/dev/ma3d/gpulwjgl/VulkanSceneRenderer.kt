@@ -1,6 +1,7 @@
 package dev.ma3d.gpulwjgl
 
 import dev.ma3d.math.Mat4
+import dev.ma3d.math.Vec2
 import dev.ma3d.renderpbr.BufferUsage
 import dev.ma3d.renderpbr.CullMode
 import dev.ma3d.renderpbr.DescriptorBinding
@@ -79,6 +80,33 @@ public object VulkanUniformPacking {
     /** Depth bias for PCF comparison, in [0,1] depth units. */
     public const val SHADOW_BIAS: Float = 0.0015f
 
+    /** Fraction of each cascade range blended into the next cascade. */
+    public const val SHADOW_BLEND_FRACTION: Float = 0.12f
+
+    /** Extra bias multiplier at grazing angles (slope-scaled bias). */
+    public const val SHADOW_SLOPE_BIAS_SCALE: Float = 2f
+
+    /**
+     * View-projection with a sub-pixel TAA jitter folded in. [jitterNdc]
+     * is in GL NDC (y up); the Vulkan clip correction flips y, so the
+     * y row subtracts. Jitter shifts rasterization sampling only —
+     * velocity reprojection keeps using the unjittered matrix.
+     */
+    public fun jitteredViewProjection(
+        camera: PbrCamera,
+        aspect: Float,
+        jitterNdc: Vec2,
+    ): Mat4 {
+        val base = VulkanClipCorrection.viewProjection(camera, aspect)
+        if (jitterNdc == Vec2.ZERO) return base
+        val elements = base.toFloatArray()
+        for (col in 0..3) {
+            elements[col] += jitterNdc.x * elements[12 + col]
+            elements[4 + col] -= jitterNdc.y * elements[12 + col]
+        }
+        return Mat4.of(elements)
+    }
+
     public fun packScene(
         scene: PbrScene,
         aspect: Float,
@@ -86,11 +114,12 @@ public object VulkanUniformPacking {
         viewportWidth: Int = 0,
         viewportHeight: Int = 0,
         shadows: ShadowFrameData? = null,
+        jitterNdc: Vec2 = Vec2.ZERO,
     ): ByteArray {
         val writer = Std140Writer(VulkanShaderLayout.UNIFORM_BLOCK_BYTES)
         writer.putMat4(
             VulkanShaderLayout.OFFSET_VIEW_PROJECTION,
-            VulkanClipCorrection.viewProjection(scene.camera, aspect),
+            jitteredViewProjection(scene.camera, aspect, jitterNdc),
         )
         writer.putVec4(
             VulkanShaderLayout.OFFSET_CAMERA_POSITION,
@@ -165,10 +194,13 @@ public object VulkanUniformPacking {
                 shadows.splits.getOrElse(2) { scene.camera.far },
                 shadows.splits.getOrElse(3) { scene.camera.far },
             )
+            // shadowParams: (blendFraction, slopeBiasScale, bias,
+            // texel). Cascade count/atlas size are compile-time in
+            // the shader, so x/y carry the blend/slope terms now.
             writer.putVec4(
                 VulkanShaderLayout.OFFSET_SHADOW_PARAMS,
-                VulkanShaderLayout.SHADOW_CASCADES.toFloat(),
-                VulkanShaderLayout.SHADOW_ATLAS_SIZE.toFloat(),
+                SHADOW_BLEND_FRACTION,
+                SHADOW_SLOPE_BIAS_SCALE,
                 SHADOW_BIAS,
                 1f / VulkanShaderLayout.SHADOW_ATLAS_SIZE,
             )
@@ -239,6 +271,9 @@ public class VulkanSceneResources private constructor(
     private val shadowSampler: VulkanSampler,
     private val shadowVertexShader: VulkanShaderModule,
     private val depthOnlyShader: VulkanShaderModule,
+    private val clusterAssigner: VulkanClusterAssigner? = null,
+    /** Exact driver failure when GPU cluster assignment fell back to CPU. */
+    public val clusterFallbackReason: String? = null,
 ) : AutoCloseable {
     private var shadowPipelineDynamic: VulkanGraphicsPipeline? = null
     private var shadowPipelineRenderPass: VulkanGraphicsPipeline? = null
@@ -262,6 +297,25 @@ public class VulkanSceneResources private constructor(
     /** Last cascade plan packed into uniforms. */
     public var lastShadowFrame: ShadowFrameData? = null
         private set
+
+    /**
+     * GPU_COMPUTE when the assignment dispatch fills the index SSBO
+     * (wave 7 default), CPU_FALLBACK only when assigner creation was
+     * rejected by the driver — see [clusterFallbackReason].
+     */
+    public val clusterAssignmentMode: ClusterAssignmentMode
+        get() =
+            if (clusterAssigner != null) {
+                ClusterAssignmentMode.GPU_COMPUTE
+            } else {
+                ClusterAssignmentMode.CPU_FALLBACK
+            }
+
+    /** Punctual lights uploaded by the last updateUniforms call. */
+    public var lastClusterLightCount: Int = 0
+        private set
+
+    private val clusterPushBytes: Array<ByteArray?> = arrayOfNulls(framesInFlight)
 
     /** Pipeline for one target format set; caller owns and closes it. */
     public fun createPipeline(
@@ -343,6 +397,7 @@ public class VulkanSceneResources private constructor(
         viewportWidth: Int = 0,
         viewportHeight: Int = 0,
         shadowsEnabled: Boolean = false,
+        jitterNdc: Vec2 = Vec2.ZERO,
     ) {
         updateUniforms(
             frameSlot,
@@ -352,6 +407,7 @@ public class VulkanSceneResources private constructor(
             viewportWidth,
             viewportHeight,
             shadowsEnabled,
+            jitterNdc,
         )
     }
 
@@ -370,6 +426,7 @@ public class VulkanSceneResources private constructor(
         viewportWidth: Int = 0,
         viewportHeight: Int = 0,
         shadowsEnabled: Boolean = false,
+        jitterNdc: Vec2 = Vec2.ZERO,
     ) {
         require(frameSlot in uniformBuffers.indices) { "frameSlot $frameSlot out of range" }
         val shadowFrame = planShadows(currentScene, aspect, shadowsEnabled)
@@ -384,15 +441,40 @@ public class VulkanSceneResources private constructor(
                 viewportWidth,
                 viewportHeight,
                 shadowFrame,
+                jitterNdc,
             ),
         )
-        // Clustered punctual lights: CPU assignment + SSBO upload for
-        // this frame slot. The slot's fence was waited by the caller, so
-        // rewriting its buffers cannot race the GPU.
-        val clustered = ClusteredPbr.prepareFrame(currentScene, aspect)
-        backend.writeBuffer(clusterLightBuffers[frameSlot], 0, clustered.lightBytes)
-        backend.writeBuffer(clusterIndexBuffers[frameSlot], 0, clustered.indexBytes)
-        lastClusteredFrame = clustered
+        // Clustered punctual lights for this frame slot. The slot's
+        // fence was waited by the caller, so rewriting its buffers
+        // cannot race the GPU. GPU path (wave 7): upload world-space
+        // light records only and stash the assignment push constants;
+        // recordClusterAssignment dispatches the compute pass that
+        // fills the index SSBO. CPU fallback: assign here and upload
+        // both buffers, exactly the pre-wave-7 behaviour.
+        if (clusterAssigner != null) {
+            val lights = currentScene.clusterLights()
+            backend.writeBuffer(
+                clusterLightBuffers[frameSlot],
+                0,
+                ClusteredPbr.packLightsWorld(lights),
+            )
+            clusterPushBytes[frameSlot] =
+                ClusteredComputeShader.packPushConstants(
+                    config = ClusteredPbrConfig.gridConfig(currentScene.camera),
+                    fovYRadians = currentScene.camera.fovYRadians,
+                    aspect = aspect,
+                    viewMatrix = currentScene.camera.viewMatrix(),
+                    lightCount = lights.size,
+                )
+            lastClusterLightCount = lights.size
+            lastClusteredFrame = null
+        } else {
+            val clustered = ClusteredPbr.prepareFrame(currentScene, aspect)
+            backend.writeBuffer(clusterLightBuffers[frameSlot], 0, clustered.lightBytes)
+            backend.writeBuffer(clusterIndexBuffers[frameSlot], 0, clustered.indexBytes)
+            lastClusterLightCount = clustered.punctualCount
+            lastClusteredFrame = clustered
+        }
     }
 
     /** Fits cascades for [currentScene]'s first directional light. */
@@ -462,6 +544,11 @@ public class VulkanSceneResources private constructor(
                                     cullMode = CullMode.BACK,
                                     frontFace = FrontFace.CLOCKWISE,
                                 ),
+                            depthStencil =
+                                dev.ma3d.renderpbr.DepthStencilState(
+                                    depthBiasConstant = ShadowBias.DEFAULT.constantFactor,
+                                    depthBiasSlope = ShadowBias.DEFAULT.slopeFactor,
+                                ),
                             colorFormats = emptyList(),
                             depthFormat = shadowAtlas.format,
                             dynamicRendering = true,
@@ -505,6 +592,11 @@ public class VulkanSceneResources private constructor(
                                 cullMode = CullMode.BACK,
                                 frontFace = FrontFace.CLOCKWISE,
                             ),
+                        depthStencil =
+                            dev.ma3d.renderpbr.DepthStencilState(
+                                depthBiasConstant = ShadowBias.DEFAULT.constantFactor,
+                                depthBiasSlope = ShadowBias.DEFAULT.slopeFactor,
+                            ),
                         colorFormats = emptyList(),
                         depthFormat = shadowAtlas.format,
                         dynamicRendering = false,
@@ -514,6 +606,35 @@ public class VulkanSceneResources private constructor(
         shadowPipelineRenderPass = pipeline
         return pipeline
     }
+
+    /**
+     * Records the GPU cluster-assignment dispatch for [frameSlot]
+     * (no-op in CPU fallback mode, where updateUniforms already
+     * uploaded the indices). Call after updateUniforms and before
+     * the opaque pass begins; the dispatch writes the same index
+     * SSBO the fragment shader reads, with the compute->fragment
+     * barrier recorded by the assigner.
+     */
+    public fun recordClusterAssignment(
+        commandBuffer: VkCommandBuffer,
+        frameSlot: Int,
+    ) {
+        require(frameSlot in clusterLightBuffers.indices) { "frameSlot $frameSlot out of range" }
+        val assigner = clusterAssigner ?: return
+        val push =
+            clusterPushBytes[frameSlot]
+                ?: error("updateUniforms must run before recordClusterAssignment (slot $frameSlot)")
+        assigner.record(
+            commandBuffer,
+            frameSlot,
+            push,
+            clusterLightBuffers[frameSlot],
+            clusterIndexBuffers[frameSlot],
+        )
+    }
+
+    /** Overflow counters from the last completed GPU assignment. */
+    public fun clusterOverflow(frameSlot: Int): IntArray? = clusterAssigner?.readOverflow(frameSlot)
 
     /**
      * Records the cascaded shadow depth pass into the atlas. Call
@@ -665,6 +786,7 @@ public class VulkanSceneResources private constructor(
         if (closed) return
         closed = true
         runCatching { backend.waitIdle() }
+        clusterAssigner?.close()
         shadowPipelineDynamic?.close()
         shadowPipelineRenderPass?.close()
         shadowFramebuffer?.close()
@@ -921,6 +1043,25 @@ public class VulkanSceneResources private constructor(
                             set
                         }
                     }
+                // GPU cluster assignment (wave 7): created against the
+                // same light/index SSBOs the fragment reads. Only an
+                // exact driver rejection at creation falls back to CPU
+                // assignment, with the reason kept on the resources.
+                val (assigner, assignerFailure) =
+                    VulkanClusterAssigner.createOrNull(
+                        backend,
+                        slots = framesInFlight,
+                        clusterCount = VulkanShaderLayout.CLUSTER_COUNT,
+                    )
+                if (assigner != null) {
+                    for (slot in 0 until framesInFlight) {
+                        assigner.bindSlot(slot, clusterLightBuffers[slot], clusterIndexBuffers[slot])
+                    }
+                } else {
+                    System.err.println(
+                        "VulkanSceneResources: CPU cluster assignment fallback: $assignerFailure",
+                    )
+                }
                 return VulkanSceneResources(
                     backend = backend,
                     scene = scene,
@@ -940,6 +1081,8 @@ public class VulkanSceneResources private constructor(
                     shadowSampler = shadowSampler,
                     shadowVertexShader = shadowVertexShader,
                     depthOnlyShader = depthOnlyShader,
+                    clusterAssigner = assigner,
+                    clusterFallbackReason = assignerFailure,
                 )
             } catch (failure: Throwable) {
                 for (instance in instances) {
@@ -1122,6 +1265,7 @@ public object VulkanOffscreenRenderer {
             val clearColor = floatArrayOf(clear.r, clear.g, clear.b, clear.a)
             backend.submitAndWait { commandBuffer ->
                 resources.recordShadowPass(commandBuffer, frameSlot = 0, dynamicRendering)
+                resources.recordClusterAssignment(commandBuffer, frameSlot = 0)
                 if (dynamicRendering) {
                     colorTarget.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
                     depthTarget.transition(
