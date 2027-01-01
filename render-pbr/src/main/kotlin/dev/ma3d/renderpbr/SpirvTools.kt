@@ -132,7 +132,7 @@ public object SpirvValidator {
             SpirvOp.DECORATE, SpirvOp.MEMBER_DECORATE -> 8
             SpirvOp.TYPE_VOID, SpirvOp.TYPE_BOOL, SpirvOp.TYPE_INT, SpirvOp.TYPE_FLOAT, SpirvOp.TYPE_VECTOR,
             SpirvOp.TYPE_MATRIX, SpirvOp.TYPE_IMAGE, SpirvOp.TYPE_SAMPLER, SpirvOp.TYPE_SAMPLED_IMAGE,
-            SpirvOp.TYPE_ARRAY, SpirvOp.TYPE_STRUCT, SpirvOp.TYPE_POINTER, SpirvOp.TYPE_FUNCTION,
+            SpirvOp.TYPE_ARRAY, SpirvOp.TYPE_RUNTIME_ARRAY, SpirvOp.TYPE_STRUCT, SpirvOp.TYPE_POINTER, SpirvOp.TYPE_FUNCTION,
             SpirvOp.CONSTANT, SpirvOp.CONSTANT_TRUE, SpirvOp.CONSTANT_FALSE, SpirvOp.CONSTANT_COMPOSITE,
             SpirvOp.CONSTANT_NULL, SpirvOp.UNDEF,
             -> 9
@@ -145,7 +145,7 @@ public object SpirvValidator {
         when (opcode) {
             SpirvOp.TYPE_VOID, SpirvOp.TYPE_BOOL, SpirvOp.TYPE_INT, SpirvOp.TYPE_FLOAT, SpirvOp.TYPE_VECTOR,
             SpirvOp.TYPE_MATRIX, SpirvOp.TYPE_IMAGE, SpirvOp.TYPE_SAMPLER, SpirvOp.TYPE_SAMPLED_IMAGE,
-            SpirvOp.TYPE_ARRAY, SpirvOp.TYPE_STRUCT, SpirvOp.TYPE_POINTER, SpirvOp.TYPE_FUNCTION,
+            SpirvOp.TYPE_ARRAY, SpirvOp.TYPE_RUNTIME_ARRAY, SpirvOp.TYPE_STRUCT, SpirvOp.TYPE_POINTER, SpirvOp.TYPE_FUNCTION,
             SpirvOp.EXT_INST_IMPORT, SpirvOp.LABEL,
             -> 0
             SpirvOp.CONSTANT, SpirvOp.CONSTANT_TRUE, SpirvOp.CONSTANT_FALSE, SpirvOp.CONSTANT_COMPOSITE,
