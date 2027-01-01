@@ -270,29 +270,37 @@ public object Json {
             if (position >= text.length) fail("truncated number")
             when {
                 text[position] == '0' -> position++
-                text[position].isDigit() -> {
-                    while (position < text.length && text[position].isDigit()) position++
-                }
+                text[position].isDigit() -> consumeDigits()
                 else -> fail("invalid number")
             }
-            if (position < text.length && text[position] == '.') {
-                position++
-                if (position >= text.length || !text[position].isDigit()) {
-                    fail("digits required after decimal point")
-                }
-                while (position < text.length && text[position].isDigit()) position++
-            }
-            if (position < text.length && (text[position] == 'e' || text[position] == 'E')) {
-                position++
-                if (position < text.length && (text[position] == '+' || text[position] == '-')) {
-                    position++
-                }
-                if (position >= text.length || !text[position].isDigit()) {
-                    fail("digits required in exponent")
-                }
-                while (position < text.length && text[position].isDigit()) position++
-            }
+            parseFraction()
+            parseExponent()
             return JsonValue.JsonNumber(text.substring(start, position))
+        }
+
+        private fun consumeDigits() {
+            while (position < text.length && text[position].isDigit()) position++
+        }
+
+        private fun parseFraction() {
+            if (position >= text.length || text[position] != '.') return
+            position++
+            if (position >= text.length || !text[position].isDigit()) {
+                fail("digits required after decimal point")
+            }
+            consumeDigits()
+        }
+
+        private fun parseExponent() {
+            if (position >= text.length || (text[position] != 'e' && text[position] != 'E')) return
+            position++
+            if (position < text.length && (text[position] == '+' || text[position] == '-')) {
+                position++
+            }
+            if (position >= text.length || !text[position].isDigit()) {
+                fail("digits required in exponent")
+            }
+            consumeDigits()
         }
     }
 
