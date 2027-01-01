@@ -14,9 +14,17 @@
 //   6. HUD as a draw list (testable without a GPU)
 //   7. Save data with versioning and migration
 //   8. Events, audio cues, camera — all data the shell renders
+//   9. Lessons: objectives that watch real play (wave 7)
+//  10. A lesson-board scene composed over the menu
+//  11. Where to go next: the flagship games are this file grown up
+//  12. Difficulty as data: Calm / Normal / Storm rows of tuning
+//  13. Patterns: authored orb formations on a timer
+//  14. Profile: lifetime stats, a grade, one more scene
+//  15. Save slots: three profiles in persist storage
+//  16. Authored patterns: shapes as text-row data
 //
 // Controls: arrows/WASD move, SPACE collect burst, ENTER start,
-// P/ESC pause, L language (EN/ES), M mute.
+// P/ESC pause, H lessons, D difficulty, G profile, L language, M mute.
 
 // ---------------------------------------------------------------------------
 // Chapter 1 — tuning vs state.
@@ -137,7 +145,7 @@ fun randomOrbKind(): Orb {
     val roll = rngFloat("spawn")
     return when {
         roll < 0.12 -> Orb.GOLD
-        roll < 0.30 -> Orb.VOID
+        roll < difficultyVoidWeight() -> Orb.VOID
         roll < 0.58 -> Orb.FROST
         else -> Orb.EMBER
     }
@@ -232,14 +240,16 @@ fun collectOrb(id: Int) {
             "FROST" -> Orb.FROST
             else -> Orb.EMBER
         }
-        val gained = kind.points + combo * 2
+        val gained = (kind.points + combo * 2) * difficultyScoreMultiplier()
         applyReward(Points(gained))
         if (kind == Orb.FROST) { applyReward(Time(3.0)) }
         floatText(at, "+" + toString(gained), Palette.accent)
         playSound("orb", 0.75, 1.0 + combo * 0.04)
         burst(at, 12, "ember-particle")
     }
+    lifetimeOrbs += 1
     emitEvent("orb", orbsCollected)
+    trackLessonOrb(kindName)
     spawnOrb()
 }
 
@@ -256,6 +266,7 @@ fun updateHero(dt: Float) {
         facingX = facing.x
         facingY = facing.y
         setVelocity(heroId, facing.x * heroSpeed, facing.y * heroSpeed)
+        trackLessonMovement(dt, true)
     } else {
         setVelocity(heroId, 0.0, 0.0)
     }
@@ -265,6 +276,7 @@ fun updateHero(dt: Float) {
         // Powerful, risky, and exactly the kind of rule that belongs
         // in gameplay code rather than in the engine.
         burstCd = burstCooldownSeconds
+        trackLessonBurst()
         playSound("burst", 0.85, 1.1)
         burst(heroId.pos(), 26, "ember-particle")
         emitEvent("burst", combo)
@@ -306,15 +318,18 @@ fun startRound() {
     orbsCollected = 0
     combo = 0
     bestCombo = 0
-    timeLeft = roundSeconds
+    timeLeft = difficultyRoundSeconds()
+    patternTimer = 15.0
     burstCd = 0.0
+    distanceMoved = 0.0
+    voidOrbs = 0
     roundsPlayed += 1
     val tuning = archetype("hero")
     heroId = spawnEntity("hero", worldWidth / 2.0, worldHeight / 2.0,
         tuning.size, tuning.size)
     setSprite(heroId, tuning.sprite)
     setTag(heroId, "hero")
-    for (i in 0 until orbCount) { spawnOrb() }
+    for (i in 0 until difficultyOrbCount()) { spawnOrb() }
     sceneGo("game")
     sceneEnter("game")
     banner(tr("Collect orbs — avoid the void!", "Junta orbes — evita el vacio!"))
@@ -322,6 +337,9 @@ fun startRound() {
 }
 
 fun endRound() {
+    lifetimeScore += score
+    saveSlot()
+    trackLessonRoundEnd()
     if (score > bestScore) { bestScore = score }
     playSound("round-end", 0.9, 1.0)
     emitEvent("round-end", score)
@@ -391,6 +409,18 @@ scene menu {
             masterVolumeSetting = if (masterVolumeSetting > 0.0) { 0.0 } else { 0.8 }
             setMasterVolume(masterVolumeSetting)
         }
+        if (keyPressed("h")) {
+            scenePush("lessons")
+            sceneEnter("lessons")
+        }
+        if (keyPressed("d")) { cycleDifficulty() }
+        if (keyPressed("g")) {
+            scenePush("profile")
+            sceneEnter("profile")
+        }
+        if (keyPressed("1")) { switchSlot(1) }
+        if (keyPressed("2")) { switchSlot(2) }
+        if (keyPressed("3")) { switchSlot(3) }
     }
     draw {
         drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
@@ -398,11 +428,11 @@ scene menu {
         drawText(300.0, 252.0,
             tr("A living tutorial in one file", "Un tutorial vivo en un archivo"),
             22.0, Palette.muted, 10)
-        drawText(340.0, 350.0, tr("ENTER — play", "ENTER — jugar"), 26.0,
+        drawText(340.0, 350.0, tr("ENTER — play", "ENTER — jugar") + "  ·  " + difficultyName(), 26.0,
             Palette.text, 10)
         drawText(300.0, 410.0,
-            tr("Arrows/WASD move · SPACE burst · L language · M mute",
-                "Flechas/WASD mover · ESPACIO explosion · L idioma · M silencio"),
+            tr("Arrows/WASD move · SPACE burst · H lessons · D difficulty · G profile",
+                "Flechas/WASD mover · ESPACIO explosion · H lecciones · L idioma · M silencio"),
             18.0, Palette.text, 10)
         if (bestScore > 0) {
             drawText(340.0, 490.0, tr("Best score ", "Mejor puntaje ") +
@@ -428,6 +458,7 @@ scene game {
         comboTimer -= dt
         if (comboTimer <= 0.0) { combo = 0 }
         updateHero(dt)
+        updatePatterns(dt)
         physicsStep(dt)
         updateOrbs(dt)
         cameraFollow(entityX(heroId), entityY(heroId), 0.06)
@@ -485,10 +516,198 @@ scene results {
         drawText(340.0, 352.0, tr("Best combo x", "Mejor combo x") +
             toString(bestCombo) + "   " + tr("Best ", "Mejor ") +
             toString(bestScore), 20.0, Palette.muted, 41)
+        drawText(260.0, 392.0, nextStepsLine(), 15.0, Palette.muted, 41)
         drawText(300.0, 430.0, tr("ENTER — again    ESC — menu",
             "ENTER — otra vez    ESC — menu"), 19.0, Palette.accent, 41)
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Chapter 9 — lessons: objectives that watch you play. (Wave 7.)
+//
+// A living tutorial should know what you have actually done. Eight
+// lessons track real play — movement, collecting, combo, burst, gold
+// and frost orbs, void discipline, finishing a round — and complete
+// themselves the moment the objective happens, with a banner and an
+// event. Press H in the menu to read the lesson board; progress
+// persists in the save (v3). This is the same pattern Emberfall uses
+// for achievements and its journal, at tutorial scale.
+// ---------------------------------------------------------------------------
+
+var lessonMove = 0
+var lessonCollect = 0
+var lessonCombo = 0
+var lessonBurst = 0
+var lessonGold = 0
+var lessonFrost = 0
+var lessonVoid = 0
+var lessonRound = 0
+var lessonsDone = 0
+var distanceMoved = 0.0
+var burstsUsed = 0
+var goldOrbs = 0
+var frostOrbs = 0
+var voidOrbs = 0
+var roundsFinished = 0
+
+fun lessonCount(): Int = 8
+
+fun lessonTitle(index: Int): String = when (index) {
+    1 -> tr("First Steps", "Primeros pasos")
+    2 -> tr("Orb Collector", "Coleccionista de orbes")
+    3 -> tr("Combo Keeper", "Guardian del combo")
+    4 -> tr("Burst Artist", "Artista de la explosion")
+    5 -> tr("Gold Rush", "Fiebre del oro")
+    6 -> tr("Frost Time", "Tiempo de escarcha")
+    7 -> tr("Void Discipline", "Disciplina del vacio")
+    else -> tr("Round Trip", "Ida y vuelta")
+}
+
+fun lessonGoal(index: Int): String = when (index) {
+    1 -> tr("Move 600px in a round (WASD/arrows)",
+        "Muevete 600px en una ronda (WASD/flechas)")
+    2 -> tr("Collect 10 orbs", "Junta 10 orbes")
+    3 -> tr("Reach combo x6", "Alcanza combo x6")
+    4 -> tr("Use the collect burst 3 times (SPACE)",
+        "Usa la explosion 3 veces (ESPACIO)")
+    5 -> tr("Collect 3 gold orbs", "Junta 3 orbes dorados")
+    6 -> tr("Collect 3 frost orbs (+3s each)",
+        "Junta 3 orbes de escarcha (+3s cada uno)")
+    7 -> tr("Finish a round touching at most 1 void orb",
+        "Termina una ronda tocando como maximo 1 orbe vacio")
+    else -> tr("Finish a round", "Termina una ronda")
+}
+
+fun lessonDone(index: Int): Bool = when (index) {
+    1 -> lessonMove == 1
+    2 -> lessonCollect == 1
+    3 -> lessonCombo == 1
+    4 -> lessonBurst == 1
+    5 -> lessonGold == 1
+    6 -> lessonFrost == 1
+    7 -> lessonVoid == 1
+    else -> lessonRound == 1
+}
+
+fun completeLesson(index: Int) {
+    if (lessonDone(index)) { return }
+    when (index) {
+        1 -> lessonMove = 1
+        2 -> lessonCollect = 1
+        3 -> lessonCombo = 1
+        4 -> lessonBurst = 1
+        5 -> lessonGold = 1
+        6 -> lessonFrost = 1
+        7 -> lessonVoid = 1
+        else -> lessonRound = 1
+    }
+    lessonsDone += 1
+    banner(tr("Lesson complete: ", "Leccion completa: ") + lessonTitle(index) +
+        " (" + toString(lessonsDone) + "/8)")
+    playSound("lesson", 0.9, 1.15)
+    playArpeggioLesson()
+    emitEvent("lesson", index)
+    if (lessonsDone >= lessonCount()) {
+        banner(tr("All lessons complete — you speak Rotlang now",
+            "Todas las lecciones completas — ya hablas Rotlang"))
+        emitEvent("lessons-all", lessonsDone)
+    }
+}
+
+fun playArpeggioLesson() {
+    playSound("arp-1", 0.5, 1.0)
+    playSound("arp-2", 0.5, 1.26)
+    playSound("arp-3", 0.55, 1.5)
+}
+
+// Called from the gameplay paths: movement, orb collection, burst and
+// round end. One function, so the lesson rules live in one place.
+fun trackLessonMovement(dt: Float, moving: Bool) {
+    if (!moving) { return }
+    distanceMoved += heroSpeed * dt
+    if (distanceMoved >= 600.0) { completeLesson(1) }
+}
+
+fun trackLessonOrb(kindName: String) {
+    if (orbsCollected >= 10) { completeLesson(2) }
+    if (combo >= 6) { completeLesson(3) }
+    when (kindName) {
+        "GOLD" -> {
+            goldOrbs += 1
+            if (goldOrbs >= 3) { completeLesson(5) }
+        }
+        "FROST" -> {
+            frostOrbs += 1
+            if (frostOrbs >= 3) { completeLesson(6) }
+        }
+        "VOID" -> voidOrbs += 1
+        else -> {
+            // Ember orbs feed lessons 2 and 3 above.
+        }
+    }
+}
+
+fun trackLessonBurst() {
+    burstsUsed += 1
+    if (burstsUsed >= 3) { completeLesson(4) }
+}
+
+fun trackLessonRoundEnd() {
+    roundsFinished += 1
+    completeLesson(8)
+    if (voidOrbs <= 1) { completeLesson(7) }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 10 — a lesson board scene. Scenes compose: this one pushes
+// over the menu and pops back, exactly like pause over the game.
+// ---------------------------------------------------------------------------
+
+scene lessons {
+    enter {
+        playSound("menu-open", 0.6, 1.05)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("h") || keyPressed("enter")) {
+            scenePop()
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
+        drawRect(150.0, 50.0, 660.0, 540.0, Palette.panel, 5)
+        drawText(300.0, 116.0, tr("LESSONS", "LECCIONES"), 40.0,
+            Palette.accent, 10)
+        drawText(300.0, 150.0,
+            toString(lessonsDone) + "/8 " +
+                tr("complete — they track real play",
+                    "completas — siguen tu juego real"),
+            18.0, Palette.muted, 10)
+        for (index in 1 until 9) {
+            val y = 196.0 + (index - 1) * 52.0
+            val done = lessonDone(index)
+            drawText(210.0, y, if (done) { "[x]" } else { "[ ]" }, 20.0,
+                if (done) { Palette.good } else { Palette.muted }, 10)
+            drawText(262.0, y, lessonTitle(index), 20.0,
+                if (done) { Palette.good } else { Palette.text }, 10)
+            drawText(262.0, y + 24.0, lessonGoal(index), 15.0,
+                Palette.muted, 10)
+        }
+        drawText(300.0, 620.0, tr("ESC/H — back", "ESC/H — volver"), 17.0,
+            Palette.muted, 10)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 11 — where to go next. The tutorial is a doorway, not a
+// destination: Rotfall (arena), Emberfall (co-op RPG) and Puzzle
+// Endless (2D flagship) are this same file grown up — scenes,
+// archetypes, seeded streams, save migration, all Rotlang.
+// ---------------------------------------------------------------------------
+
+fun nextStepsLine(): String =
+    tr("Next: Rotfall, Emberfall, Puzzle Endless — same Rotlang, bigger games",
+        "Sigue: Rotfall, Emberfall, Puzzle Endless — mismo Rotlang, juegos mayores")
 
 // ---------------------------------------------------------------------------
 // Chapter 7 — save data. Versioned key/value; loading an older save
@@ -496,11 +715,28 @@ scene results {
 // ---------------------------------------------------------------------------
 
 fun saveGame(): String {
-    saveSetVersion(2)
+    saveSetVersion(4)
     saveSet("bestScore", bestScore)
     saveSet("roundsPlayed", roundsPlayed)
     saveSet("language", language)
     saveSet("masterVolume", masterVolumeSetting)
+    saveSet("lessonsDone", lessonsDone)
+    saveSet("lessonMove", lessonMove)
+    saveSet("lessonCollect", lessonCollect)
+    saveSet("lessonCombo", lessonCombo)
+    saveSet("lessonBurst", lessonBurst)
+    saveSet("lessonGold", lessonGold)
+    saveSet("lessonFrost", lessonFrost)
+    saveSet("lessonVoid", lessonVoid)
+    saveSet("lessonRound", lessonRound)
+    saveSet("burstsUsed", burstsUsed)
+    saveSet("goldOrbs", goldOrbs)
+    saveSet("frostOrbs", frostOrbs)
+    saveSet("roundsFinished", roundsFinished)
+    saveSet("difficulty", difficulty)
+    saveSet("lifetimeOrbs", lifetimeOrbs)
+    saveSet("lifetimeScore", lifetimeScore)
+    saveSet("patternsSeen", patternsSeen)
     persistSet("bestScore", bestScore)
     return saveExport()
 }
@@ -508,22 +744,287 @@ fun saveGame(): String {
 fun loadGame(text: String): Bool {
     if (!saveImport(text)) { return false }
     // saveVersion() is the declared schema; detect the file's era by its keys.
-    migratedFromVersion = if (saveHas("roundsPlayed")) { 2 } else { 1 }
-    if (migratedFromVersion < 2) {
+    migratedFromVersion = if (saveHas("difficulty")) { 4 } else if (saveHas("lessonsDone")) { 3 } else if (saveHas("roundsPlayed")) { 2 } else { 1 }
+    if (migratedFromVersion < 4) {
         emitEvent("save-migrated", migratedFromVersion)
     }
     bestScore = int(saveGet("bestScore", 0))
     roundsPlayed = int(saveGet("roundsPlayed", 0))
     language = int(saveGet("language", 0))
     masterVolumeSetting = float(saveGet("masterVolume", 0.8))
+    lessonsDone = int(saveGet("lessonsDone", 0))
+    lessonMove = int(saveGet("lessonMove", 0))
+    lessonCollect = int(saveGet("lessonCollect", 0))
+    lessonCombo = int(saveGet("lessonCombo", 0))
+    lessonBurst = int(saveGet("lessonBurst", 0))
+    lessonGold = int(saveGet("lessonGold", 0))
+    lessonFrost = int(saveGet("lessonFrost", 0))
+    lessonVoid = int(saveGet("lessonVoid", 0))
+    lessonRound = int(saveGet("lessonRound", 0))
+    burstsUsed = int(saveGet("burstsUsed", 0))
+    goldOrbs = int(saveGet("goldOrbs", 0))
+    frostOrbs = int(saveGet("frostOrbs", 0))
+    roundsFinished = int(saveGet("roundsFinished", 0))
+    difficulty = int(saveGet("difficulty", 1))
+    lifetimeOrbs = int(saveGet("lifetimeOrbs", 0))
+    lifetimeScore = int(saveGet("lifetimeScore", 0))
+    patternsSeen = int(saveGet("patternsSeen", 0))
     setMasterVolume(masterVolumeSetting)
     emitEvent("loaded", bestScore)
     return true
 }
 
+
+// ---------------------------------------------------------------------------
+// Chapter 12 — difficulty as data. One `var` selects a row of tuning;
+// every system reads through small functions, so Calm/Normal/Storm are
+// three games for the price of three lines. Normal is exactly the
+// chapter-1 numbers, so existing replays keep their meaning.
+// Press D in the menu to cycle.
+// ---------------------------------------------------------------------------
+
+var difficulty = 1
+var patternsSeen = 0
+var patternTimer = 15.0
+var lifetimeOrbs = 0
+var lifetimeScore = 0
+
+fun difficultyName(): String = when (difficulty) {
+    0 -> tr("Calm", "Calma")
+    2 -> tr("Storm", "Tormenta")
+    else -> tr("Normal", "Normal")
+}
+
+fun difficultyOrbCount(): Int = when (difficulty) {
+    0 -> 6
+    2 -> 11
+    else -> orbCount
+}
+
+fun difficultyRoundSeconds(): Float = when (difficulty) {
+    0 -> 90.0
+    2 -> 60.0
+    else -> roundSeconds
+}
+
+fun difficultyVoidWeight(): Float = when (difficulty) {
+    0 -> 0.20
+    2 -> 0.42
+    else -> 0.30
+}
+
+fun difficultyScoreMultiplier(): Int = when (difficulty) {
+    0 -> 1
+    2 -> 2
+    else -> 1
+}
+
+fun cycleDifficulty() {
+    difficulty = (difficulty + 1) % 3
+    banner(tr("Difficulty: ", "Dificultad: ") + difficultyName())
+    playSound("menu-move", 0.55, 1.1)
+    emitEvent("difficulty", difficulty)
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 13 — patterns: authored spawn formations. Every 15 seconds
+// a ring, line or spiral of orbs blooms around the arena center.
+// Angles are pure math (no RNG), so a pattern is a replay-stable
+// event the player can learn, like a boss attack in the flagships.
+// ---------------------------------------------------------------------------
+
+fun patternName(index: Int): String = when (index % 4) {
+    0 -> tr("Ring", "Anillo")
+    1 -> tr("Line", "Linea")
+    2 -> tr("Spiral", "Espiral")
+    else -> tr("Heart", "Corazon")
+}
+
+// Chapter 16 — authored patterns are data: a heart as row
+// bitmasks (bit 8-col set = orb). Modding a pattern is editing
+// numbers, not code; gold/frost cells are coordinates in data too.
+fun heartRowMask(row: Int): Int = when (row) {
+    0 -> 198
+    1 -> 495
+    2 -> 511
+    3 -> 254
+    4 -> 124
+    5 -> 56
+    else -> 16
+}
+
+fun pow2(exp: Int): Int {
+    var result = 1
+    for (i in 0 until exp) { result = result * 2 }
+    return result
+}
+
+fun heartCellKind(row: Int, col: Int): Orb {
+    if ((row == 1 && col == 1) || (row == 1 && col == 7)) {
+        return Orb.GOLD
+    }
+    if (row == 4 && col == 4) { return Orb.FROST }
+    return Orb.EMBER
+}
+
+fun spawnHeartPattern(centerX: Float, centerY: Float) {
+    for (row in 0 until 7) {
+        val mask = heartRowMask(row)
+        for (col in 0 until 9) {
+            val bit = pow2(8 - col)
+            if ((mask / bit) % 2 == 0) { continue }
+            spawnPatternOrb(heartCellKind(row, col),
+                centerX + (col - 4) * 52.0,
+                centerY + (row - 3) * 44.0)
+        }
+    }
+}
+
+fun spawnPatternOrb(kind: Orb, x: Float, y: Float) {
+    val cx = clamp(x, 60.0, worldWidth - 60.0)
+    val cy = clamp(y, 100.0, worldHeight - 60.0)
+    orb(kind, Vec2(cx, cy)) {
+        setEntityData(this, "pattern", 1)
+    }
+}
+
+fun spawnPattern(index: Int) {
+    patternsSeen += 1
+    val centerX = worldWidth / 2.0
+    val centerY = worldHeight / 2.0
+    banner(tr("Pattern: ", "Patron: ") + patternName(index))
+    playSound("pattern", 0.85, 1.12)
+    emitEvent("pattern", patternsSeen)
+    when (index % 4) {
+        0 -> {
+            for (i in 0 until 8) {
+                val angle = i * 6.28318 / 8.0
+                val kind = if (i % 4 == 0) { Orb.GOLD } else { Orb.EMBER }
+                spawnPatternOrb(kind,
+                    centerX + cos(angle) * 190.0,
+                    centerY + sin(angle) * 150.0)
+            }
+        }
+        1 -> {
+            for (i in 0 until 7) {
+                val kind = if (i == 3) { Orb.FROST } else { Orb.EMBER }
+                spawnPatternOrb(kind, 180.0 + i * 100.0, 180.0)
+            }
+        }
+        2 -> {
+            for (i in 0 until 9) {
+                val angle = i * 0.7
+                val radius = 40.0 + i * 22.0
+                val kind = if (i == 8) { Orb.GOLD } else { Orb.FROST }
+                spawnPatternOrb(kind,
+                    centerX + cos(angle) * radius,
+                    centerY + sin(angle) * radius * 0.75)
+            }
+        }
+        else -> spawnHeartPattern(centerX, centerY)
+    }
+}
+
+fun updatePatterns(dt: Float) {
+    patternTimer -= dt
+    if (patternTimer <= 0.0) {
+        patternTimer = 15.0
+        spawnPattern(patternsSeen)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 14 — profile: lifetime stats and a grade, as a scene.
+// Meta-progression is just more `var`s plus a draw list; the grade
+// function is pure, so tests assert it without playing a round.
+// Press G in the menu.
+// ---------------------------------------------------------------------------
+
+fun profileGrade(): String = when {
+    lessonsDone >= 8 && bestScore >= 800 -> "S"
+    lessonsDone >= 6 && bestScore >= 500 -> "A"
+    lessonsDone >= 4 && bestScore >= 300 -> "B"
+    lessonsDone >= 2 -> "C"
+    else -> "D"
+}
+
+fun profileLine(index: Int): String = when (index) {
+    0 -> tr("Rounds played ", "Rondas jugadas ") + toString(roundsPlayed)
+    1 -> tr("Rounds finished ", "Rondas terminadas ") +
+        toString(roundsFinished)
+    2 -> tr("Lifetime orbs ", "Orbes totales ") + toString(lifetimeOrbs)
+    3 -> tr("Lifetime score ", "Puntaje total ") + toString(lifetimeScore)
+    4 -> tr("Best score ", "Mejor puntaje ") + toString(bestScore)
+    5 -> tr("Lessons ", "Lecciones ") + toString(lessonsDone) + "/8"
+    6 -> tr("Difficulty ", "Dificultad ") + difficultyName()
+    else -> tr("Grade ", "Grado ") + profileGrade()
+}
+
+scene profile {
+    tick {
+        if (keyPressed("escape") || keyPressed("g") ||
+            keyPressed("enter")) {
+            scenePop()
+            playSound("resume", 0.6, 1.1)
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
+        drawRect(280.0, 90.0, 400.0, 460.0, Palette.panel, 20)
+        drawText(400.0, 160.0, tr("PROFILE", "PERFIL"), 38.0,
+            Palette.accent, 21)
+        for (index in 0 until 8) {
+            drawText(340.0, 220.0 + index * 38.0, profileLine(index),
+                20.0, Palette.text, 21)
+        }
+        drawText(380.0, 530.0, tr("ESC — back", "ESC — volver"),
+            16.0, Palette.muted, 21)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 15 — save slots. Three profiles live in persist storage;
+// the active slot's best score and lessons load on boot and save at
+// round end. Slots are just namespaced keys — the same persist API
+// the best score already used, taught as a system. Press 1/2/3 in
+// the menu to switch (the banner confirms whose profile is live).
+// ---------------------------------------------------------------------------
+
+var activeSlot = 1
+
+fun slotKey(name: String): String =
+    "slot" + toString(activeSlot) + "." + name
+
+fun saveSlot() {
+    persistSet(slotKey("bestScore"), bestScore)
+    persistSet(slotKey("lessonsDone"), lessonsDone)
+    persistSet(slotKey("lifetimeOrbs"), lifetimeOrbs)
+    persistSet(slotKey("lifetimeScore"), lifetimeScore)
+    persistSet("activeSlot", activeSlot)
+    emitEvent("slot-saved", activeSlot)
+}
+
+fun loadSlot(slot: Int) {
+    activeSlot = int(clamp(slot * 1.0, 1.0, 3.0))
+    bestScore = int(persistGet(slotKey("bestScore"), 0))
+    lessonsDone = int(persistGet(slotKey("lessonsDone"), 0))
+    lifetimeOrbs = int(persistGet(slotKey("lifetimeOrbs"), 0))
+    lifetimeScore = int(persistGet(slotKey("lifetimeScore"), 0))
+    banner(tr("Profile slot ", "Perfil ") + toString(activeSlot) +
+        tr(" — best ", " — mejor ") + toString(bestScore))
+    playSound("menu-confirm", 0.7, 1.05)
+    emitEvent("slot-loaded", activeSlot)
+}
+
+fun switchSlot(slot: Int) {
+    saveSlot()
+    loadSlot(slot)
+}
+
 // Entry points the Kotlin shell calls. Everything else is script-internal.
 fun boot() {
-    saveSetVersion(2)
+    saveSetVersion(4)
+    activeSlot = int(persistGet("activeSlot", 1))
     sceneGo("menu")
     sceneEnter("menu")
 }
@@ -539,5 +1040,10 @@ fun summary(): String {
         " orbs=" + toString(orbsCollected) +
         " combo=" + toString(combo) +
         " time=" + toString(int(timeLeft)) +
-        " best=" + toString(bestScore)
+        " best=" + toString(bestScore) +
+        " lessons=" + toString(lessonsDone) + "/8" +
+        " difficulty=" + toString(difficulty) +
+        " grade=" + profileGrade() +
+        " slot=" + toString(activeSlot) +
+        " patterns=" + toString(patternsSeen)
 }
