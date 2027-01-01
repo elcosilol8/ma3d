@@ -744,6 +744,21 @@ public class TowerDefenseGame(
             }
         }
 
+        moveEnemies(dt)
+
+        towersFire(dt)
+
+        moveProjectiles(dt)
+
+        // Wave completion bonus.
+        if (waveActive && spawnQueue == 0 && enemies.isEmpty()) {
+            waveActive = false
+            gold += 30 + wave * 5
+            score += wave * 100
+        }
+    }
+
+    private fun moveEnemies(dt: Float) {
         // Enemy movement along waypoints.
         val iterator = enemies.iterator()
         while (iterator.hasNext()) {
@@ -778,7 +793,9 @@ public class TowerDefenseGame(
                 enemy.distanceTravelled += stepDistance
             }
         }
+    }
 
+    private fun towersFire(dt: Float) {
         // Towers acquire targets (first = furthest travelled in range) and fire.
         for (tower in towers) {
             tower.cooldownSeconds -= dt
@@ -805,7 +822,9 @@ public class TowerDefenseGame(
                 tower.cooldownSeconds = tower.kind.fireIntervalSeconds
             }
         }
+    }
 
+    private fun moveProjectiles(dt: Float) {
         // Projectiles home and impact.
         val projectileIterator = projectiles.iterator()
         while (projectileIterator.hasNext()) {
@@ -826,13 +845,6 @@ public class TowerDefenseGame(
                 projectile.x += dx / distance * stepDistance
                 projectile.y += dy / distance * stepDistance
             }
-        }
-
-        // Wave completion bonus.
-        if (waveActive && spawnQueue == 0 && enemies.isEmpty()) {
-            waveActive = false
-            gold += 30 + wave * 5
-            score += wave * 100
         }
     }
 

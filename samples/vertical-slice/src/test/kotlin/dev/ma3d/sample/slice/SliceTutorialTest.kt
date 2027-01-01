@@ -101,7 +101,7 @@ public class SliceTutorialTest {
         assertTrue(game.setGlobal("hudScore", RotValue.IntValue(987L)))
         assertTrue(game.setGlobal("questsCompleted", RotValue.IntValue(2L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":2"), save)
+        assertTrue(save.contains("\"version\":3"), save)
         val restored = SliceTutorial(seed = 6L)
         assertTrue(restored.loadGame(save))
         assertEquals(987L, restored.score())

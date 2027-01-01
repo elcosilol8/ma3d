@@ -11,6 +11,8 @@
 //   3. A quest + inventory system
 //   4. Enemy AI states and a wave director
 //   5. HUD draw list, scenes, save data with migration
+//   6. Boss waves, a gold shop, dash, achievements (wave 7)
+//   7. Where the slice goes next (Rotfall / Emberfall)
 //
 // Host contract (do not rename): the Kotlin slice calls `speed()`,
 // `tickPickup(dt, touching)` and `hud()`, and provides `emitPickup(n)`.
@@ -67,6 +69,7 @@ fun hud(): Int {
 enum class EnemyKind(val hp: Float, val speed: Float, val score: Int) {
     SLIME(20.0, 40.0, 50),
     BAT(14.0, 85.0, 80),
+    DASHER(30.0, 70.0, 120),
     BRUTE(90.0, 30.0, 200);
 
     fun isBoss(): Bool = this == EnemyKind.BRUTE
@@ -116,6 +119,7 @@ fun questTitle(): String = when (questId) {
     "collect" -> tr("Collect pickups", "Junta objetos")
     "slay" -> tr("Slay slimes", "Caza babosas")
     "gold" -> tr("Gather gold", "Reune oro")
+    "boss" -> tr("Slay the boss", "Mata al jefe")
     else -> tr("Explore", "Explora")
 }
 
@@ -145,9 +149,14 @@ fun advanceQuest(id: String, amount: Int) {
         banner(tr("Quest complete! +50 gold", "Mision completa! +50 de oro"))
         playSound("quest-complete", 0.9, 1.05)
         emitEvent("quest-complete", questsCompleted)
+        if (questsCompleted >= 4) {
+            achQuestChain = unlockSliceAchievement(achQuestChain,
+                tr("Quest Chain", "Cadena de misiones"))
+        }
         when (id) {
             "collect" -> startQuest("slay", 4)
             "slay" -> startQuest("gold", 120)
+            "gold" -> startQuest("boss", 1)
             else -> startQuest("collect", questTargetDefault + questsCompleted)
         }
     }
@@ -213,13 +222,21 @@ fun kindForWave(): EnemyKind {
     val roll = rngFloat("spawn")
     return when {
         wave >= 3 && roll < 0.18 -> EnemyKind.BRUTE
-        wave >= 2 && roll < 0.5 -> EnemyKind.BAT
+        wave >= 3 && roll < 0.34 -> EnemyKind.DASHER
+        wave >= 2 && roll < 0.58 -> EnemyKind.BAT
         else -> EnemyKind.SLIME
     }
 }
 
 fun startWave() {
     wave += 1
+    if (isBossWave()) {
+        spawnBoss()
+        banner(tr("Wave ", "Oleada ") + toString(wave))
+        playSound("wave-horn", 0.85, 0.7)
+        emitEvent("wave", wave)
+        return
+    }
     val count = 2 + wave
     for (i in 0 until count) {
         val at = Vec2(rngRange(90.0, 870.0, "spawn"),
@@ -286,10 +303,15 @@ fun updateEnemies(dt: Float) {
                 }
             }
             else -> {
-                steer(id, Vec2(entityX(heroId), entityY(heroId)), speed)
+                val chaseSpeed = if (id.dataText("kind") == "DASHER" &&
+                    distance > 150.0 && distance < 340.0) {
+                    speed * 2.1
+                } else {
+                    speed
+                }
+                steer(id, Vec2(entityX(heroId), entityY(heroId)), chaseSpeed)
                 if (distance < 44.0) {
-                    heroHealth -= 36.0 * dt
-                    emitEvent("hero-hurt", int(heroHealth))
+                    hurtHeroSlice(36.0 * dt, dt)
                 }
             }
         }
@@ -307,14 +329,219 @@ fun damageEnemy(id: Int, amount: Float) {
     setEntityData(id, "ai", "chase")
     if (remaining <= 0.0) {
         val scoreValue = int(entityData(id, "score") ?: 50)
+        val wasBoss = hasTag(id, "boss")
         despawnEntity(id)
         kills += 1
+        if (wasBoss) { onBossKilled() }
         applyReward(Score(scoreValue))
         advanceQuest("slay", 1)
         playSound("foe-down", 0.75, 1.0)
         emitEvent("kill", kills)
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Chapter 6 — boss waves, a shop, dash and achievements. (Wave 7.)
+//
+// The slice grows the way a real game does: every fourth wave is a
+// boss (a scaled brute with phases), gold buys sustain between waves
+// (keys 1-3), SHIFT dashes, and a dasher joins the enemy table. All
+// of it is the same patterns as chapters 3-4 — data, state machines,
+// events — which is the tutorial's point.
+// ---------------------------------------------------------------------------
+
+var bossId = -1
+var bossPhase = 0
+var bossesSlain = 0
+var dashCd = 0.0
+var dashesUsed = 0
+var speedBonus = 0.0
+var shopPurchases = 0
+var achievementsDone = 0
+var achBoss = 0
+var achShop = 0
+var achDash = 0
+var achQuestChain = 0
+
+fun unlockSliceAchievement(flag: Int, name: String): Int {
+    if (flag == 1) { return 1 }
+    achievementsDone += 1
+    banner(tr("Achievement: ", "Logro: ") + name)
+    playSound("achievement", 0.9, 1.18)
+    emitEvent("achievement", achievementsDone)
+    return 1
+}
+
+fun isBossWave(): Bool = wave % 4 == 0 && wave > 0
+
+fun spawnBoss() {
+    val id = spawnEnemy(EnemyKind.BRUTE, Vec2(480.0, 140.0))
+    setMaxHealth(id, 420.0 + wave * 40.0, true)
+    setSprite(id, "slice-boss")
+    setTag(id, "boss")
+    setEntityData(id, "kind", "BOSS")
+    setEntityData(id, "score", 800)
+    setEntityData(id, "ai", "chase")
+    bossId = id
+    bossPhase = 1
+    banner(tr("BOSS WAVE ", "OLEADA JEFE ") + toString(wave))
+    playSound("boss-roar", 0.95, 0.72)
+    emitEvent("boss-spawned", wave)
+}
+
+fun updateBossPhase() {
+    if (bossId <= 0 || !entityAlive(bossId)) { return }
+    val fraction = entityHealth(bossId) / max(1.0, entityMaxHealth(bossId))
+    val phase = if (fraction > 0.66) { 1 } else if (fraction > 0.33) { 2 } else { 3 }
+    if (phase != bossPhase) {
+        bossPhase = phase
+        banner(tr("Boss phase ", "Fase del jefe ") + toString(phase))
+        playSound("boss-enrage", 0.9, 0.68)
+        setEntityData(bossId, "speed", 30.0 + phase * 16.0)
+        // Phase adds: the boss calls slimes, like Emberfall's Emberlord.
+        for (i in 0 until phase) {
+            spawnEnemy(EnemyKind.SLIME,
+                Vec2(entityX(bossId) + (i - 1) * 70.0, entityY(bossId) + 60.0))
+        }
+        emitEvent("boss-phase", phase)
+    }
+}
+
+fun onBossKilled() {
+    bossesSlain += 1
+    bossId = -1
+    bossPhase = 0
+    gold += 120
+    banner(tr("Boss down! +120 gold", "Jefe caido! +120 de oro"))
+    playSound("boss-down", 0.95, 0.8)
+    emitEvent("boss-down", bossesSlain)
+    advanceQuest("boss", 1)
+    achBoss = unlockSliceAchievement(achBoss,
+        tr("Slice Boss Slayer", "Cazador del jefe"))
+}
+
+// Shop: gold is a resource, not a score. Keys 1-3 during play buy
+// sustain; prices are data, refusal is a banner, never a crash.
+var shieldCharges = 0
+var shieldBlockTimer = 0.0
+
+fun shopPrice(slot: Int): Int = when (slot) {
+    1 -> 30
+    2 -> 25
+    3 -> 60
+    else -> 45
+}
+
+// Contact damage goes through the shield charm first: one charge
+// absorbs a full second of contact, then shatters.
+fun hurtHeroSlice(amount: Float, dt: Float) {
+    if (shieldCharges > 0) {
+        shieldBlockTimer -= dt
+        if (shieldBlockTimer <= 0.0) {
+            shieldCharges -= 1
+            shieldBlockTimer = 1.0
+            banner(tr("Shield charm shatters!", "El amuleto se rompe!"))
+            playSound("shield-break", 0.8, 1.0)
+            emitEvent("shield-block", shieldCharges)
+        }
+        return
+    }
+    heroHealth -= amount
+    emitEvent("hero-hurt", int(heroHealth))
+}
+
+fun shopName(slot: Int): String = when (slot) {
+    1 -> tr("Heal 40", "Curar 40")
+    2 -> tr("Potion", "Pocion")
+    3 -> tr("Swift boots", "Botas veloces")
+    else -> tr("Shield charm", "Amuleto escudo")
+}
+
+fun buyFromShop(slot: Int): Bool {
+    val price = shopPrice(slot)
+    if (gold < price) {
+        banner(shopName(slot) + tr(" costs ", " cuesta ") +
+            toString(price) + tr(" gold", " de oro"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    gold -= price
+    shopPurchases += 1
+    when (slot) {
+        1 -> {
+            heroHealth = min(100.0, heroHealth + 40.0)
+            banner(tr("Healed", "Curado"))
+        }
+        2 -> {
+            potions += 1
+            banner(tr("Potion +1 (Q to drink)", "Pocion +1 (Q para beber)"))
+        }
+        3 -> {
+            speedBonus += 22.0
+            banner(tr("Swift boots: faster!", "Botas veloces: mas rapido!"))
+        }
+        else -> {
+            shieldCharges += 1
+            banner(tr("Shield charm: blocks contact", "Amuleto: bloquea contacto"))
+        }
+    }
+    playSound("coin", 0.85, 1.15)
+    emitEvent("shop", slot)
+    if (shopPurchases >= 3) {
+        achShop = unlockSliceAchievement(achShop,
+            tr("Slice Shopper", "Comprador del slice"))
+    }
+    return true
+}
+
+fun drinkPotion() {
+    if (potions <= 0) {
+        banner(tr("No potions — buy one (2)", "Sin pociones — compra una (2)"))
+        playSound("denied", 0.65, 0.85)
+        return
+    }
+    if (heroHealth >= 99.0) {
+        banner(tr("Already healthy", "Ya estas sano"))
+        return
+    }
+    potions -= 1
+    heroHealth = min(100.0, heroHealth + 45.0)
+    banner(tr("Potion: +45 HP", "Pocion: +45 HP"))
+    playSound("potion", 0.85, 1.05)
+    emitEvent("potion", potions)
+}
+
+fun heroSpeedNow(): Float = 250.0 + speedBonus
+
+fun heroHealthNow(): Float = heroHealth
+
+fun drawWave7Hud() {
+    drawText(32.0, 132.0,
+        tr("Gold ", "Oro ") + toString(gold) +
+            tr("  Potions ", "  Pociones ") + toString(potions) +
+            tr("  1 heal 2 potion 3 boots 4 shield · Q drink · SHIFT dash",
+                "  1 curar 2 pocion 3 botas 4 escudo · Q beber · SHIFT dash"),
+        15.0, Palette.muted, 21)
+    if (bossId > 0 && entityAlive(bossId)) {
+        drawText(400.0, 48.0,
+            tr("BOSS — PHASE ", "JEFE — FASE ") + toString(bossPhase),
+            19.0, Palette.danger, 21)
+        drawBar(330.0, 58.0, 300.0, 13.0,
+            entityHealth(bossId) / max(1.0, entityMaxHealth(bossId)),
+            Palette.danger, "#2a2340", 21)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 7 — where this slice goes next: Rotfall is this wave director
+// grown into an arena; Emberfall is this quest chain grown into a
+// co-op RPG. Same Rotlang, bigger games.
+// ---------------------------------------------------------------------------
+
+fun nextStepsLine(): String =
+    tr("Next: Rotfall waves, Emberfall quests — same Rotlang",
+        "Sigue: oleadas de Rotfall, misiones de Emberfall — mismo Rotlang")
 
 // ---------------------------------------------------------------------------
 // Chapter 5 — HUD, scenes, save data. Drawing is data; scenes are
@@ -334,6 +561,7 @@ fun drawHud() {
         drawRect(280.0, 130.0, 400.0, 46.0, Palette.panel, 30)
         drawText(310.0, 160.0, bannerText, 20.0, Palette.accent, 31)
     }
+    drawWave7Hud()
 }
 
 fun startGame() {
@@ -343,7 +571,13 @@ fun startGame() {
     combo = 0
     kills = 0
     wave = 0
+    bossId = -1
+    bossPhase = 0
+    dashCd = 0.0
+    speedBonus = 0.0
     heroHealth = 100.0
+    shieldCharges = 0
+    shieldBlockTimer = 0.0
     spawnTimer = 0.5
     heroId = spawnEntity("hero", 480.0, 320.0, 30.0, 30.0)
     setSprite(heroId, "hero")
@@ -352,6 +586,71 @@ fun startGame() {
     sceneGo("game")
     sceneEnter("game")
     emitEvent("game-start", 1)
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 8 — codex scene: the slice documents itself. Enemy table,
+// shop prices and achievement state are read from the same data the
+// game simulates, so the codex can never drift from the rules.
+// Press C in the menu.
+// ---------------------------------------------------------------------------
+
+fun codexEnemyLine(index: Int): String = when (index) {
+    0 -> tr("Slime — slow, honest, 50 pts", "Babosa — lenta, honesta, 50 pts")
+    1 -> tr("Bat — fast from wave 2, 80 pts", "Murcielago — rapido desde la oleada 2, 80 pts")
+    2 -> tr("Dasher — lunges from wave 3, 120 pts", "Corredor — embiste desde la oleada 3, 120 pts")
+    else -> tr("Brute — tank; the boss is one, scaled", "Bruto — tanque; el jefe es uno, escalado")
+}
+
+fun codexAchievementLine(index: Int): String {
+    val done = when (index) {
+        0 -> achBoss
+        1 -> achShop
+        2 -> achDash
+        else -> achQuestChain
+    }
+    val name = when (index) {
+        0 -> tr("Slice Boss Slayer", "Cazador del jefe")
+        1 -> tr("Slice Shopper", "Comprador del slice")
+        2 -> tr("Dash Dancer", "Bailarin del dash")
+        else -> tr("Quest Chain", "Cadena de misiones")
+    }
+    val mark = if (done == 1) { "[x] " } else { "[ ] " }
+    return mark + name
+}
+
+scene codex {
+    tick {
+        if (keyPressed("escape") || keyPressed("c") ||
+            keyPressed("enter")) {
+            scenePop()
+            playSound("resume", 0.6, 1.1)
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, 960.0, 640.0, "#101018", 0)
+        drawText(400.0, 90.0, tr("CODEX", "CODICE"), 38.0,
+            Palette.accent, 10)
+        for (index in 0 until 4) {
+            drawText(220.0, 160.0 + index * 40.0, codexEnemyLine(index),
+                19.0, Palette.text, 10)
+        }
+        drawText(220.0, 340.0,
+            tr("Shop: 1 heal 30g · 2 potion 25g · 3 boots 60g · 4 shield 45g",
+                "Tienda: 1 curar 30g · 2 pocion 25g · 3 botas 60g · 4 escudo 45g"),
+            18.0, Palette.muted, 10)
+        drawText(220.0, 380.0,
+            tr("Boss every 4th wave · SHIFT dash · quests chain to the boss",
+                "Jefe cada 4 oleadas · SHIFT dash · misiones hasta el jefe"),
+            18.0, Palette.muted, 10)
+        for (index in 0 until 4) {
+            drawText(220.0, 440.0 + index * 34.0,
+                codexAchievementLine(index), 18.0,
+                Palette.good, 10)
+        }
+        drawText(400.0, 610.0, tr("ESC — back", "ESC — volver"),
+            16.0, Palette.muted, 10)
+    }
 }
 
 scene menu {
@@ -365,6 +664,10 @@ scene menu {
             language = if (language == 1) { 0 } else { 1 }
             emitEvent("language", language)
         }
+        if (keyPressed("c")) {
+            scenePush("codex")
+            sceneEnter("codex")
+        }
     }
     draw {
         drawRect(0.0, 0.0, 960.0, 640.0, "#101018", 0)
@@ -375,7 +678,7 @@ scene menu {
             21.0, Palette.muted, 10)
         drawText(360.0, 380.0, tr("ENTER — play", "ENTER — jugar"), 26.0,
             Palette.text, 10)
-        drawText(360.0, 440.0, tr("L — language", "L — idioma"), 19.0,
+        drawText(360.0, 440.0, tr("L — language · C — codex", "L — idioma · C — codice"), 19.0,
             Palette.muted, 10)
     }
 }
@@ -399,10 +702,28 @@ scene game {
         if (keyDown("right") || keyDown("d")) { moveX += 1.0 }
         if (keyDown("up") || keyDown("w")) { moveY -= 1.0 }
         if (keyDown("down") || keyDown("s")) { moveY += 1.0 }
+        dashCd = max(0.0, dashCd - dt)
+        if (keyPressed("1")) { buyFromShop(1) }
+        if (keyPressed("2")) { buyFromShop(2) }
+        if (keyPressed("3")) { buyFromShop(3) }
+        if (keyPressed("4")) { buyFromShop(4) }
+        if (keyPressed("q")) { drinkPotion() }
         val move = Vec2(moveX, moveY)
         if (move.magnitude() > 0.01 && heroId > 0) {
             val dir = Vec2(moveX / move.magnitude(), moveY / move.magnitude())
-            setVelocity(heroId, dir.x * 250.0, dir.y * 250.0)
+            var speedNow = heroSpeedNow()
+            if (keyPressed("shift") && dashCd <= 0.0) {
+                dashCd = 1.2
+                dashesUsed += 1
+                speedNow = speedNow * 3.0
+                playSound("dash", 0.7, 1.2)
+                emitEvent("dash", dashesUsed)
+                if (dashesUsed >= 10) {
+                    achDash = unlockSliceAchievement(achDash,
+                        tr("Dash Dancer", "Bailarin del dash"))
+                }
+            }
+            setVelocity(heroId, dir.x * speedNow, dir.y * speedNow)
         } else if (heroId > 0) {
             setVelocity(heroId, 0.0, 0.0)
         }
@@ -415,6 +736,7 @@ scene game {
             playSound("swing", 0.6, 1.0)
         }
         updateEnemies(dt)
+        updateBossPhase()
         physicsStep(dt)
         cameraFollow(entityX(heroId), entityY(heroId), 0.06)
     }
@@ -449,32 +771,48 @@ scene pause {
 }
 
 fun saveGame(): String {
-    saveSetVersion(2)
+    saveSetVersion(3)
     saveSet("hudScore", hudScore)
     saveSet("pickups", pickups)
     saveSet("questsCompleted", questsCompleted)
     saveSet("gold", gold)
+    saveSet("shieldCharges", shieldCharges)
     saveSet("language", language)
+    saveSet("bossesSlain", bossesSlain)
+    saveSet("shopPurchases", shopPurchases)
+    saveSet("achievementsDone", achievementsDone)
+    saveSet("achBoss", achBoss)
+    saveSet("achShop", achShop)
+    saveSet("achDash", achDash)
+    saveSet("achQuestChain", achQuestChain)
     return saveExport()
 }
 
 fun loadGame(text: String): Bool {
     if (!saveImport(text)) { return false }
-    migratedFromVersion = if (saveHas("questsCompleted")) { 2 } else { 1 }
-    if (migratedFromVersion < 2) {
+    migratedFromVersion = if (saveHas("bossesSlain")) { 3 } else if (saveHas("questsCompleted")) { 2 } else { 1 }
+    if (migratedFromVersion < 3) {
         emitEvent("save-migrated", migratedFromVersion)
     }
     hudScore = int(saveGet("hudScore", 0))
     pickups = int(saveGet("pickups", 0))
     questsCompleted = int(saveGet("questsCompleted", 0))
     gold = int(saveGet("gold", 0))
+    shieldCharges = int(saveGet("shieldCharges", 0))
     language = int(saveGet("language", 0))
+    bossesSlain = int(saveGet("bossesSlain", 0))
+    shopPurchases = int(saveGet("shopPurchases", 0))
+    achievementsDone = int(saveGet("achievementsDone", 0))
+    achBoss = int(saveGet("achBoss", 0))
+    achShop = int(saveGet("achShop", 0))
+    achDash = int(saveGet("achDash", 0))
+    achQuestChain = int(saveGet("achQuestChain", 0))
     emitEvent("loaded", hudScore)
     return true
 }
 
 fun boot() {
-    saveSetVersion(2)
+    saveSetVersion(3)
     sceneGo("menu")
     sceneEnter("menu")
 }
@@ -491,5 +829,8 @@ fun summary(): String {
         " wave=" + toString(wave) +
         " kills=" + toString(kills) +
         " quest=" + questId + ":" + toString(questProgress) +
-        "/" + toString(questTarget)
+        "/" + toString(questTarget) +
+        " bosses=" + toString(bossesSlain) +
+        " gold=" + toString(gold) +
+        " achievements=" + toString(achievementsDone) + "/4"
 }

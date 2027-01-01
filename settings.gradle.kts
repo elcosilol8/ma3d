@@ -53,6 +53,7 @@ include(
     "editor-gui",
     "samples:arena-game",
     "samples:puzzle-game",
+    "native-core",
 )
 
 // KMP Android gate: AGP must be applied to kmp-core BEFORE its build
