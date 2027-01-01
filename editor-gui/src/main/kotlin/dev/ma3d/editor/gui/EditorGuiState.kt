@@ -86,6 +86,9 @@ public class EditorGuiState(
     /** Console command history (up/down navigation). */
     public val consoleHistory: ConsoleHistory = ConsoleHistory()
 
+    /** Visual-node graph, history, live profiler and deep-inspector state. */
+    public val visualScript: VisualScriptGuiState = VisualScriptGuiState()
+
     /** Console command registry (help/completion stay in sync with dispatch). */
     public val consoleCommands: ConsoleCommandRegistry = buildConsoleRegistry()
 
