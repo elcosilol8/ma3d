@@ -21,7 +21,9 @@ and terminals get exactly the same behavior.
 | `ma3d info [dir]` | Project name, entry, script/asset/test counts |
 | `ma3d lock [dir]` | Generate `ma3d.lock` pinning `ma3d.rot` dependencies |
 | `ma3d migrate [dir]` | Migrate/generate `ma3d.rot` at the current schema |
-| `ma3d rot <cmd>` | Rotlang tools: run/check/fmt/disasm/transpile/test/repl/examples/docs/pkg |
+| `ma3d export [dir\|file.rot] [--target host\|linux\|windows\|macos] [--emit-only]` | AOT export: Rotlang -> Rust -> `lib<name>.so`/`<name>.dll`/`lib<name>.dylib` + C header + report |
+| `ma3d lsp [--stdio] [--log-file <file>]` | Rotlang language server over stdio (LSP: diagnostics, completion, hover, definition, rename, formatting, ...) |
+| `ma3d rot <cmd>` | Rotlang tools: run/check/fmt/disasm/transpile/test/repl/examples/docs/pkg/export/lsp |
 | `ma3d help [command]` | Help; `ma3d <command> --help` works too |
 
 With no directory argument, the project is discovered by walking up from
@@ -37,6 +39,19 @@ targets that single script instead of a project.
   `ok` and command-specific fields (diagnostics carry stable codes:
   `E1xx` layout, `E2xx` descriptor, `E3xx` scripts, `E4xx` package,
   `Wxxx` warnings). Studio and CI parse this; humans get prose.
+- **AOT export** (`ma3d export`, ADR-0013/0042) generates a Rust crate
+  from the entry script and compiles it with the external `rustc`
+  (never bundled). Missing rustc is diagnostic `E602` with install
+  guidance and the crate still written; `--emit-only` generates
+  without compiling. Cross targets need `rustup target add <triple>`.
+- **LSP** (`ma3d lsp`) speaks the Language Server Protocol on
+  stdin/stdout for any editor: incremental sync, published
+  diagnostics, completion/hover/definition/references/rename/
+  formatting/symbols/semantic tokens/inlay hints. Logs go to stderr
+  or `--log-file`, never stdout. Positions are UTF-16.
+- **Zero telemetry** (ADR-0027): no command phones home; diagnostics
+  (`doctor`, check codes, LSP log, export report) are local files the
+  user may choose to share.
 - **Determinism**: cooks and builds sort by project-relative path and
   embed no timestamps — same input tree, byte-identical manifest and
   package, same content hash, on every OS. Packages are read back and
