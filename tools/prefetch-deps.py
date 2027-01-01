@@ -21,6 +21,7 @@ from pathlib import Path
 REPOS = [
     "https://repo.maven.apache.org/maven2",
     "https://plugins.gradle.org/m2",
+    "https://dl.google.com/dl/android/maven2",
 ]
 
 ROOTS = [
@@ -42,6 +43,11 @@ ROOTS = [
     ("org.jetbrains.kotlin", "kotlin-build-tools-impl", "2.2.10"),
     ("org.jetbrains.kotlin", "kotlin-daemon-embeddable", "2.2.10"),
     ("org.jetbrains.kotlin", "kotlin-scripting-compiler-embeddable", "2.2.10"),
+    # Android Gradle Plugin (kmp-core androidTarget gate; plugin marker
+    # is resolved even with apply false, AGP itself only when applied).
+    ("com.android.library", "com.android.library.gradle.plugin", "8.5.2"),
+    ("com.android.tools.build", "gradle", "8.5.2"),
+    ("org.bouncycastle", "bcutil-jdk18on", "1.77"),
 ]
 
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}
