@@ -43,6 +43,20 @@
 //             (Linux runner; konan cache; after the root fix above)
 //   ./gradlew :kmp-core:compileKotlinJs :kmp-core:compileKotlinWasmJs
 //             (fast compile-only gate)
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        // Conditional AGP classpath: only resolved when the Android
+        // target gate is on (CI android job), never offline.
+        if (gradle.startParameter.projectProperties["ma3d.kmp.androidTargets"] == "true") {
+            classpath("com.android.tools.build:gradle:8.5.2")
+        }
+    }
+}
+
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
 }
@@ -63,6 +77,69 @@ val nativeTargets: Boolean =
         .map { it.toBoolean() }
         .getOrElse(false)
 
+// Android target gate (wave 6, enabled by the integrator): androidMain
+// actuals and androidUnitTest/androidInstrumentedTest are complete.
+// AGP is applied ONLY when -Pma3d.kmp.androidTargets=true, via a
+// conditional buildscript classpath, so the offline/no-SDK build never
+// resolves AGP and stays byte-for-byte the JVM build. The CI android
+// job opts in (SDK present) and runs compile + unit + instrumented
+// tests. AGP version is pinned in the version catalog (agp = 8.5.2,
+// same as android-app); the coordinate is repeated here because a
+// buildscript block cannot read the catalog.
+val androidTargets: Boolean =
+    providers
+        .gradleProperty("ma3d.kmp.androidTargets")
+        .map { it.toBoolean() }
+        .getOrElse(false)
+
+if (androidTargets) {
+    val sdkDir: String? =
+        providers.environmentVariable("ANDROID_HOME").orNull
+            ?: providers.environmentVariable("ANDROID_SDK_ROOT").orNull
+    check(sdkDir != null) {
+        "ma3d.kmp.androidTargets=true needs ANDROID_HOME (or ANDROID_SDK_ROOT) pointing at an Android SDK"
+    }
+    apply(plugin = "com.android.library")
+    // Configure the android extension reflectively: its type is only on
+    // the classpath when the gate is on, so the script cannot reference
+    // it statically without breaking the offline build.
+    val androidExt = extensions.getByName("android")
+
+    fun call(
+        target: Any,
+        method: String,
+        vararg args: Any,
+    ) {
+        target.javaClass.methods
+            .first { it.name == method && it.parameterCount == args.size }
+            .invoke(target, *args)
+    }
+
+    fun setProp(
+        target: Any,
+        property: String,
+        value: Any,
+    ) {
+        val setter = "set" + property.replaceFirstChar { it.uppercase() }
+        target.javaClass.methods
+            .first { it.name == setter && it.parameterCount == 1 }
+            .invoke(target, value)
+    }
+    setProp(androidExt, "namespace", "dev.ma3d.kmp")
+    call(androidExt, "compileSdk", 34)
+    val defaultConfig =
+        androidExt.javaClass.methods
+            .first { it.name == "getDefaultConfig" }
+            .invoke(androidExt)
+    call(defaultConfig, "minSdk", 24)
+    val compileOptions =
+        androidExt.javaClass.methods
+            .first { it.name == "getCompileOptions" }
+            .invoke(androidExt)
+    setProp(compileOptions, "sourceCompatibility", JavaVersion.VERSION_17)
+    setProp(compileOptions, "targetCompatibility", JavaVersion.VERSION_17)
+}
+
 kotlin {
     explicitApi()
     jvmToolchain(21)
@@ -77,6 +154,19 @@ kotlin {
                 }
                 maxHeapSize = "768m"
                 systemProperty("java.net.preferIPv4Stack", "true")
+            }
+        }
+    }
+
+    if (androidTargets) {
+        androidTarget {
+            publishLibraryVariants("release")
+            compilations.configureEach {
+                compileTaskProvider.configure {
+                    compilerOptions {
+                        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+                    }
+                }
             }
         }
     }
