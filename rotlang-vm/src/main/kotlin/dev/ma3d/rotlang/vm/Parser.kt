@@ -1223,52 +1223,8 @@ public class Parser(
     private fun parseSinglePattern(): Pattern {
         val token = current()
         return when (token.kind) {
-            TokenKind.INT_LITERAL, TokenKind.FLOAT_LITERAL, TokenKind.STRING_LITERAL -> {
-                advance()
-                val value = token.literal ?: RotValue.UnitValue
-                if (value is RotValue.IntValue &&
-                    (check(TokenKind.DOT_DOT) || check(TokenKind.DOT_DOT_LT))
-                ) {
-                    val inclusive = check(TokenKind.DOT_DOT)
-                    advance()
-                    val endToken = expect(TokenKind.INT_LITERAL, "an integer range end in pattern")
-                    val end =
-                        (endToken.literal as? RotValue.IntValue)?.value
-                            ?: fail("Range pattern bounds must be integers", endToken)
-                    Pattern.Range(value.value, end, inclusive, token.span)
-                } else {
-                    Pattern.Literal(value, token.span)
-                }
-            }
-            TokenKind.MINUS -> {
-                advance()
-                val number = current()
-                if (number.kind == TokenKind.INT_LITERAL) {
-                    advance()
-                    val magnitude = (number.literal as? RotValue.IntValue)?.value ?: 0
-                    if (check(TokenKind.DOT_DOT) || check(TokenKind.DOT_DOT_LT)) {
-                        val inclusive = check(TokenKind.DOT_DOT)
-                        advance()
-                        val endNegative = match(TokenKind.MINUS)
-                        val endToken = expect(TokenKind.INT_LITERAL, "an integer range end in pattern")
-                        val endMagnitude = (endToken.literal as? RotValue.IntValue)?.value ?: 0
-                        Pattern.Range(
-                            -magnitude,
-                            if (endNegative) -endMagnitude else endMagnitude,
-                            inclusive,
-                            token.span,
-                        )
-                    } else {
-                        Pattern.Literal(RotValue.IntValue(-magnitude), token.span)
-                    }
-                } else if (number.kind == TokenKind.FLOAT_LITERAL) {
-                    advance()
-                    val magnitude = (number.literal as? RotValue.FloatValue)?.value ?: 0.0
-                    Pattern.Literal(RotValue.FloatValue(-magnitude), token.span)
-                } else {
-                    fail("Expected a number after '-' in pattern", number)
-                }
-            }
+            TokenKind.INT_LITERAL, TokenKind.FLOAT_LITERAL, TokenKind.STRING_LITERAL -> parseLiteralPattern(token)
+            TokenKind.MINUS -> parseNegativePattern(token)
             TokenKind.TRUE -> {
                 advance()
                 Pattern.Literal(RotValue.BoolValue(true), token.span)
@@ -1297,6 +1253,54 @@ public class Parser(
                 }
             }
             else -> fail("Expected a match pattern but found ${describe(token)}", token)
+        }
+    }
+
+    private fun parseLiteralPattern(token: Token): Pattern {
+        advance()
+        val value = token.literal ?: RotValue.UnitValue
+        return if (value is RotValue.IntValue &&
+            (check(TokenKind.DOT_DOT) || check(TokenKind.DOT_DOT_LT))
+        ) {
+            val inclusive = check(TokenKind.DOT_DOT)
+            advance()
+            val endToken = expect(TokenKind.INT_LITERAL, "an integer range end in pattern")
+            val end =
+                (endToken.literal as? RotValue.IntValue)?.value
+                    ?: fail("Range pattern bounds must be integers", endToken)
+            Pattern.Range(value.value, end, inclusive, token.span)
+        } else {
+            Pattern.Literal(value, token.span)
+        }
+    }
+
+    private fun parseNegativePattern(token: Token): Pattern {
+        advance()
+        val number = current()
+        return if (number.kind == TokenKind.INT_LITERAL) {
+            advance()
+            val magnitude = (number.literal as? RotValue.IntValue)?.value ?: 0
+            if (check(TokenKind.DOT_DOT) || check(TokenKind.DOT_DOT_LT)) {
+                val inclusive = check(TokenKind.DOT_DOT)
+                advance()
+                val endNegative = match(TokenKind.MINUS)
+                val endToken = expect(TokenKind.INT_LITERAL, "an integer range end in pattern")
+                val endMagnitude = (endToken.literal as? RotValue.IntValue)?.value ?: 0
+                Pattern.Range(
+                    -magnitude,
+                    if (endNegative) -endMagnitude else endMagnitude,
+                    inclusive,
+                    token.span,
+                )
+            } else {
+                Pattern.Literal(RotValue.IntValue(-magnitude), token.span)
+            }
+        } else if (number.kind == TokenKind.FLOAT_LITERAL) {
+            advance()
+            val magnitude = (number.literal as? RotValue.FloatValue)?.value ?: 0.0
+            Pattern.Literal(RotValue.FloatValue(-magnitude), token.span)
+        } else {
+            fail("Expected a number after '-' in pattern", number)
         }
     }
 

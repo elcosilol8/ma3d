@@ -85,14 +85,7 @@ public data class PackageManifest(
                             .replace("\\\\", "\\")
                 }
                 if (section == "dependencies") {
-                    val range = VersionRange.parse(value)
-                    if (range == null) {
-                        errors += "Line ${index + 1}: invalid version range '$value' for '$key'"
-                    } else if (key in dependencies) {
-                        errors += "Line ${index + 1}: duplicate dependency '$key'"
-                    } else {
-                        dependencies[key] = range
-                    }
+                    parseDependencyLine(key, value, index, dependencies, errors)
                 } else {
                     when (key) {
                         "name" -> name = value
@@ -108,6 +101,35 @@ public data class PackageManifest(
                     }
                 }
             }
+            val manifest = buildManifest(name, version, description, dependencies, entry, errors)
+            return manifest to errors
+        }
+
+        private fun parseDependencyLine(
+            key: String,
+            value: String,
+            index: Int,
+            dependencies: MutableMap<String, VersionRange>,
+            errors: MutableList<String>,
+        ) {
+            val range = VersionRange.parse(value)
+            if (range == null) {
+                errors += "Line ${index + 1}: invalid version range '$value' for '$key'"
+            } else if (key in dependencies) {
+                errors += "Line ${index + 1}: duplicate dependency '$key'"
+            } else {
+                dependencies[key] = range
+            }
+        }
+
+        private fun buildManifest(
+            name: String?,
+            version: SemVer?,
+            description: String,
+            dependencies: Map<String, VersionRange>,
+            entry: String,
+            errors: MutableList<String>,
+        ): PackageManifest? {
             if (name.isNullOrBlank()) errors += "Manifest is missing a package name"
             if (version == null && errors.none { it.contains("version") }) {
                 errors += "Manifest is missing a version"
@@ -121,7 +143,7 @@ public data class PackageManifest(
                 } else {
                     null
                 }
-            return manifest to errors
+            return manifest
         }
     }
 }

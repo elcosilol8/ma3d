@@ -83,9 +83,6 @@ class AotCodegenTest {
         val cases =
             listOf(
                 "import \"other\"\nprint(1)" to "import",
-                "suspend fun work() { delayTicks(1) }" to "suspend",
-                "fun main() { launch { delayTicks(1) } }" to "launch",
-                "val job = suspend { delayTicks(1) }" to "suspend",
                 "print(hostCall(1))" to "hostCall",
             )
         for ((source, needle) in cases) {
@@ -95,6 +92,23 @@ class AotCodegenTest {
                 "expected diagnostic mentioning $needle, got $found",
             )
         }
+    }
+
+    @Test fun `suspend and coroutine intrinsics generate a scheduler`() {
+        val output =
+            generate(
+                """
+                suspend fun work() { delayTicks(1) }
+                fun main() { launch { work() } }
+                """.trimIndent(),
+            )
+        assertTrue(output.usesCoroutines)
+        assertTrue(output.rustSource.contains("rot_sched_advance"), "scheduler runtime")
+        assertTrue(output.rustSource.contains("ma3d_rot_advance"), "scheduler ffi")
+        assertTrue(output.cHeader!!.contains("ma3d_rot_advance"), "scheduler header")
+        val plain = generate("fun main(): Int { return 1 }")
+        assertTrue(!plain.usesCoroutines)
+        assertTrue(!plain.rustSource.contains("rot_sched_advance"), "no scheduler without coroutines")
     }
 
     @Test fun `checker errors are reported before generation`() {
