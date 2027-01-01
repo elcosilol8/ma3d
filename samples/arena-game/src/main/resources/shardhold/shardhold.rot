@@ -1,0 +1,1532 @@
+// Shardhold — a tower-defense game written entirely in Rotlang.
+//
+// The husks march the ash road to steal the Ember Shard. You hold the
+// road with four tower kinds, upgrades, interest on unspent gold and
+// early-call bonuses. Every rule — pathing, targeting, splash, slows,
+// chain lightning, wave composition, economy, achievements, save
+// migration — lives in this file. Kotlin only hosts the engine
+// systems and feeds one input frame per tick: one gameplay path.
+//
+// Controls: arrows/WASD move the build cursor, 1-4 build a tower,
+// U upgrade, X sell, SPACE call the next wave early, F fast-forward,
+// P/ESC pause, L language, C codex (menu), M mute.
+
+object Board {
+    val cols: Int = 12
+    val rows: Int = 8
+    val cell: Float = 64.0
+    val originX: Float = 96.0
+    val originY: Float = 72.0
+    val viewWidth: Float = 960.0
+    val viewHeight: Float = 640.0
+}
+
+object Palette {
+    val background: String = "#12101c"
+    val board: String = "#1d1a2e"
+    val boardAlt: String = "#221e36"
+    val road: String = "#4a3a2c"
+    val roadEdge: String = "#6b543c"
+    val panel: String = "#1b1b2a"
+    val text: String = "#f2ead8"
+    val muted: String = "#a99bc4"
+    val accent: String = "#ffd24d"
+    val good: String = "#5aff8a"
+    val danger: String = "#ff5a5a"
+    val cursor: String = "#6ee7ff"
+}
+
+// ---------------------------------------------------------------------------
+// Towers: tuning as data. Four kinds with distinct jobs — arrow (cheap,
+// fast), cannon (splash), frost (slow), arcane (chain lightning).
+// ---------------------------------------------------------------------------
+
+enum class TowerKind(
+    val cost: Int,
+    val damage: Float,
+    val range: Float,
+    val rate: Float,
+    val sprite: String,
+    val color: String,
+) {
+    ARROW(50, 14.0, 150.0, 0.45, "tower-arrow", "#ffd24d"),
+    CANNON(110, 42.0, 140.0, 1.5, "tower-cannon", "#ff8a5a"),
+    FROST(80, 6.0, 135.0, 0.8, "tower-frost", "#6ee7ff"),
+    ARCANE(140, 30.0, 165.0, 1.1, "tower-arcane", "#c49aff");
+
+    fun displayName(language: Int): String = when (this) {
+        TowerKind.ARROW -> if (language == 1) { "Flecha" } else { "Arrow" }
+        TowerKind.CANNON -> if (language == 1) { "Canon" } else { "Cannon" }
+        TowerKind.FROST -> if (language == 1) { "Escarcha" } else { "Frost" }
+        TowerKind.ARCANE -> if (language == 1) { "Arcana" } else { "Arcane" }
+        else -> if (language == 1) { "Flecha" } else { "Arrow" }
+    }
+
+    fun blurb(language: Int): String = when (this) {
+        TowerKind.ARROW ->
+            if (language == 1) { "Rapida y barata." } else { "Fast and cheap." }
+        TowerKind.CANNON ->
+            if (language == 1) { "Dano en area." } else { "Splash damage." }
+        TowerKind.FROST ->
+            if (language == 1) { "Ralentiza la marcha." } else { "Slows the march." }
+        TowerKind.ARCANE ->
+            if (language == 1) { "Rayo en cadena." } else { "Chain lightning." }
+        else ->
+            if (language == 1) { "Rapida y barata." } else { "Fast and cheap." }
+    }
+}
+
+fun towerKindByIndex(index: Int): TowerKind = when (index) {
+    0 -> TowerKind.ARROW
+    1 -> TowerKind.CANNON
+    2 -> TowerKind.FROST
+    else -> TowerKind.ARCANE
+}
+
+fun towerKindByName(name: String): TowerKind = when (name) {
+    "CANNON" -> TowerKind.CANNON
+    "FROST" -> TowerKind.FROST
+    "ARCANE" -> TowerKind.ARCANE
+    else -> TowerKind.ARROW
+}
+
+// Upgrade curve: level 2 costs 80% of base, level 3 costs 140%.
+// Damage scales x1.8 / x3.2, range +12% per level. Sell refunds 70%
+// of everything invested, so repositioning is a real decision.
+fun upgradeCost(kind: TowerKind, level: Int): Int = when (level) {
+    1 -> int(kind.cost * 0.8)
+    2 -> int(kind.cost * 1.4)
+    else -> 0
+}
+
+fun towerDamage(kind: TowerKind, level: Int): Float = when (level) {
+    1 -> kind.damage
+    2 -> kind.damage * 1.8
+    else -> kind.damage * 3.2
+}
+
+fun towerRange(kind: TowerKind, level: Int): Float =
+    kind.range * (1.0 + (level - 1) * 0.12)
+
+fun towerInvested(kind: TowerKind, level: Int): Int {
+    var total = kind.cost
+    if (level >= 2) { total += upgradeCost(kind, 1) }
+    if (level >= 3) { total += upgradeCost(kind, 2) }
+    return total
+}
+
+// Exact integer form: 90 * 0.7 is 62.999... in Float and would
+// truncate the refund to 62 instead of the intended 63.
+fun sellValue(kind: TowerKind, level: Int): Int =
+    int(towerInvested(kind, level) * 7 / 10.0)
+
+// ---------------------------------------------------------------------------
+// Creeps: six kinds. Runners punish slow towers, brutes soak, healers
+// undo chip damage, shielded ignore the first hits, the Warden is a
+// boss every tenth wave.
+// ---------------------------------------------------------------------------
+
+enum class CreepKind(
+    val hp: Float,
+    val speed: Float,
+    val bounty: Int,
+    val leak: Int,
+    val sprite: String,
+    val color: String,
+    val size: Float,
+) {
+    HUSK(46.0, 52.0, 6, 1, "creep-husk", "#b8a888", 30.0),
+    RUNNER(34.0, 96.0, 7, 1, "creep-runner", "#ff8a5a", 26.0),
+    SWARM(18.0, 68.0, 3, 1, "creep-swarm", "#d8c86a", 20.0),
+    BRUTE(320.0, 34.0, 18, 2, "creep-brute", "#a85a5a", 44.0),
+    HEALER(90.0, 50.0, 14, 1, "creep-healer", "#5aff8a", 30.0),
+    SHIELDED(120.0, 46.0, 13, 1, "creep-shielded", "#6ee7ff", 32.0),
+    WARDEN(4200.0, 26.0, 300, 10, "creep-warden", "#ff5a5a", 64.0);
+
+    fun displayName(language: Int): String = when (this) {
+        CreepKind.HUSK -> if (language == 1) { "Cascaron" } else { "Husk" }
+        CreepKind.RUNNER -> if (language == 1) { "Corredor" } else { "Runner" }
+        CreepKind.SWARM -> if (language == 1) { "Enjambre" } else { "Swarmling" }
+        CreepKind.BRUTE -> if (language == 1) { "Bruto" } else { "Brute" }
+        CreepKind.HEALER -> if (language == 1) { "Sanador" } else { "Healer" }
+        CreepKind.SHIELDED -> if (language == 1) { "Blindado" } else { "Shielded" }
+        CreepKind.WARDEN -> if (language == 1) { "Guardian" } else { "Warden" }
+        else -> if (language == 1) { "Cascaron" } else { "Husk" }
+    }
+}
+
+fun creepKindByName(name: String): CreepKind = when (name) {
+    "RUNNER" -> CreepKind.RUNNER
+    "SWARM" -> CreepKind.SWARM
+    "BRUTE" -> CreepKind.BRUTE
+    "HEALER" -> CreepKind.HEALER
+    "SHIELDED" -> CreepKind.SHIELDED
+    "WARDEN" -> CreepKind.WARDEN
+    else -> CreepKind.HUSK
+}
+
+// ---------------------------------------------------------------------------
+// The road: a serpentine of waypoints in cell coordinates. Creeps enter
+// at the left of row 1 and leave at the right of row 7, where the
+// Shard vault stands. Path cells cannot hold towers.
+// ---------------------------------------------------------------------------
+
+fun waypointCount(): Int = 8
+
+fun waypointCol(index: Int): Int {
+    if (mapIndex == 2) { return waypointCol2(index) }
+    return when (index) {
+        0 -> -1
+        1 -> 9
+        2 -> 9
+        3 -> 2
+        4 -> 2
+        5 -> 9
+        6 -> 9
+        else -> 12
+    }
+}
+
+fun waypointRow(index: Int): Int {
+    if (mapIndex == 2) { return waypointRow2(index) }
+    return when (index) {
+        0 -> 1
+        1 -> 1
+        2 -> 3
+        3 -> 3
+        4 -> 5
+        5 -> 5
+        6 -> 7
+        else -> 7
+    }
+}
+
+fun cellCenterX(col: Int): Float = Board.originX + col * Board.cell + Board.cell / 2.0
+
+fun cellCenterY(row: Int): Float = Board.originY + row * Board.cell + Board.cell / 2.0
+
+fun waypointX(index: Int): Float = cellCenterX(waypointCol(index))
+
+fun waypointY(index: Int): Float = cellCenterY(waypointRow(index))
+
+fun isPathCell(col: Int, row: Int): Bool {
+    if (mapIndex == 2) { return isPathCell2(col, row) }
+    if (row == 1 && col <= 9) { return true }
+    if (col == 9 && row >= 1 && row <= 3) { return true }
+    if (row == 3 && col >= 2 && col <= 9) { return true }
+    if (col == 2 && row >= 3 && row <= 5) { return true }
+    if (row == 5 && col >= 2 && col <= 9) { return true }
+    if (col == 9 && row >= 5 && row <= 7) { return true }
+    if (row == 7 && col >= 9) { return true }
+    return false
+}
+
+fun isBuildable(col: Int, row: Int): Bool =
+    col >= 0 && col < Board.cols && row >= 0 && row < Board.rows &&
+        !isPathCell(col, row) && towerAt(col, row) < 0
+
+// ---------------------------------------------------------------------------
+// Game state. `var` globals survive hot reload; tuning above is `val`.
+// ---------------------------------------------------------------------------
+
+var language = 0
+var gold = 220
+var lives = 20
+var wave = 0
+var score = 0
+var highWave = 0
+var gamesPlayed = 0
+var cursorCol = 5
+var cursorRow = 2
+var selectedKind = 0
+var waveActive = 0
+var toSpawn = 0
+var spawnedThisWave = 0
+var spawnTimer = 0.0
+var betweenTimer = 0.0
+var fastForward = 0
+var bannerText = ""
+var bannerTimer = 0.0
+var creepsKilled = 0
+var creepsLeaked = 0
+var towersBuilt = 0
+var towersUpgraded = 0
+var towersSold = 0
+var goldEarned = 0
+var interestEarned = 0
+var earlyCalls = 0
+var wardensSlain = 0
+var perfectWaves = 0
+var leakedThisWave = 0
+var elapsed = 0.0
+var achievementsDone = 0
+var achFirstTower = 0
+var achWave10 = 0
+var achWarden = 0
+var achRich = 0
+var achPerfect = 0
+var achArsenal = 0
+var migratedFromVersion = 1
+
+fun tr(english: String, spanish: String): String =
+    if (language == 1) { spanish } else { english }
+
+fun banner(text: String) {
+    bannerText = text
+    bannerTimer = 2.8
+    emitEvent("banner", text)
+}
+
+fun unlockAchievement(flag: Int, name: String): Int {
+    if (flag == 1) { return 1 }
+    achievementsDone += 1
+    banner(tr("Achievement: ", "Logro: ") + name)
+    playSound("achievement", 0.9, 1.18)
+    emitEvent("achievement", achievementsDone)
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// Towers on the board. A tower is a host entity; its kind/level/cell
+// live in entity data, so the whole board is inspectable from tooling.
+// ---------------------------------------------------------------------------
+
+fun towerAt(col: Int, row: Int): Int {
+    for (id in queryEntities("tower")) {
+        if (int(entityData(id, "col") ?: -1) == col &&
+            int(entityData(id, "row") ?: -1) == row) {
+            return id
+        }
+    }
+    return -1
+}
+
+fun towerCount(): Int = entityCount("tower")
+
+fun buildTower(kindIndex: Int): Bool {
+    val kind = towerKindByIndex(kindIndex)
+    if (isPathCell(cursorCol, cursorRow)) {
+        banner(tr("The road must stay clear", "El camino debe quedar libre"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    if (towerAt(cursorCol, cursorRow) >= 0) {
+        banner(tr("Cell occupied — U upgrade, X sell",
+            "Celda ocupada — U mejorar, X vender"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    if (gold < kind.cost) {
+        banner(kind.displayName(language) + tr(" costs ", " cuesta ") +
+            toString(kind.cost) + tr(" gold", " de oro"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    gold -= kind.cost
+    val id = spawnEntity("tower", cellCenterX(cursorCol),
+        cellCenterY(cursorRow), 44.0, 44.0)
+    setSprite(id, kind.sprite)
+    setTag(id, "tower")
+    setEntityData(id, "kind", kind.name)
+    setEntityData(id, "level", 1)
+    setEntityData(id, "col", cursorCol)
+    setEntityData(id, "row", cursorRow)
+    setEntityData(id, "cooldown", 0.0)
+    setEntityData(id, "kills", 0)
+    towersBuilt += 1
+    selectedKind = kindIndex
+    playSound("build", 0.85, 1.0)
+    emitEvent("tower-built", towersBuilt)
+    achFirstTower = unlockAchievement(achFirstTower,
+        tr("First Stone", "Primera piedra"))
+    if (towerCount() >= 10) {
+        achArsenal = unlockAchievement(achArsenal,
+            tr("Arsenal", "Arsenal"))
+    }
+    return true
+}
+
+fun upgradeTowerAtCursor(): Bool {
+    val id = towerAt(cursorCol, cursorRow)
+    if (id < 0) {
+        banner(tr("No tower here — 1-4 build", "Sin torre — 1-4 construir"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    val kind = towerKindByName(toString(entityData(id, "kind") ?: "ARROW"))
+    val level = int(entityData(id, "level") ?: 1)
+    if (level >= 3) {
+        banner(tr("Already level 3", "Ya es nivel 3"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    val cost = upgradeCost(kind, level)
+    if (gold < cost) {
+        banner(tr("Upgrade costs ", "Mejorar cuesta ") + toString(cost) +
+            tr(" gold", " de oro"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    gold -= cost
+    setEntityData(id, "level", level + 1)
+    towersUpgraded += 1
+    banner(kind.displayName(language) + " " +
+        tr("level ", "nivel ") + toString(level + 1))
+    playSound("upgrade", 0.9, 1.12)
+    emitEvent("tower-upgraded", level + 1)
+    return true
+}
+
+fun sellTowerAtCursor(): Bool {
+    val id = towerAt(cursorCol, cursorRow)
+    if (id < 0) {
+        banner(tr("No tower to sell", "Sin torre para vender"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    val kind = towerKindByName(toString(entityData(id, "kind") ?: "ARROW"))
+    val level = int(entityData(id, "level") ?: 1)
+    val refund = sellValue(kind, level)
+    gold += refund
+    despawnEntity(id)
+    towersSold += 1
+    banner(tr("Sold for ", "Vendida por ") + toString(refund) +
+        tr(" gold", " de oro"))
+    playSound("coin", 0.85, 1.15)
+    emitEvent("tower-sold", refund)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Waves: composition is a deterministic function of the wave number —
+// no RNG spent on spawning, so a replay is the same march every time.
+// Health scales +11% per wave, bounties +2% (rounded), bosses every 10.
+// ---------------------------------------------------------------------------
+
+// Endless scaling: past wave 20 the road stops being fair on
+// purpose. Health grows quadratically, and every fifth wave rolls
+// a mutator from a fixed rotation (swift / armored / rich) so
+// endless runs stay readable and replayable.
+
+fun endlessTier(forWave: Int): Int {
+    if (forWave <= 20) { return 0 }
+    return (forWave - 20) / 5
+}
+
+fun waveMutator(forWave: Int): Int {
+    if (forWave <= 20 || forWave % 5 != 0) { return 0 }
+    return 1 + ((forWave / 5) % 3)
+}
+
+fun waveMutatorName(forWave: Int): String = when (waveMutator(forWave)) {
+    1 -> tr("Swift March", "Marcha veloz")
+    2 -> tr("Iron Hide", "Piel de hierro")
+    3 -> tr("Gilded Horde", "Horda dorada")
+    else -> ""
+}
+
+fun mutatorSpeedMultiplier(): Float =
+    if (waveMutator(wave) == 1) { 1.35 } else { 1.0 }
+
+fun mutatorHealthMultiplier(): Float =
+    if (waveMutator(wave) == 2) { 1.5 } else { 1.0 }
+
+fun mutatorBountyMultiplier(): Float =
+    if (waveMutator(wave) == 3) { 2.0 } else { 1.0 }
+
+fun waveCreepCount(forWave: Int): Int {
+    if (forWave % 10 == 0) { return 1 + forWave / 2 }
+    return 6 + forWave * 2
+}
+
+fun waveHealthScale(forWave: Int): Float {
+    val base = 1.0 + (forWave - 1) * 0.11
+    val tier = endlessTier(forWave)
+    return base * (1.0 + tier * tier * 0.06)
+}
+
+fun waveBountyScale(forWave: Int): Float = 1.0 + (forWave - 1) * 0.02
+
+fun creepKindForWave(forWave: Int, index: Int): CreepKind {
+    if (forWave % 10 == 0 && index == 0) { return CreepKind.WARDEN }
+    val slot = (index * 7 + forWave * 3) % 20
+    if (forWave >= 7 && slot == 3) { return CreepKind.HEALER }
+    if (forWave >= 6 && slot == 8) { return CreepKind.SHIELDED }
+    if (forWave >= 5 && slot == 13) { return CreepKind.BRUTE }
+    if (forWave >= 4 && slot % 5 == 2) { return CreepKind.SWARM }
+    if (forWave >= 2 && slot % 4 == 1) { return CreepKind.RUNNER }
+    return CreepKind.HUSK
+}
+
+fun spawnInterval(forWave: Int): Float {
+    if (forWave % 10 == 0) { return 1.4 }
+    return max(0.35, 0.95 - forWave * 0.02)
+}
+
+fun startWave() {
+    wave += 1
+    waveActive = 1
+    toSpawn = waveCreepCount(wave)
+    spawnedThisWave = 0
+    leakedThisWave = 0
+    spawnTimer = 0.4
+    if (wave > highWave) { highWave = wave }
+    if (wave % 10 == 0) {
+        banner(tr("WAVE ", "OLEADA ") + toString(wave) +
+            tr(" — THE WARDEN COMES", " — VIENE EL GUARDIAN"))
+        playSound("boss-roar", 0.95, 0.7)
+    } else {
+        banner(tr("Wave ", "Oleada ") + toString(wave))
+        playSound("wave-horn", 0.85, 0.9)
+    }
+    if (waveMutator(wave) > 0) {
+        banner(tr("MUTATOR: ", "MUTADOR: ") + waveMutatorName(wave))
+        playSound("mutator", 0.9, 0.8)
+        emitEvent("wave-mutator", waveMutator(wave))
+    }
+    emitEvent("wave-started", wave)
+    if (wave >= 10) {
+        achWave10 = unlockAchievement(achWave10,
+            tr("Hold the Road", "Defiende el camino"))
+    }
+}
+
+fun callWaveEarly() {
+    if (waveActive == 1) {
+        banner(tr("Wave already marching", "La oleada ya marcha"))
+        return
+    }
+    val bonus = int(betweenTimer) * 2
+    if (bonus > 0) {
+        gold += bonus
+        goldEarned += bonus
+        banner(tr("Early call +", "Llamada temprana +") +
+            toString(bonus) + tr(" gold", " de oro"))
+    }
+    earlyCalls += 1
+    emitEvent("early-call", bonus)
+    startWave()
+}
+
+fun finishWave() {
+    waveActive = 0
+    betweenTimer = 12.0
+    val clearBonus = 20 + wave * 2
+    val interest = interestFor(gold)
+    gold += clearBonus + interest
+    goldEarned += clearBonus + interest
+    interestEarned += interest
+    score += wave * 100
+    if (leakedThisWave == 0) {
+        perfectWaves += 1
+        score += 250
+        achPerfect = unlockAchievement(achPerfect,
+            tr("Untouched", "Intacto"))
+    }
+    banner(tr("Wave ", "Oleada ") + toString(wave) +
+        tr(" held! +", " defendida! +") + toString(clearBonus) +
+        tr(" gold, +", " de oro, +") + toString(interest) +
+        tr(" interest", " de interes"))
+    playSound("wave-clear", 0.9, 1.05)
+    emitEvent("wave-cleared", wave)
+    if (gold >= 500) {
+        achRich = unlockAchievement(achRich,
+            tr("Shard Banker", "Banquero de fragmentos"))
+    }
+    saveGame()
+}
+
+fun spawnCreep(kind: CreepKind) {
+    val id = spawnEntity("creep", waypointX(0), waypointY(0),
+        kind.size, kind.size)
+    setMaxHealth(id,
+        kind.hp * waveHealthScale(wave) * mutatorHealthMultiplier(), true)
+    setSprite(id, kind.sprite)
+    setTag(id, "creep")
+    setEntityData(id, "kind", kind.name)
+    setEntityData(id, "wp", 1)
+    setEntityData(id, "progress", 0.0)
+    setEntityData(id, "slowUntil", 0.0)
+    setEntityData(id, "slowFactor", 1.0)
+    setEntityData(id, "shield", if (kind == CreepKind.SHIELDED) { 3 } else { 0 })
+    setEntityData(id, "healTimer", 1.0)
+    setEntityData(id, "bounty",
+        int(kind.bounty * waveBountyScale(wave) *
+            mutatorBountyMultiplier()))
+    setEntityData(id, "leak", kind.leak)
+}
+
+fun updateSpawning(dt: Float) {
+    if (waveActive == 0) {
+        betweenTimer -= dt
+        if (betweenTimer <= 0.0) { startWave() }
+        return
+    }
+    if (toSpawn <= 0) { return }
+    spawnTimer -= dt
+    if (spawnTimer > 0.0) { return }
+    spawnTimer = spawnInterval(wave)
+    val kind = creepKindForWave(wave, spawnedThisWave)
+    spawnCreep(kind)
+    spawnedThisWave += 1
+    toSpawn -= 1
+}
+
+// ---------------------------------------------------------------------------
+// Creep movement + special behaviours (healer aura, shield charges).
+// ---------------------------------------------------------------------------
+
+fun creepSpeedNow(id: Int): Float {
+    val kind = creepKindByName(toString(entityData(id, "kind") ?: "HUSK"))
+    var speed = kind.speed * mutatorSpeedMultiplier()
+    if (elapsed < float(entityData(id, "slowUntil") ?: 0.0)) {
+        speed = speed * float(entityData(id, "slowFactor") ?: 1.0)
+    }
+    return speed
+}
+
+fun updateCreeps(dt: Float) {
+    for (id in queryEntities("creep")) {
+        if (!entityAlive(id)) { continue }
+        val wp = int(entityData(id, "wp") ?: 1)
+        if (wp >= waypointCount()) {
+            leakCreep(id)
+            continue
+        }
+        val targetX = waypointX(wp)
+        val targetY = waypointY(wp)
+        val dx = targetX - entityX(id)
+        val dy = targetY - entityY(id)
+        val distance = sqrt(dx * dx + dy * dy)
+        val speed = creepSpeedNow(id)
+        if (distance < 6.0) {
+            setEntityData(id, "wp", wp + 1)
+            setVelocity(id, 0.0, 0.0)
+        } else {
+            setVelocity(id, dx / distance * speed, dy / distance * speed)
+            val progress = float(entityData(id, "progress") ?: 0.0) +
+                speed * dt
+            setEntityData(id, "progress", progress)
+        }
+        updateHealer(id, dt)
+    }
+}
+
+fun updateHealer(id: Int, dt: Float) {
+    if (toString(entityData(id, "kind") ?: "") != "HEALER") { return }
+    var timer = float(entityData(id, "healTimer") ?: 1.0) - dt
+    if (timer > 0.0) {
+        setEntityData(id, "healTimer", timer)
+        return
+    }
+    setEntityData(id, "healTimer", 1.6)
+    for (other in queryEntities("creep")) {
+        if (other == id || !entityAlive(other)) { continue }
+        if (entityDistance(id, other) <= 110.0) {
+            healEntity(other, entityMaxHealth(other) * 0.04)
+        }
+    }
+    playSound("heal-aura", 0.35, 1.3)
+}
+
+fun leakCreep(id: Int) {
+    val leak = int(entityData(id, "leak") ?: 1)
+    val kindName = toString(entityData(id, "kind") ?: "HUSK")
+    despawnEntity(id)
+    lives -= leak
+    creepsLeaked += 1
+    leakedThisWave += 1
+    banner(kindName + tr(" stole ", " robo ") + toString(leak) +
+        tr(" shard energy!", " de energia!"))
+    playSound("leak", 0.9, 0.75)
+    screenShake(6.0)
+    emitEvent("creep-leaked", lives)
+    if (lives <= 0) {
+        lives = 0
+        gameOver()
+    }
+}
+
+fun killCreep(id: Int, byTower: Int) {
+    val bounty = int(entityData(id, "bounty") ?: 5)
+    val kindName = toString(entityData(id, "kind") ?: "HUSK")
+    despawnEntity(id)
+    gold += bounty
+    goldEarned += bounty
+    score += bounty * 10
+    creepsKilled += 1
+    if (byTower > 0 && entityAlive(byTower)) {
+        setEntityData(byTower, "kills",
+            int(entityData(byTower, "kills") ?: 0) + 1)
+    }
+    if (kindName == "WARDEN") {
+        wardensSlain += 1
+        banner(tr("WARDEN DOWN! +", "GUARDIAN CAIDO! +") +
+            toString(bounty) + tr(" gold", " de oro"))
+        playSound("boss-down", 0.95, 0.8)
+        achWarden = unlockAchievement(achWarden,
+            tr("Warden Breaker", "Rompeguardianes"))
+    }
+    emitEvent("creep-killed", creepsKilled)
+}
+
+// Damage with shield charges: a shielded creep ignores the first
+// three hits entirely, which makes fast cheap towers its counter.
+fun damageCreep(id: Int, amount: Float, byTower: Int) {
+    if (!entityAlive(id)) { return }
+    val shield = int(entityData(id, "shield") ?: 0)
+    if (shield > 0) {
+        setEntityData(id, "shield", shield - 1)
+        playSound("shield-block", 0.4, 1.4)
+        return
+    }
+    val remaining = damageEntity(id, amount)
+    if (remaining <= 0.0) {
+        killCreep(id, byTower)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Targeting + firing. Towers target the creep furthest along the road
+// ("first"), the classic TD rule: it leaks least. Projectiles home;
+// cannon splashes, frost slows, arcane chains to a second creep.
+// ---------------------------------------------------------------------------
+
+fun acquireTarget(towerId: Int, range: Float): Int {
+    var best = -1
+    var bestProgress = -1.0
+    for (creep in queryEntities("creep")) {
+        if (!entityAlive(creep)) { continue }
+        if (entityDistance(towerId, creep) > range) { continue }
+        val progress = float(entityData(creep, "progress") ?: 0.0)
+        if (progress > bestProgress) {
+            bestProgress = progress
+            best = creep
+        }
+    }
+    return best
+}
+
+fun fireProjectile(towerId: Int, kind: TowerKind, level: Int, target: Int) {
+    val id = spawnEntity("projectile", entityX(towerId), entityY(towerId),
+        10.0, 10.0)
+    setSprite(id, "shot-" + kind.sprite)
+    setTag(id, "projectile")
+    setEntityData(id, "target", target)
+    setEntityData(id, "tower", towerId)
+    setEntityData(id, "kind", kind.name)
+    setEntityData(id, "damage",
+        towerDamage(kind, level) * synergyMultiplier(towerId))
+    setEntityData(id, "level", level)
+    setEntityData(id, "life", 2.5)
+    playSound("shot-" + kind.name, 0.35, 1.1)
+}
+
+fun updateTowers(dt: Float) {
+    for (id in queryEntities("tower")) {
+        if (!entityAlive(id)) { continue }
+        var cooldown = float(entityData(id, "cooldown") ?: 0.0) - dt
+        if (cooldown > 0.0) {
+            setEntityData(id, "cooldown", cooldown)
+            continue
+        }
+        val kind = towerKindByName(toString(entityData(id, "kind") ?: "ARROW"))
+        val level = int(entityData(id, "level") ?: 1)
+        val target = acquireTarget(id, towerRange(kind, level))
+        if (target < 0) {
+            setEntityData(id, "cooldown", 0.05)
+            continue
+        }
+        fireProjectile(id, kind, level, target)
+        setEntityData(id, "cooldown", kind.rate)
+    }
+}
+
+fun applyProjectileHit(id: Int, target: Int) {
+    val kind = towerKindByName(toString(entityData(id, "kind") ?: "ARROW"))
+    val level = int(entityData(id, "level") ?: 1)
+    val damage = float(entityData(id, "damage") ?: 10.0)
+    val towerId = int(entityData(id, "tower") ?: -1)
+    when (kind) {
+        TowerKind.ARROW -> damageCreep(target, damage, towerId)
+        TowerKind.CANNON -> {
+            val splash = 62.0 + level * 10.0
+            for (creep in queryEntities("creep")) {
+                if (!entityAlive(creep)) { continue }
+                if (entityDistance(target, creep) <= splash) {
+                    val falloff = if (creep == target) { 1.0 } else { 0.55 }
+                    damageCreep(creep, damage * falloff, towerId)
+                }
+            }
+            playSound("cannon-boom", 0.55, 0.85)
+            screenShake(2.0)
+        }
+        TowerKind.FROST -> {
+            val factor = when (level) {
+                1 -> 0.62
+                2 -> 0.5
+                else -> 0.38
+            }
+            setEntityData(target, "slowUntil", elapsed + 1.6 + level * 0.3)
+            setEntityData(target, "slowFactor", factor)
+            damageCreep(target, damage, towerId)
+        }
+        TowerKind.ARCANE -> {
+            damageCreep(target, damage, towerId)
+            var chained = 0
+            val maxChain = level + 1
+            for (creep in queryEntities("creep")) {
+                if (chained >= maxChain) { break }
+                if (creep == target || !entityAlive(creep)) { continue }
+                if (entityDistance(target, creep) <= 120.0) {
+                    damageCreep(creep, damage * 0.6, towerId)
+                    drawLine(entityX(target), entityY(target),
+                        entityX(creep), entityY(creep), "#c49aff", 30)
+                    chained += 1
+                }
+            }
+            playSound("arcane-zap", 0.5, 1.25)
+        }
+    }
+}
+
+fun updateProjectiles(dt: Float) {
+    for (id in queryEntities("projectile")) {
+        if (!entityAlive(id)) { continue }
+        var life = float(entityData(id, "life") ?: 0.0) - dt
+        val target = int(entityData(id, "target") ?: -1)
+        if (life <= 0.0 || target < 0 || !entityAlive(target)) {
+            despawnEntity(id)
+            continue
+        }
+        setEntityData(id, "life", life)
+        val dx = entityX(target) - entityX(id)
+        val dy = entityY(target) - entityY(id)
+        val distance = sqrt(dx * dx + dy * dy)
+        if (distance < 16.0) {
+            applyProjectileHit(id, target)
+            despawnEntity(id)
+        } else {
+            val speed = 460.0
+            setVelocity(id, dx / distance * speed, dy / distance * speed)
+        }
+    }
+}
+
+fun checkWaveEnd() {
+    if (waveActive == 0) { return }
+    if (toSpawn > 0) { return }
+    if (entityCount("creep") > 0) { return }
+    if (lives <= 0) { return }
+    finishWave()
+}
+
+fun gameOver() {
+    emitEvent("game-over", wave)
+    playSound("game-over", 0.9, 0.7)
+    stopMusic()
+    saveGame()
+    sceneGo("gameover")
+    sceneEnter("gameover")
+}
+
+fun startGame() {
+    clearEntities("")
+    gold = 220
+    lives = 20
+    wave = 0
+    score = 0
+    cursorCol = 5
+    cursorRow = 2
+    waveActive = 0
+    toSpawn = 0
+    betweenTimer = 14.0
+    fastForward = 0
+    creepsKilled = 0
+    creepsLeaked = 0
+    towersBuilt = 0
+    towersUpgraded = 0
+    towersSold = 0
+    goldEarned = 0
+    interestEarned = 0
+    earlyCalls = 0
+    wardensSlain = 0
+    perfectWaves = 0
+    elapsed = 0.0
+    meteorCd = 0.0
+    novaCd = 0.0
+    gamesPlayed += 1
+    sceneGo("game")
+    sceneEnter("game")
+    banner(tr("Build! SPACE calls wave 1", "Construi! ESPACIO llama la oleada 1"))
+}
+
+// ---------------------------------------------------------------------------
+// Drawing: board, road, towers, creeps, cursor, HUD. All data — the
+// shell renders the draw list with whatever backend it has.
+// ---------------------------------------------------------------------------
+
+fun drawBoard() {
+    drawRect(0.0, 0.0, Board.viewWidth, Board.viewHeight,
+        Palette.background, 0)
+    for (row in 0 until Board.rows) {
+        for (col in 0 until Board.cols) {
+            val x = Board.originX + col * Board.cell
+            val y = Board.originY + row * Board.cell
+            val color = if (isPathCell(col, row)) {
+                Palette.road
+            } else if ((col + row) % 2 == 0) {
+                Palette.board
+            } else {
+                Palette.boardAlt
+            }
+            drawRect(x, y, Board.cell - 2.0, Board.cell - 2.0, color, 1)
+        }
+    }
+    // Vault at the road's end, gate at its start.
+    val vaultCol = if (mapIndex == 2) { 10 } else { 11 }
+    val vaultRow = if (mapIndex == 2) { 7 } else { 7 }
+    val gateCol = if (mapIndex == 2) { 1 } else { 0 }
+    val gateRow = if (mapIndex == 2) { 0 } else { 1 }
+    drawRect(cellCenterX(vaultCol) - 24.0, cellCenterY(vaultRow) - 24.0,
+        48.0, 48.0, "#3a2f57", 3)
+    drawText(cellCenterX(vaultCol) - 20.0, cellCenterY(vaultRow) + 6.0,
+        "SHARD", 15.0, Palette.accent, 4)
+    drawText(cellCenterX(gateCol) - 22.0, cellCenterY(gateRow) + 5.0,
+        "GATE", 14.0, Palette.danger, 4)
+}
+
+fun drawTowers() {
+    for (id in queryEntities("tower")) {
+        if (!entityAlive(id)) { continue }
+        val kind = towerKindByName(toString(entityData(id, "kind") ?: "ARROW"))
+        val level = int(entityData(id, "level") ?: 1)
+        drawRect(entityX(id) - 22.0, entityY(id) - 22.0, 44.0, 44.0,
+            "#2a2340", 5)
+        drawCircle(entityX(id), entityY(id), 15.0 + level * 2.0,
+            kind.color, 6)
+        drawText(entityX(id) - 14.0, entityY(id) + 34.0,
+            "Lv" + toString(level), 13.0, Palette.text, 7)
+    }
+}
+
+fun drawCreeps() {
+    for (id in queryEntities("creep")) {
+        if (!entityAlive(id)) { continue }
+        val kind = creepKindByName(toString(entityData(id, "kind") ?: "HUSK"))
+        val slowed = elapsed < float(entityData(id, "slowUntil") ?: 0.0)
+        val color = if (slowed) { "#6ee7ff" } else { kind.color }
+        drawCircle(entityX(id), entityY(id), kind.size / 2.0, color, 8)
+        val fraction = entityHealth(id) / max(1.0, entityMaxHealth(id))
+        drawBar(entityX(id) - 18.0, entityY(id) - kind.size / 2.0 - 12.0,
+            36.0, 5.0, clamp(fraction, 0.0, 1.0),
+            if (fraction < 0.3) { Palette.danger } else { Palette.good },
+            "#2a2340", 9)
+        val shield = int(entityData(id, "shield") ?: 0)
+        if (shield > 0) {
+            drawText(entityX(id) - 6.0, entityY(id) + 5.0,
+                toString(shield), 15.0, "#ffffff", 9)
+        }
+    }
+}
+
+fun drawProjectiles() {
+    for (id in queryEntities("projectile")) {
+        if (!entityAlive(id)) { continue }
+        val kind = towerKindByName(toString(entityData(id, "kind") ?: "ARROW"))
+        drawCircle(entityX(id), entityY(id), 5.0, kind.color, 10)
+    }
+}
+
+fun drawCursor() {
+    val x = Board.originX + cursorCol * Board.cell
+    val y = Board.originY + cursorRow * Board.cell
+    val towerId = towerAt(cursorCol, cursorRow)
+    if (towerId >= 0) {
+        val kind = towerKindByName(
+            toString(entityData(towerId, "kind") ?: "ARROW"))
+        val level = int(entityData(towerId, "level") ?: 1)
+        drawCircle(cellCenterX(cursorCol), cellCenterY(cursorRow),
+            towerRange(kind, level), "#22ffffff", 2)
+    } else if (!isPathCell(cursorCol, cursorRow)) {
+        val kind = towerKindByIndex(selectedKind)
+        drawCircle(cellCenterX(cursorCol), cellCenterY(cursorRow),
+            kind.range, "#18ffffff", 2)
+    }
+    drawRect(x, y, Board.cell - 2.0, 3.0, Palette.cursor, 11)
+    drawRect(x, y + Board.cell - 5.0, Board.cell - 2.0, 3.0,
+        Palette.cursor, 11)
+    drawRect(x, y, 3.0, Board.cell - 2.0, Palette.cursor, 11)
+    drawRect(x + Board.cell - 5.0, y, 3.0, Board.cell - 2.0,
+        Palette.cursor, 11)
+}
+
+fun cursorInfoLine(): String {
+    val towerId = towerAt(cursorCol, cursorRow)
+    if (towerId >= 0) {
+        val kind = towerKindByName(
+            toString(entityData(towerId, "kind") ?: "ARROW"))
+        val level = int(entityData(towerId, "level") ?: 1)
+        val kills = int(entityData(towerId, "kills") ?: 0)
+        var line = kind.displayName(language) + " Lv" + toString(level) +
+            tr(" · kills ", " · bajas ") + toString(kills) +
+            tr(" · sell ", " · vender ") +
+            toString(sellValue(kind, level)) + "g"
+        if (level < 3) {
+            line = line + tr(" · U upgrade ", " · U mejorar ") +
+                toString(upgradeCost(kind, level)) + "g"
+        }
+        return line + synergyLine()
+    }
+    if (isPathCell(cursorCol, cursorRow)) {
+        return tr("Ash road — no building", "Camino de ceniza — no construir")
+    }
+    val kind = towerKindByIndex(selectedKind)
+    return kind.displayName(language) + " " + toString(kind.cost) + "g · " +
+        kind.blurb(language)
+}
+
+fun drawHud() {
+    drawRect(0.0, 0.0, Board.viewWidth, 62.0, Palette.panel, 20)
+    drawText(24.0, 40.0,
+        tr("Gold ", "Oro ") + toString(gold) +
+            tr("   Lives ", "   Vidas ") + toString(lives) +
+            tr("   Wave ", "   Oleada ") + toString(wave) +
+            tr("   Score ", "   Puntos ") + toString(score),
+        21.0, Palette.accent, 21)
+    val status = if (waveActive == 1) {
+        tr("Creeps left ", "Quedan ") +
+            toString(toSpawn + entityCount("creep"))
+    } else {
+        tr("Next wave in ", "Siguiente en ") +
+            toString(int(betweenTimer) + 1) +
+            tr("s — SPACE now (+gold)", "s — ESPACIO ahora (+oro)")
+    }
+    drawText(600.0, 40.0, status, 17.0, Palette.text, 21)
+    drawRect(0.0, 584.0, Board.viewWidth, 56.0, Palette.panel, 20)
+    drawText(24.0, 610.0, cursorInfoLine(), 17.0, Palette.text, 21)
+    drawText(24.0, 632.0,
+        tr("1 Arrow 50 · 2 Cannon 110 · 3 Frost 80 · 4 Arcane 140 · U upgrade · X sell · F fast",
+            "1 Flecha 50 · 2 Canon 110 · 3 Escarcha 80 · 4 Arcana 140 · U mejorar · X vender · F rapido"),
+        14.0, Palette.muted, 21)
+    drawMeteorHud()
+    if (fastForward == 1) {
+        drawText(880.0, 40.0, ">>", 22.0, Palette.good, 21)
+    }
+    if (bannerTimer > 0.0) {
+        drawRect(280.0, 96.0, 400.0, 44.0, Palette.panel, 30)
+        drawText(300.0, 124.0, bannerText, 18.0, Palette.accent, 31)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Second map + meteor (wave 7, second half). Map 1 is the ash road
+// above, unchanged. Map 2, the Lantern Descent, marches vertically:
+// three north-south legs joined at the bottom and top. Waypoints and
+// path cells branch on `mapIndex`; everything else — towers, waves,
+// economy — is map-agnostic, which is the point of data-driven roads.
+// Press M in the menu to choose; R calls a meteor during play.
+// ---------------------------------------------------------------------------
+
+var mapIndex = 1
+var meteorCd = 0.0
+var meteorsCalled = 0
+var achMeteor = 0
+
+fun mapName(): String = when (mapIndex) {
+    2 -> tr("Lantern Descent", "Descenso de faroles")
+    else -> tr("Ash Road", "Camino de ceniza")
+}
+
+fun cycleMap() {
+    mapIndex = if (mapIndex == 1) { 2 } else { 1 }
+    playSound("menu-move", 0.55, 1.1)
+    emitEvent("map", mapIndex)
+}
+
+fun waypointCol2(index: Int): Int = when (index) {
+    0 -> 1
+    1 -> 1
+    2 -> 4
+    3 -> 4
+    4 -> 7
+    5 -> 7
+    6 -> 10
+    else -> 10
+}
+
+fun waypointRow2(index: Int): Int = when (index) {
+    0 -> -1
+    1 -> 6
+    2 -> 6
+    3 -> 1
+    4 -> 1
+    5 -> 6
+    6 -> 6
+    else -> 8
+}
+
+fun isPathCell2(col: Int, row: Int): Bool {
+    if (col == 1 && row <= 6) { return true }
+    if (row == 6 && col >= 1 && col <= 4) { return true }
+    if (col == 4 && row >= 1 && row <= 6) { return true }
+    if (row == 1 && col >= 4 && col <= 7) { return true }
+    if (col == 7 && row >= 1 && row <= 6) { return true }
+    if (row == 6 && col >= 7 && col <= 10) { return true }
+    if (col == 10 && row >= 6) { return true }
+    return false
+}
+
+// Meteor: the party's panic button. 45s cooldown, big splash at the
+// build cursor, kills pay bounties like tower kills do.
+fun callMeteor(): Bool {
+    if (meteorCd > 0.0) {
+        banner(tr("Meteor recharging ", "Meteoro recargando ") +
+            toString(int(meteorCd) + 1) + "s")
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    meteorCd = 45.0
+    meteorsCalled += 1
+    val cx = cellCenterX(cursorCol)
+    val cy = cellCenterY(cursorRow)
+    banner(tr("METEOR!", "METEORO!"))
+    playSound("meteor", 0.98, 0.72)
+    screenShake(10.0)
+    emitEvent("meteor", meteorsCalled)
+    for (creep in queryEntities("creep")) {
+        if (!entityAlive(creep)) { continue }
+        val dx = entityX(creep) - cx
+        val dy = entityY(creep) - cy
+        val distance = sqrt(dx * dx + dy * dy)
+        if (distance <= 150.0) {
+            val falloff = 1.0 - distance / 300.0
+            damageCreep(creep, 260.0 * falloff, -1)
+        }
+    }
+    achMeteor = unlockAchievement(achMeteor,
+        tr("Skyfall Caller", "Llamador de cielos"))
+    return true
+}
+
+fun updateMeteor(dt: Float) {
+    meteorCd = max(0.0, meteorCd - dt)
+}
+
+fun drawMeteorHud() {
+    val label = if (meteorCd <= 0.0) {
+        tr("R meteor ready", "R meteoro listo")
+    } else {
+        tr("R meteor ", "R meteoro ") + toString(int(meteorCd) + 1) + "s"
+    }
+    drawText(760.0, 610.0, label, 15.0,
+        if (meteorCd <= 0.0) { Palette.good } else { Palette.muted }, 21)
+    drawText(760.0, 632.0, mapName(), 14.0, Palette.muted, 21)
+}
+
+// Frost nova (E): every creep on the road slows hard for 3s.
+// 40s cooldown, no damage — pure tempo, priced against the meteor.
+var novaCd = 0.0
+var novasCalled = 0
+
+fun callFrostNova(): Bool {
+    if (novaCd > 0.0) {
+        banner(tr("Frost nova recharging ", "Nova de escarcha recargando ") +
+            toString(int(novaCd) + 1) + "s")
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    novaCd = 40.0
+    novasCalled += 1
+    banner(tr("FROST NOVA!", "NOVA DE ESCARCHA!"))
+    playSound("frost-nova", 0.92, 1.15)
+    emitEvent("frost-nova", novasCalled)
+    for (creep in queryEntities("creep")) {
+        if (!entityAlive(creep)) { continue }
+        setEntityData(creep, "slowUntil", elapsed + 3.0)
+        setEntityData(creep, "slowFactor", 0.35)
+    }
+    return true
+}
+
+fun updateNova(dt: Float) {
+    novaCd = max(0.0, novaCd - dt)
+}
+
+// Interest tiers: saving pays more as the waves deepen, so the
+// greed line stays a real strategy instead of a flat cap.
+fun interestCap(): Int = 40 + wave * 4
+
+fun interestFor(goldNow: Int): Int = int(min(interestCap(), int(goldNow * 0.08)))
+
+// Tower synergies: placement is a puzzle, not just coverage.
+// Same-kind neighbours feed each other (+15% damage each, max +45%);
+// a frost tower beside an arcane tower supercharges its chain
+// (+25% damage). Computed at fire time from the board, so selling
+// or upgrading re-prices the whole cluster immediately.
+
+fun synergyMultiplier(towerId: Int): Float {
+    val kindName = toString(entityData(towerId, "kind") ?: "ARROW")
+    val col = int(entityData(towerId, "col") ?: -1)
+    val row = int(entityData(towerId, "row") ?: -1)
+    var sameKind = 0
+    var frostArcane = 0
+    for (other in queryEntities("tower")) {
+        if (other == towerId || !entityAlive(other)) { continue }
+        val otherCol = int(entityData(other, "col") ?: -9)
+        val otherRow = int(entityData(other, "row") ?: -9)
+        val adjacent = abs((otherCol - col) * 1.0) +
+            abs((otherRow - row) * 1.0) == 1.0
+        if (!adjacent) { continue }
+        val otherKind = toString(entityData(other, "kind") ?: "")
+        if (otherKind == kindName) { sameKind += 1 }
+        if ((kindName == "ARCANE" && otherKind == "FROST") ||
+            (kindName == "FROST" && otherKind == "ARCANE")) {
+            frostArcane = 1
+        }
+    }
+    var mult = 1.0 + min(3, sameKind) * 0.15
+    if (frostArcane == 1) { mult = mult * 1.25 }
+    return mult
+}
+
+fun synergyLine(): String {
+    val towerId = towerAt(cursorCol, cursorRow)
+    if (towerId < 0) { return "" }
+    val mult = synergyMultiplier(towerId)
+    if (mult <= 1.0) { return "" }
+    return tr(" · synergy x", " · sinergia x") +
+        toString(int(mult * 100.0)) + "%"
+}
+
+// ---------------------------------------------------------------------------
+// Save data: versioned, migrated by key presence like every Ma3d
+// sample. Meta progress (high wave, achievements) persists; a run in
+// progress saves gold/lives/wave so a session can resume.
+// ---------------------------------------------------------------------------
+
+fun saveGame(): String {
+    saveSetVersion(1)
+    saveSet("gold", gold)
+    saveSet("lives", lives)
+    saveSet("wave", wave)
+    saveSet("score", score)
+    saveSet("highWave", highWave)
+    saveSet("gamesPlayed", gamesPlayed)
+    saveSet("creepsKilled", creepsKilled)
+    saveSet("wardensSlain", wardensSlain)
+    saveSet("achievementsDone", achievementsDone)
+    saveSet("achFirstTower", achFirstTower)
+    saveSet("achWave10", achWave10)
+    saveSet("achWarden", achWarden)
+    saveSet("achRich", achRich)
+    saveSet("achPerfect", achPerfect)
+    saveSet("achArsenal", achArsenal)
+    saveSet("language", language)
+    saveSet("mapIndex", mapIndex)
+    saveSet("meteorsCalled", meteorsCalled)
+    saveSet("achMeteor", achMeteor)
+    return saveExport()
+}
+
+fun loadGame(text: String): Bool {
+    if (!saveImport(text)) { return false }
+    migratedFromVersion = if (saveHas("achievementsDone")) { 1 } else { 0 }
+    gold = int(saveGet("gold", 220))
+    lives = int(saveGet("lives", 20))
+    wave = int(saveGet("wave", 0))
+    score = int(saveGet("score", 0))
+    highWave = int(saveGet("highWave", 0))
+    gamesPlayed = int(saveGet("gamesPlayed", 0))
+    creepsKilled = int(saveGet("creepsKilled", 0))
+    wardensSlain = int(saveGet("wardensSlain", 0))
+    achievementsDone = int(saveGet("achievementsDone", 0))
+    achFirstTower = int(saveGet("achFirstTower", 0))
+    achWave10 = int(saveGet("achWave10", 0))
+    achWarden = int(saveGet("achWarden", 0))
+    achRich = int(saveGet("achRich", 0))
+    achPerfect = int(saveGet("achPerfect", 0))
+    achArsenal = int(saveGet("achArsenal", 0))
+    language = int(saveGet("language", 0))
+    mapIndex = int(saveGet("mapIndex", 1))
+    meteorsCalled = int(saveGet("meteorsCalled", 0))
+    achMeteor = int(saveGet("achMeteor", 0))
+    return true
+}
+
+fun summary(): String {
+    return "wave=" + toString(wave) +
+        " gold=" + toString(gold) +
+        " lives=" + toString(lives) +
+        " score=" + toString(score) +
+        " towers=" + toString(entityCount("tower")) +
+        " creeps=" + toString(entityCount("creep")) +
+        " killed=" + toString(creepsKilled) +
+        " leaked=" + toString(creepsLeaked) +
+        " achievements=" + toString(achievementsDone) +
+        " map=" + toString(mapIndex) +
+        " mutator=" + toString(waveMutator(wave)) +
+        " tier=" + toString(endlessTier(wave))
+}
+
+// ---------------------------------------------------------------------------
+// Input: cursor, building, wave calls. One place, scene-driven.
+// ---------------------------------------------------------------------------
+
+fun updateCursor() {
+    if (keyPressed("left") || keyPressed("a")) {
+        cursorCol = int(max(0, cursorCol - 1))
+    }
+    if (keyPressed("right") || keyPressed("d")) {
+        cursorCol = int(min(Board.cols - 1, cursorCol + 1))
+    }
+    if (keyPressed("up") || keyPressed("w")) {
+        cursorRow = int(max(0, cursorRow - 1))
+    }
+    if (keyPressed("down") || keyPressed("s")) {
+        cursorRow = int(min(Board.rows - 1, cursorRow + 1))
+    }
+    if (keyPressed("1")) { buildTower(0) }
+    if (keyPressed("2")) { buildTower(1) }
+    if (keyPressed("3")) { buildTower(2) }
+    if (keyPressed("4")) { buildTower(3) }
+    if (keyPressed("u")) { upgradeTowerAtCursor() }
+    if (keyPressed("x")) { sellTowerAtCursor() }
+    if (keyPressed("space") || keyPressed("enter")) { callWaveEarly() }
+    if (keyPressed("r")) { callMeteor() }
+    if (keyPressed("e")) { callFrostNova() }
+    if (keyPressed("f")) {
+        fastForward = if (fastForward == 1) { 0 } else { 1 }
+        banner(if (fastForward == 1) {
+            tr("Fast-forward on", "Avance rapido")
+        } else {
+            tr("Normal speed", "Velocidad normal")
+        })
+    }
+    if (keyPressed("l")) {
+        language = if (language == 1) { 0 } else { 1 }
+        emitEvent("language", language)
+    }
+}
+
+fun simulate(dt: Float) {
+    updateMeteor(dt)
+    updateNova(dt)
+    elapsed += dt
+    bannerTimer = max(0.0, bannerTimer - dt)
+    updateSpawning(dt)
+    updateCreeps(dt)
+    updateTowers(dt)
+    updateProjectiles(dt)
+    physicsStep(dt)
+    checkWaveEnd()
+}
+
+// ---------------------------------------------------------------------------
+// Scenes: menu, codex, game, pause, gameover.
+// ---------------------------------------------------------------------------
+
+scene menu {
+    enter {
+        playMusic("menu-theme", 0.45)
+        cameraSet(480.0, 320.0, 1.0)
+    }
+    tick {
+        if (keyPressed("enter") || keyPressed("space")) { startGame() }
+        if (keyPressed("c")) {
+            scenePush("codex")
+            sceneEnter("codex")
+        }
+        if (keyPressed("m")) { cycleMap() }
+        if (keyPressed("l")) {
+            language = if (language == 1) { 0 } else { 1 }
+            emitEvent("language", language)
+        }
+    }
+    draw {
+        drawBoard()
+        drawRect(0.0, 0.0, Board.viewWidth, Board.viewHeight,
+            "#aa000000", 15)
+        drawText(320.0, 200.0, "SHARDHOLD", 56.0, Palette.accent, 16)
+        drawText(300.0, 244.0,
+            tr("Tower defense in Rotlang", "Tower defense en Rotlang"),
+            21.0, Palette.text, 16)
+        drawText(340.0, 310.0,
+            tr("ENTER — hold the road", "ENTER — defiende el camino"),
+            24.0, Palette.text, 16)
+        drawText(300.0, 356.0,
+            tr("Arrows cursor · 1-4 build · U upgrade · X sell",
+                "Flechas cursor · 1-4 construir · U mejorar · X vender"),
+            17.0, Palette.muted, 16)
+        drawText(330.0, 392.0,
+            tr("SPACE call wave · F fast · C codex · L language · M map",
+                "ESPACIO oleada · F rapido · C codice · L idioma · M mapa"),
+            17.0, Palette.muted, 16)
+        drawText(360.0, 428.0,
+            tr("Map: ", "Mapa: ") + mapName(),
+            19.0, Palette.accent, 16)
+        if (highWave > 0) {
+            drawText(380.0, 440.0,
+                tr("Best wave ", "Mejor oleada ") + toString(highWave),
+                19.0, Palette.good, 16)
+        }
+    }
+}
+
+scene codex {
+    tick {
+        if (keyPressed("escape") || keyPressed("c")) {
+            scenePop()
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, Board.viewWidth, Board.viewHeight,
+            Palette.background, 0)
+        drawText(360.0, 90.0, tr("CODEX", "CODICE"), 36.0,
+            Palette.accent, 10)
+        for (index in 0 until 4) {
+            val kind = towerKindByIndex(index)
+            val y = 150.0 + index * 52.0
+            drawCircle(220.0, y - 8.0, 14.0, kind.color, 10)
+            drawText(250.0, y,
+                toString(index + 1) + " " + kind.displayName(language) +
+                    " — " + toString(kind.cost) + "g · " +
+                    kind.blurb(language),
+                19.0, Palette.text, 10)
+        }
+        for (index in 0 until 7) {
+            val kind = when (index) {
+                0 -> CreepKind.HUSK
+                1 -> CreepKind.RUNNER
+                2 -> CreepKind.SWARM
+                3 -> CreepKind.BRUTE
+                4 -> CreepKind.HEALER
+                5 -> CreepKind.SHIELDED
+                else -> CreepKind.WARDEN
+            }
+            val y = 392.0 + index * 32.0
+            drawCircle(220.0, y - 6.0, 10.0, kind.color, 10)
+            drawText(250.0, y,
+                kind.displayName(language) +
+                    tr(" — HP ", " — HP ") + toString(int(kind.hp)) +
+                    tr(" · bounty ", " · botin ") +
+                    toString(kind.bounty) + "g" +
+                    tr(" · leak ", " · fuga ") + toString(kind.leak),
+                17.0, Palette.muted, 10)
+        }
+        drawText(220.0, 596.0,
+            tr("Same-kind neighbours +15% damage. Frost+Arcane +25%.",
+                "Vecinas iguales +15% dano. Escarcha+Arcana +25%."),
+            16.0, Palette.accent, 10)
+        drawText(220.0, 622.0,
+            tr("R meteor · E frost nova · M map · interest grows per wave",
+                "R meteoro · E nova de escarcha · M mapa · interes crece"),
+            16.0, Palette.muted, 10)
+    }
+}
+
+scene game {
+    enter {
+        setGravity(0.0, 0.0)
+        setWorldBounds(-80.0, 0.0, Board.viewWidth + 80.0,
+            Board.viewHeight)
+        setPhysicsSubsteps(2)
+        playMusic("shardhold-theme", 0.55)
+        emitEvent("game-start", gamesPlayed)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p")) {
+            scenePush("pause")
+            sceneEnter("pause")
+            return
+        }
+        updateCursor()
+        simulate(dt)
+        if (fastForward == 1 && sceneName() == "game") {
+            simulate(dt)
+        }
+    }
+    draw {
+        drawBoard()
+        drawTowers()
+        drawCreeps()
+        drawProjectiles()
+        drawCursor()
+        drawHud()
+    }
+}
+
+scene pause {
+    enter {
+        playSound("pause", 0.6, 1.0)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p") ||
+            keyPressed("space")) {
+            scenePop()
+            playSound("resume", 0.6, 1.1)
+        }
+        if (keyPressed("q")) {
+            saveGame()
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawBoard()
+        drawTowers()
+        drawCreeps()
+        drawHud()
+        drawRect(300.0, 220.0, 360.0, 180.0, Palette.panel, 40)
+        drawText(410.0, 290.0, tr("PAUSED", "PAUSA"), 38.0,
+            Palette.text, 41)
+        drawText(340.0, 340.0,
+            tr("ESC resume · Q menu", "ESC seguir · Q menu"),
+            18.0, Palette.accent, 41)
+    }
+}
+
+scene gameover {
+    enter {
+        playMusic("gameover-theme", 0.45)
+    }
+    tick {
+        if (keyPressed("space") || keyPressed("enter")) { startGame() }
+        if (keyPressed("escape")) {
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawBoard()
+        drawTowers()
+        drawRect(0.0, 0.0, Board.viewWidth, Board.viewHeight,
+            "#aa000000", 15)
+        drawText(310.0, 240.0, tr("THE SHARD FALLS", "EL FRAGMENTO CAE"),
+            44.0, Palette.danger, 16)
+        drawText(360.0, 300.0,
+            tr("Wave ", "Oleada ") + toString(wave) +
+                tr(" · Kills ", " · Bajas ") + toString(creepsKilled) +
+                tr(" · Score ", " · Puntos ") + toString(score),
+            22.0, Palette.text, 16)
+        drawText(340.0, 356.0,
+            tr("SPACE retry · ESC menu", "ESPACIO reintentar · ESC menu"),
+            19.0, Palette.accent, 16)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry points the Kotlin shell calls.
+// ---------------------------------------------------------------------------
+
+fun boot() {
+    saveSetVersion(1)
+    sceneGo("menu")
+    sceneEnter("menu")
+}
+
+fun onTick(dt: Float) {
+    sceneTick(sceneName(), dt)
+    sceneDraw(sceneName())
+}
