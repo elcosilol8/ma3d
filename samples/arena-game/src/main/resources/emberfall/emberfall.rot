@@ -15,6 +15,9 @@
 //   Hero 2: arrows move, K melee, L ember bolt, J dash, U potion,
 //           I interact
 //   P or ESC pause, ENTER start/confirm, M mute, H help from the menu.
+//   T talents, C codex, B bounty board (at the Elder), R/Y/O elixirs,
+//   1-3 shop, 4-6 craft elixirs, 7-9 socket runes, 0 sell a shard
+//   (all trading happens near Elder Maren). S settings from the menu.
 //
 // Hot reload: `val` tuning below takes the new value on reload while every
 // `var` global (run state) and every host entity is preserved, so a designer
@@ -88,10 +91,13 @@ enum class Foe(val hp: Float, val damage: Float, val speed: Float, val xp: Int,
     STALKER(58.0, 15.0, 168.0, 26, 9, "stalker", 28.0, 4.0),
     BRUTE(160.0, 21.0, 72.0, 58, 32, "brute", 48.0, 34.0),
     ACOLYTE(72.0, 13.0, 92.0, 34, 14, "acolyte", 30.0, 6.0),
+    HEXER(66.0, 12.0, 88.0, 38, 16, "hexer", 30.0, 6.0),
+    BOMBER(40.0, 26.0, 152.0, 24, 8, "bomber", 26.0, 0.0),
+    WARDEN(230.0, 18.0, 58.0, 84, 46, "warden", 52.0, 70.0),
     EMBERLORD(1150.0, 32.0, 88.0, 420, 260, "emberlord", 78.0, 48.0);
 
     fun isBoss(): Bool = this == Foe.EMBERLORD
-    fun isRanged(): Bool = this == Foe.WISP || this == Foe.ACOLYTE
+    fun isRanged(): Bool = this == Foe.WISP || this == Foe.ACOLYTE || this == Foe.HEXER
 }
 
 sealed class Reward {
@@ -238,6 +244,105 @@ var bannerText = ""
 var bannerTimer = 0.0
 var objectivePulse = 0.0
 
+// Wave-6 systems state. Same rule as everything above: `var` globals are
+// the save/rollback surface, flags are Int 0/1, and Kotlin only reports.
+//
+// Talents: one point per hero level, nine nodes in three branches
+// (Ember = damage, Ward = survival, Flow = mobility/resources), rank 0-5.
+var talentPoints = 0
+var tEmberEdge = 0
+var tEmberHeart = 0
+var tEmberNova = 0
+var tWardSkin = 0
+var tWardAegis = 0
+var tWardPhoenix = 0
+var tFlowBoots = 0
+var tFlowWell = 0
+var tFlowEcho = 0
+var shield1 = 0.0
+var shield2 = 0.0
+var shieldRegenTimer1 = 0.0
+var shieldRegenTimer2 = 0.0
+var phoenixReady = 1
+var phoenixUsed = 0
+
+// Crafting: party elixirs (timed buffs) and socketed runes (permanent
+// until the run ends). Crafted/socketed at the Elder with shards + gold.
+var elixirMight = 0
+var elixirGuard = 0
+var elixirSwift = 0
+var mightTimer = 0.0
+var guardTimer = 0.0
+var swiftTimer = 0.0
+var elixirsCrafted = 0
+var elixirsUsed = 0
+var runeFlame = 0
+var runeFrost = 0
+var runeStone = 0
+var shardsSold = 0
+var shopPurchases = 0
+
+// Bounty board: one contract at a time, generated deterministically from
+// the night and the number already completed, claimed at the Elder.
+// kind: 0 none, 1 slay a foe kind, 2 gather shards, 3 land crits,
+// 4 open chests, 5 collect pickups, 6 revive/cleanse (co-op deeds).
+var bountyKind = 0
+var bountyFoe = ""
+var bountyTarget = 0
+var bountyProgress = 0
+var bountyRewardGold = 0
+var bountyRewardXp = 0
+var bountyState = 0
+var bountiesDone = 0
+var bountiesTotal = 0
+
+// Achievements are meta-progression: they survive runs and hot reload,
+// persist through the save, and grant the party a title.
+var achFirstBlood = 0
+var achCenturion = 0
+var achRich = 0
+var achReviver = 0
+var achBossSlayer = 0
+var achNightOwl = 0
+var achComboKing = 0
+var achCritter = 0
+var achPotionMaster = 0
+var achChestHunter = 0
+var achBountyHunter = 0
+var achPhoenix = 0
+var achWardenBreaker = 0
+var achHexBreaker = 0
+var achTalentMaster = 0
+var achievementsUnlocked = 0
+var achievementToast = ""
+var achievementToastTimer = 0.0
+var goldEarnedTotal = 0
+var bestCombo = 0
+var wardensBroken = 0
+var hexersSlain = 0
+
+// Weather and the event director: the dungeon breathes between nights.
+// weather: 0 calm, 1 ember rain, 2 ash fog, 3 ember wind, 4 shrine surge.
+var weather = 0
+var weatherTimer = 0.0
+var meteorTimer = 0.0
+var eventTimer = 42.0
+var eventsFired = 0
+var goldSpriteId = -1
+var goldSpritesCaught = 0
+var companionId = -1
+var companionZapTimer = 0.0
+var companionZaps = 0
+var metaTimer = 0.0
+
+// Accessibility + localization settings (persisted, applied live).
+var language = 0
+var textScale = 1.0
+var reducedFlash = 0
+var highContrastHud = 0
+var shakeScale = 1.0
+var migratedFromVersion = 0
+
 // ---------------------------------------------------------------------------
 // Small helpers. Entity ids read like objects in gameplay code.
 // ---------------------------------------------------------------------------
@@ -319,14 +424,71 @@ fun questHint(): String = when {
 
 fun xpForNextLevel(): Int = int(xpForLevel(heroLevel * 1.0, 90.0, 1.45))
 
-fun swordDamage(): Float = 19.0 + (swordTier - 1) * 6.0 + (heroLevel - 1) * 2.2
+// Party-wide damage multiplier: Ember Edge talent + Might elixir.
+fun damageMultiplier(): Float {
+    var multiplier = 1.0 + tEmberEdge * 0.08
+    if (mightTimer > 0.0) { multiplier = multiplier * 1.25 }
+    return multiplier
+}
 
-fun armorPoints(): Float = 6.0 + (armorTier - 1) * 9.0 + (heroLevel - 1) * 1.5
+fun swordDamage(): Float =
+    (19.0 + (swordTier - 1) * 6.0 + (heroLevel - 1) * 2.2) * damageMultiplier()
+
+fun armorPoints(): Float =
+    6.0 + (armorTier - 1) * 9.0 + (heroLevel - 1) * 1.5 +
+        tWardSkin * 4.0 + runeStone * 3.0
 
 fun boltDamage(distance: Float): Float {
-    val base = 26.0 + (heroLevel - 1) * 3.0 + (swordTier - 1) * 2.0
+    val base = (26.0 + (heroLevel - 1) * 3.0 + (swordTier - 1) * 2.0) *
+        damageMultiplier()
     return base * damageFalloff(distance, 260.0, 720.0, 0.4)
 }
+
+// Flow Well raises the mana pool; the base `maxMana` val stays the tuning.
+fun maxManaNow(): Float = maxMana + tFlowWell * 15.0
+
+fun manaRegenNow(): Float {
+    var regen = manaRegenPerSecond + tFlowWell * 2.0
+    if (weather == 4) { regen = regen * 1.6 }
+    return regen
+}
+
+fun heroMaxHealthNow(): Float =
+    heroBaseHealth + (heroLevel - 1) * heroHealthPerLevel + tEmberHeart * 12.0
+
+fun heroSpeedNow(): Float {
+    var speed = heroSpeed * (1.0 + tFlowBoots * 0.06)
+    if (swiftTimer > 0.0) { speed = speed * 1.2 }
+    if (weather == 3) { speed = speed * 1.05 }
+    return speed
+}
+
+fun dashCooldownNow(): Float {
+    var cooldown = dashCooldownSeconds * (1.0 - tFlowBoots * 0.08)
+    if (swiftTimer > 0.0) { cooldown = cooldown * 0.55 }
+    return max(0.35, cooldown)
+}
+
+fun critChanceNow(): Float = critChance + tFlowEcho * 0.02
+
+fun comboWindowNow(): Float = comboWindowSeconds + tFlowEcho * 0.25
+
+fun perceptionNow(): Float = if (weather == 2) { perceptionRadius * 0.55 } else { perceptionRadius }
+
+fun aegisCapacity(): Float = tWardAegis * 14.0
+
+// Screen shake honours the accessibility scale (0 = no shake at all).
+fun shake(amount: Float) {
+    if (shakeScale > 0.0) { screenShake(amount * shakeScale) }
+}
+
+// Minimal two-language string table for the wave-6 surfaces. The main
+// quest/dialogue text stays English in this pass; menus, HUD trackers,
+// talents, codex and settings are fully localized EN/ES.
+fun tr(english: String, spanish: String): String =
+    if (language == 1) { spanish } else { english }
+
+fun panelColor(): String = if (highContrastHud == 1) { "#000000" } else { Palette.panel }
 
 // ---------------------------------------------------------------------------
 // The dungeon: one hand-laid screen of rooms. Walls are solid host
@@ -510,6 +672,10 @@ fun spawnFoe(foe: Foe, at: Vec2): Int {
     setEntityData(id, "alerted", 0)
     setEntityData(id, "chargeCd", 3.0)
     setEntityData(id, "charging", 0.0)
+    setEntityData(id, "shield", if (foe == Foe.WARDEN) { 90.0 + level * 14.0 } else { 0.0 })
+    setEntityData(id, "fuse", -1.0)
+    setEntityData(id, "hexCd", rngRange(0.6, 1.6, "ai"))
+    setEntityData(id, "hexed", 0.0)
     if (foe.isBoss()) { bossId = id }
     return id
 }
@@ -517,12 +683,48 @@ fun spawnFoe(foe: Foe, at: Vec2): Int {
 fun kindForNight(): Foe {
     val roll = rngFloat("spawn")
     return when {
-        night >= 3 && roll < 0.14 -> Foe.BRUTE
-        night >= 2 && roll < 0.30 -> Foe.ACOLYTE
-        roll < 0.48 -> Foe.STALKER
-        roll < 0.72 -> Foe.WISP
+        night >= 4 && roll < 0.07 -> Foe.WARDEN
+        night >= 3 && roll < 0.15 -> Foe.HEXER
+        night >= 3 && roll < 0.27 -> Foe.BRUTE
+        night >= 2 && roll < 0.37 -> Foe.BOMBER
+        night >= 2 && roll < 0.50 -> Foe.ACOLYTE
+        roll < 0.64 -> Foe.STALKER
+        roll < 0.84 -> Foe.WISP
         else -> Foe.HUSK
     }
+}
+
+// Name-based spawn used by the event director, bounties and tooling/tests;
+// gameplay code that knows the kind at authoring time uses spawnFoe(Foe).
+fun spawnFoeByName(kind: String, x: Float, y: Float): Int {
+    val foe = when (kind) {
+        "WISP" -> Foe.WISP
+        "STALKER" -> Foe.STALKER
+        "BRUTE" -> Foe.BRUTE
+        "ACOLYTE" -> Foe.ACOLYTE
+        "HEXER" -> Foe.HEXER
+        "BOMBER" -> Foe.BOMBER
+        "WARDEN" -> Foe.WARDEN
+        "EMBERLORD" -> Foe.EMBERLORD
+        else -> Foe.HUSK
+    }
+    val id = spawnFoe(foe, Vec2(clampToWorld(x, worldWidth), clampToWorld(y, worldHeight)))
+    setEntityData(id, "ai", "chase")
+    setEntityData(id, "alerted", 1)
+    return id
+}
+
+fun foeDisplayName(kind: String): String = when (kind) {
+    "HUSK" -> tr("Husk", "Cascaron")
+    "WISP" -> tr("Wisp", "Fuego fatuo")
+    "STALKER" -> tr("Stalker", "Acechador")
+    "BRUTE" -> tr("Brute", "Bruto")
+    "ACOLYTE" -> tr("Acolyte", "Acolito")
+    "HEXER" -> tr("Hexer", "Hechicero")
+    "BOMBER" -> tr("Bomber", "Bombardero")
+    "WARDEN" -> tr("Ember Warden", "Guardian de brasas")
+    "EMBERLORD" -> tr("Emberlord", "Senor de las brasas")
+    else -> kind
 }
 
 fun populateDungeon() {
@@ -574,6 +776,7 @@ fun applyReward(player: Int, reward: Reward) {
         }
         is Gold -> {
             gold += reward.amount
+            goldEarnedTotal += reward.amount
             floatText(id.pos(), "+" + toString(reward.amount) + "g", Palette.gold)
             playSound("coin", 0.7, rngRange(0.95, 1.15, "audio"))
         }
@@ -583,10 +786,11 @@ fun applyReward(player: Int, reward: Reward) {
             playSound("shard", 0.85, 1.2)
             emitEvent("shard", shards)
             advanceQuest(0, reward.amount)
+            advanceBounty(2, "", reward.amount)
         }
         is Mana -> {
-            if (player == 1) { mana1 = min(maxMana, mana1 + reward.amount) }
-            else { mana2 = min(maxMana, mana2 + reward.amount) }
+            if (player == 1) { mana1 = min(maxManaNow(), mana1 + reward.amount) }
+            else { mana2 = min(maxManaNow(), mana2 + reward.amount) }
             floatText(id.pos(), "+MANA", Palette.mana)
             playSound("mana", 0.7, 1.25)
         }
@@ -658,13 +862,17 @@ fun gainXp(amount: Int) {
     while (heroXp >= xpForNextLevel()) {
         heroXp -= xpForNextLevel()
         heroLevel += 1
-        val newMax = heroBaseHealth + (heroLevel - 1) * heroHealthPerLevel
+        talentPoints += 1
+        val newMax = heroMaxHealthNow()
         setMaxHealth(hero1Id, newMax, false)
         setMaxHealth(hero2Id, newMax, false)
         healEntity(hero1Id, heroHealthPerLevel)
         healEntity(hero2Id, heroHealthPerLevel)
         banner("Level " + toString(heroLevel) + " — the ember brightens")
         playSound("level-up", 0.9, 1.0)
+        playArpeggio(0.9)
+        banner(tr("Level ", "Nivel ") + toString(heroLevel) +
+            tr(" — talent point earned (T)", " — punto de talento (T)"))
         burst(hero1Id.pos(), 18, "ember-particle", 150.0)
         burst(hero2Id.pos(), 18, "frost-particle", 150.0)
         emitEvent("level", heroLevel)
@@ -759,27 +967,43 @@ fun talkToElder(player: Int) {
     }
 }
 
+// The Elder's prices breathe: later nights and repeat purchases push
+// them up, so gold keeps its value across a long run.
+fun shopPriceMultiplier(): Float =
+    1.0 + (night - 1) * 0.07 + shopPurchases * 0.015
+
+fun priced(base: Int): Int = int(base * shopPriceMultiplier() + 0.5)
+
+fun nearElder(): Bool =
+    entityDistance(hero1Id, elderId) <= interactRange ||
+        entityDistance(hero2Id, elderId) <= interactRange
+
 fun buyFromElder(slot: Int) {
-    // Shop keys work near the Elder: 1 potion, 2 sword, 3 armor.
-    if (entityDistance(hero1Id, elderId) > interactRange &&
-        entityDistance(hero2Id, elderId) > interactRange) {
+    // Shop keys work near the Elder: 1 potion, 2 sword, 3 armor,
+    // 4-6 craft elixirs (might/guard/swift), 7-9 socket runes
+    // (flame/frost/stone), 0 sell one shard.
+    if (!nearElder()) {
         say("Elder Maren", "Come closer if you want to trade.")
+        return
+    }
+    if (slot >= 4 || slot == 0) {
+        craftOrSocket(slot)
         return
     }
     when (slot) {
         1 -> {
-            if (gold < shopPotionPrice) {
-                say("Elder Maren", "A potion is " + toString(shopPotionPrice) + " gold.")
+            if (gold < priced(shopPotionPrice)) {
+                say("Elder Maren", "A potion is " + toString(priced(shopPotionPrice)) + " gold.")
                 playSound("denied", 0.7, 0.8)
                 return
             }
-            gold -= shopPotionPrice
+            gold -= priced(shopPotionPrice)
             potions += 1
             say("Elder Maren", "Drink deep, and share.")
             playSound("coin", 0.8, 1.1)
         }
         2 -> {
-            val price = shopSwordPrice * swordTier
+            val price = priced(shopSwordPrice * swordTier)
             if (gold < price) {
                 say("Elder Maren", "Reforging the sword costs " + toString(price) + " gold.")
                 playSound("denied", 0.7, 0.8)
@@ -789,7 +1013,7 @@ fun buyFromElder(slot: Int) {
             applyReward(1, Sword)
         }
         else -> {
-            val price = shopArmorPrice * armorTier
+            val price = priced(shopArmorPrice * armorTier)
             if (gold < price) {
                 say("Elder Maren", "Warding the armor costs " + toString(price) + " gold.")
                 playSound("denied", 0.7, 0.8)
@@ -799,7 +1023,138 @@ fun buyFromElder(slot: Int) {
             applyReward(1, Armor)
         }
     }
+    shopPurchases += 1
     emitEvent("shop", gold)
+}
+
+// Crafting and runes share the Elder's bench. Elixirs cost gold + a shard
+// and stack in the party satchel; runes cost shards only and socket up to
+// rank 3, permanently for the run.
+fun craftOrSocket(slot: Int) {
+    when (slot) {
+        4 -> craftElixir(1)
+        5 -> craftElixir(2)
+        6 -> craftElixir(3)
+        7 -> socketRune(1)
+        8 -> socketRune(2)
+        9 -> socketRune(3)
+        else -> sellShard()
+    }
+}
+
+fun elixirName(kind: Int): String = when (kind) {
+    1 -> tr("Might elixir", "Elixir de poder")
+    2 -> tr("Guard elixir", "Elixir de guardia")
+    else -> tr("Swift elixir", "Elixir de prisa")
+}
+
+fun elixirCount(kind: Int): Int = when (kind) {
+    1 -> elixirMight
+    2 -> elixirGuard
+    else -> elixirSwift
+}
+
+fun craftElixir(kind: Int) {
+    val cost = priced(38)
+    if (gold < cost || shards < 1) {
+        say("Elder Maren", tr("An elixir needs ", "Un elixir cuesta ") +
+            toString(cost) + tr(" gold and a shard.", " de oro y un fragmento."))
+        playSound("denied", 0.7, 0.8)
+        return
+    }
+    gold -= cost
+    shards -= 1
+    if (kind == 1) { elixirMight += 1 }
+    if (kind == 2) { elixirGuard += 1 }
+    if (kind == 3) { elixirSwift += 1 }
+    elixirsCrafted += 1
+    shopPurchases += 1
+    say("Elder Maren", elixirName(kind) + tr(" brewed. Drink together.", " listo. Beban juntos."))
+    playSound("brew", 0.85, 1.05)
+    burst(elderId.pos(), 14, "heal-particle", 110.0)
+    emitEvent("craft", kind)
+}
+
+fun useElixir(kind: Int) {
+    if (elixirCount(kind) <= 0) {
+        banner(tr("No ", "Sin ") + elixirName(kind) +
+            tr(" — craft one at the Elder (4/5/6)", " — crea uno con la Anciana (4/5/6)"))
+        playSound("denied", 0.65, 0.85)
+        return
+    }
+    if (kind == 1) {
+        elixirMight -= 1
+        mightTimer = 45.0
+    }
+    if (kind == 2) {
+        elixirGuard -= 1
+        guardTimer = 45.0
+    }
+    if (kind == 3) {
+        elixirSwift -= 1
+        swiftTimer = 40.0
+    }
+    elixirsUsed += 1
+    banner(elixirName(kind) + tr(" — the party surges", " — el grupo se enciende"))
+    playSound("elixir", 0.9, 1.15)
+    playArpeggio(1.1)
+    burst(hero1Id.pos(), 16, "ember-particle", 150.0)
+    burst(hero2Id.pos(), 16, "frost-particle", 150.0)
+    emitEvent("elixir", kind)
+}
+
+fun runeName(kind: Int): String = when (kind) {
+    1 -> tr("Flame rune", "Runa de llama")
+    2 -> tr("Frost rune", "Runa de escarcha")
+    else -> tr("Stone rune", "Runa de piedra")
+}
+
+fun runeRank(kind: Int): Int = when (kind) {
+    1 -> runeFlame
+    2 -> runeFrost
+    else -> runeStone
+}
+
+fun socketRune(kind: Int) {
+    val rank = runeRank(kind)
+    if (rank >= 3) {
+        say("Elder Maren", runeName(kind) + tr(" is already at rank 3.", " ya esta en rango 3."))
+        playSound("denied", 0.7, 0.8)
+        return
+    }
+    val cost = 2 + rank * 2
+    if (shards < cost) {
+        say("Elder Maren", runeName(kind) + tr(" needs ", " necesita ") +
+            toString(cost) + tr(" shards.", " fragmentos."))
+        playSound("denied", 0.7, 0.8)
+        return
+    }
+    shards -= cost
+    if (kind == 1) { runeFlame += 1 }
+    if (kind == 2) { runeFrost += 1 }
+    if (kind == 3) { runeStone += 1 }
+    shopPurchases += 1
+    banner(runeName(kind) + tr(" socketed (rank ", " engarzada (rango ") +
+        toString(rank + 1) + ")")
+    playSound("rune", 0.9, 0.95)
+    burst(elderId.pos(), 20, "shrine-particle", 160.0)
+    emitEvent("rune", kind)
+}
+
+fun sellShard() {
+    if (shards <= 0) {
+        say("Elder Maren", tr("You carry no shards to sell.", "No llevas fragmentos para vender."))
+        playSound("denied", 0.7, 0.8)
+        return
+    }
+    shards -= 1
+    shardsSold += 1
+    val value = priced(30)
+    gold += value
+    goldEarnedTotal += value
+    say("Elder Maren", tr("A fair price: ", "Un precio justo: ") + toString(value) + " gold.")
+    playSound("coin", 0.85, 1.2)
+    emitEvent("sell-shard", gold)
 }
 
 // ---------------------------------------------------------------------------
@@ -817,10 +1172,35 @@ fun damageFoe(id: Int, rawAmount: Float, sourcePlayer: Int, canCrit: Bool) {
     if (!id.isAlive()) { return }
     var amount = rawAmount
     var crit = 0
-    if (canCrit && rngChance(critChance, "combat")) {
+    if (canCrit && rngChance(critChanceNow(), "combat")) {
         amount = amount * critMultiplier
         crit = 1
         crits += 1
+        advanceBounty(3, "", 1)
+    }
+    // The Warden's ember shield eats damage until it shatters; only then
+    // does the body underneath take real wounds. Co-op focus fire breaks it.
+    val shieldLeft = id.dataFloat("shield", 0.0)
+    if (shieldLeft > 0.0) {
+        val absorbed = min(shieldLeft, amount)
+        setEntityData(id, "shield", shieldLeft - absorbed)
+        amount -= absorbed
+        floatText(id.pos(), tr("SHIELDED", "ESCUDO"), Palette.frost)
+        burst(id.pos(), 4, "frost-particle", 110.0)
+        playSound("shield-hit", 0.55, 1.3)
+        if (shieldLeft - absorbed <= 0.0) {
+            wardensBroken += 1
+            banner(tr("The Warden's shield shatters!", "El escudo del Guardian se rompe!"))
+            playSound("shield-break", 0.9, 0.8)
+            shake(6.0)
+            applyStatus(id, "stun", 1.4)
+            emitEvent("warden-broken", wardensBroken)
+        }
+        if (amount <= 0.0) {
+            setEntityData(id, "alerted", 1)
+            setEntityData(id, "ai", "chase")
+            return
+        }
     }
     val armor = id.dataFloat("armor", 0.0)
     amount = amount * armorMitigation(armor, 60.0)
@@ -852,6 +1232,9 @@ fun killFoe(id: Int, sourcePlayer: Int) {
     despawnEntity(id)
     kills += 1
     gold += foeGold
+    goldEarnedTotal += foeGold
+    if (kind == "HEXER") { hexersSlain += 1 }
+    advanceBounty(1, kind, 1)
     emitEvent("kill", kills)
     playSound("foe-down", 0.75, rngRange(0.88, 1.1, "audio"))
     burst(at, 16, "ash-particle", 170.0)
@@ -859,7 +1242,7 @@ fun killFoe(id: Int, sourcePlayer: Int) {
     advanceQuest(1, 1)
     if (wasBoss) {
         bossId = -1
-        screenShake(14.0)
+        shake(14.0)
         banner("The Emberlord falls")
         playSound("boss-down", 0.95, 0.75)
         dropPickup("heart", at + Vec2(-40.0, 0.0), 1)
@@ -877,7 +1260,26 @@ fun hurtHero(player: Int, rawAmount: Float) {
     if (invuln > 0.0) { return }
     val id = heroId(player)
     if (!id.isAlive()) { return }
-    val amount = rawAmount * armorMitigation(armorPoints(), 55.0)
+    var amount = rawAmount * armorMitigation(armorPoints(), 55.0)
+    if (guardTimer > 0.0) { amount = amount * 0.7 }
+    // Ward Aegis: a regenerating bubble absorbs before health is touched.
+    if (player == 1) {
+        shieldRegenTimer1 = 4.0
+        val absorbed = min(shield1, amount)
+        shield1 -= absorbed
+        amount -= absorbed
+        if (absorbed > 0.0) { floatText(id.pos(), tr("AEGIS", "EGIDA"), Palette.frost) }
+    } else {
+        shieldRegenTimer2 = 4.0
+        val absorbed = min(shield2, amount)
+        shield2 -= absorbed
+        amount -= absorbed
+        if (absorbed > 0.0) { floatText(id.pos(), tr("AEGIS", "EGIDA"), Palette.frost) }
+    }
+    if (amount <= 0.0) {
+        playSound("aegis-block", 0.6, 1.25)
+        return
+    }
     val remaining = damageEntity(id, amount)
     damageTaken += amount
     if (player == 1) {
@@ -887,11 +1289,27 @@ fun hurtHero(player: Int, rawAmount: Float) {
         invuln2 = 0.45
         hurtFlash2 = 0.3
     }
-    screenShake(4.0)
+    shake(4.0)
     playSound("hero-hurt", 0.85, if (player == 1) { 0.92 } else { 1.08 })
     emitEvent("hero-hurt", player)
     floatText(id.pos(), "-" + toString(int(amount)), Palette.danger)
     if (remaining <= 0.0) {
+        // Ward Phoenix: once per night, a hero who would fall instead
+        // bursts back at 40% health. The partner still matters — it is
+        // once, and the night is long.
+        if (tWardPhoenix > 0 && phoenixReady == 1) {
+            phoenixReady = 0
+            phoenixUsed += 1
+            setHealth(id, entityMaxHealth(id) * 0.4)
+            if (player == 1) { invuln1 = 2.0 } else { invuln2 = 2.0 }
+            banner(tr("Phoenix flame! Hero ", "Llama fenix! Heroe ") +
+                toString(player) + tr(" refuses to fall", " se niega a caer"))
+            playSound("phoenix", 0.95, 1.0)
+            burst(id.pos(), 34, "ember-particle", 240.0)
+            shake(7.0)
+            emitEvent("phoenix", player)
+            return
+        }
         downHero(player)
     }
 }
@@ -924,6 +1342,7 @@ fun reviveHero(player: Int) {
     setSprite(id, if (player == 1) { "hero-ember" } else { "hero-frost" })
     if (player == 1) { invuln1 = 1.6 } else { invuln2 = 1.6 }
     revives += 1
+    advanceBounty(6, "", 1)
     banner("Hero " + toString(player) + " rises again")
     playSound("revive", 0.95, 1.1)
     emitEvent("revive", player)
@@ -1001,7 +1420,7 @@ fun bossRadialBurst(id: Int, count: Int) {
         setEntityData(spit, "life", 2.6)
     }
     playSound("boss-burst", 0.9, 0.8)
-    screenShake(6.0)
+    shake(6.0)
     emitEvent("boss-burst", count)
 }
 
@@ -1022,7 +1441,18 @@ fun updateProjectiles(dt: Float) {
                 val owner = id.dataInt("owner", 1)
                 val damage = boltDamage(id.dataFloat("travelled", 0.0))
                 damageFoe(contact, damage, owner, true)
-                applyStatus(contact, "burn", burnSeconds)
+                applyStatus(contact, "burn", burnSeconds + runeFlame * 0.9)
+                // Ember Nova: bolts splash embers onto nearby foes.
+                if (tEmberNova > 0) {
+                    for (near in queryEntities("enemy")) {
+                        if (near != contact && entityAlive(near) &&
+                            entityDistance(contact, near) < 96.0) {
+                            damageFoe(near, damage * 0.18 * tEmberNova, owner, false)
+                            applyStatus(near, "burn", burnSeconds * 0.6)
+                        }
+                    }
+                    burst(id.pos(), 6 + tEmberNova * 2, "ember-particle", 150.0)
+                }
                 spent = true
             } else if (kind == "wall" || (kind == "door" && entitySolid(contact))) {
                 burst(id.pos(), 6, "ember-particle", 120.0)
@@ -1048,6 +1478,7 @@ fun updateProjectiles(dt: Float) {
                 if (kind == "ACOLYTE") { applyStatus(hero, "poison", poisonSeconds) }
                 if (kind == "WISP") { applyStatus(hero, "slow", slowSeconds) }
                 if (kind == "EMBERLORD") { applyStatus(hero, "burn", burnSeconds) }
+                if (kind == "HEXER") { applyStatus(hero, "slow", slowSeconds) }
                 spent = true
             }
         }
@@ -1101,6 +1532,11 @@ fun meleeSwing(player: Int) {
         val dot = facing.dot(toFoe.normalized())
         if (distance > 34.0 && dot < meleeArcDot) { continue }
         damageFoe(foe, swordDamage() * multiplier, player, true)
+        if (runeFrost > 0 && entityAlive(foe) &&
+            rngChance(0.16 * runeFrost, "combat")) {
+            applyStatus(foe, "slow", slowSeconds + runeFrost * 0.4)
+            floatText(foe.pos(), tr("CHILLED", "CONGELADO"), Palette.frost)
+        }
         // Every third combo hit stuns: co-op setups for the partner.
         if (combo > 0 && combo % 3 == 2 && entityAlive(foe)) {
             applyStatus(foe, "stun", stunSeconds)
@@ -1111,12 +1547,13 @@ fun meleeSwing(player: Int) {
     if (hitAny == 1) {
         swingsHit += 1
         combo += 1
+        if (combo > bestCombo) { bestCombo = combo }
         if (player == 1) {
             combo1 = combo
-            comboTimer1 = comboWindowSeconds
+            comboTimer1 = comboWindowNow()
         } else {
             combo2 = combo
-            comboTimer2 = comboWindowSeconds
+            comboTimer2 = comboWindowNow()
         }
         emitEvent("combo", combo)
     }
@@ -1159,6 +1596,7 @@ fun openChest(player: Int, chestId: Int) {
     setEntityData(chestId, "opened", 1)
     setSprite(chestId, "chest-open")
     chestsOpened += 1
+    advanceBounty(4, "", 1)
     playSound("chest", 0.9, 0.95)
     emitEvent("chest", chestsOpened)
     burst(chestId.pos(), 18, "gold-particle", 140.0)
@@ -1188,7 +1626,7 @@ fun updateHero(player: Int, dt: Float) {
         hurtFlash1 = max(0.0, hurtFlash1 - dt)
         comboTimer1 -= dt
         if (comboTimer1 <= 0.0) { combo1 = 0 }
-        mana1 = min(maxMana, mana1 + manaRegenPerSecond * dt)
+        mana1 = min(maxManaNow(), mana1 + manaRegenNow() * dt)
     } else {
         meleeCd2 = max(0.0, meleeCd2 - dt)
         boltCd2 = max(0.0, boltCd2 - dt)
@@ -1198,7 +1636,7 @@ fun updateHero(player: Int, dt: Float) {
         hurtFlash2 = max(0.0, hurtFlash2 - dt)
         comboTimer2 -= dt
         if (comboTimer2 <= 0.0) { combo2 = 0 }
-        mana2 = min(maxMana, mana2 + manaRegenPerSecond * dt)
+        mana2 = min(maxManaNow(), mana2 + manaRegenNow() * dt)
     }
     if (heroDowned(player)) {
         setVelocity(id, 0.0, 0.0)
@@ -1230,7 +1668,7 @@ fun updateHero(player: Int, dt: Float) {
         }
     }
     val slow = if (id.dataFloat("slow", 0.0) > 0.0) { slowMultiplier } else { 1.0 }
-    var speed = heroSpeed * slow
+    var speed = heroSpeedNow() * slow
     val dashing = if (player == 1) { dashTime1 > 0.0 } else { dashTime2 > 0.0 }
     if (dashing) { speed = speed * dashSpeedMultiplier }
     val direction = if (moving) { move.normalized() } else { Vec2(0.0, 0.0) }
@@ -1267,11 +1705,11 @@ fun updateHero(player: Int, dt: Float) {
     val dashCd = if (player == 1) { dashCd1 } else { dashCd2 }
     if (keyPressed(dashKey) && dashCd <= 0.0) {
         if (player == 1) {
-            dashCd1 = dashCooldownSeconds
+            dashCd1 = dashCooldownNow()
             dashTime1 = dashSeconds
             invuln1 = max(invuln1, dashInvulnerableSeconds)
         } else {
-            dashCd2 = dashCooldownSeconds
+            dashCd2 = dashCooldownNow()
             dashTime2 = dashSeconds
             invuln2 = max(invuln2, dashInvulnerableSeconds)
         }
@@ -1349,6 +1787,7 @@ fun updateShrineChannel(dt: Float) {
         healEntity(hero2Id, 45.0)
         burst(shrineId.pos(), 40, "shrine-particle", 220.0)
         advanceQuest(2, 1)
+        advanceBounty(6, "", 1)
     }
 }
 
@@ -1368,6 +1807,7 @@ fun nearestHeroPlayer(id: Int): Int = if (nearestHeroTo(id) == hero1Id) { 1 } el
 fun foeSpeedNow(id: Int): Float {
     var speed = id.dataFloat("speed", 90.0)
     if (id.dataFloat("slow", 0.0) > 0.0) { speed = speed * slowMultiplier }
+    if (id.dataFloat("hexed", 0.0) > 0.0) { speed = speed * 1.28 }
     if (hasTag(id, "boss")) {
         speed = speed * curveSample([1.0, 1.0, 2.0, 1.22, 3.0, 1.48], bossPhase * 1.0)
     }
@@ -1383,7 +1823,7 @@ fun setFoeVelocityToward(id: Int, target: Vec2, speedScale: Float) {
 fun updateFoe(id: Int, dt: Float) {
     val kind = id.dataText("kind")
     // Status timers.
-    for (status in ["burn", "poison", "slow", "stun"]) {
+    for (status in ["burn", "poison", "slow", "stun", "hexed"]) {
         val remaining = id.dataFloat(status, 0.0)
         if (remaining > 0.0) {
             setEntityData(id, status, max(0.0, remaining - dt))
@@ -1421,7 +1861,7 @@ fun updateFoe(id: Int, dt: Float) {
     var ai = id.dataText("ai")
 
     // Perception: alert on proximity or line of sight; leash back home.
-    if (ai == "patrol" && distance < perceptionRadius) {
+    if (ai == "patrol" && distance < perceptionNow()) {
         val sight = raycast(entityX(id), entityY(id),
             (entityX(target) - entityX(id)) / max(1.0, distance),
             (entityY(target) - entityY(id)) / max(1.0, distance),
@@ -1463,7 +1903,7 @@ fun updateFoe(id: Int, dt: Float) {
             val away = directionTo(target.pos(), id.pos())
             val speed = foeSpeedNow(id) * 1.15
             setVelocity(id, away.x * speed, away.y * speed)
-            if (distance > perceptionRadius) {
+            if (distance > perceptionNow()) {
                 setEntityData(id, "ai", "patrol")
             }
         }
@@ -1475,7 +1915,7 @@ fun updateFoe(id: Int, dt: Float) {
 
 fun updateFoeCombat(id: Int, kind: String, target: Int, targetPlayer: Int,
                     distance: Float, dt: Float) {
-    val ranged = kind == "WISP" || kind == "ACOLYTE"
+    val ranged = kind == "WISP" || kind == "ACOLYTE" || kind == "HEXER"
     if (hasTag(id, "boss")) {
         updateBoss(id, target, targetPlayer, distance, dt)
         return
@@ -1500,6 +1940,49 @@ fun updateFoeCombat(id: Int, kind: String, target: Int, targetPlayer: Int,
             playSound("acolyte-heal", 0.6, 0.9)
             setEntityData(id, "shootCd", 2.6)
         }
+    }
+    if (kind == "HEXER") {
+        // Hexers do not mend; they enrage. Nearby allies gain speed and
+        // their contact hits harder until the hex fades — kill the hexer
+        // first, or kite the pack out of the aura.
+        val hexCd = max(0.0, id.dataFloat("hexCd", 0.0) - dt)
+        setEntityData(id, "hexCd", hexCd)
+        if (hexCd <= 0.0) {
+            setEntityData(id, "hexCd", 2.4)
+            var hexedAny = 0
+            for (ally in queryEntities("enemy")) {
+                if (ally != id && entityDistance(id, ally) < 280.0) {
+                    setEntityData(ally, "hexed", 3.2)
+                    hexedAny = 1
+                }
+            }
+            if (hexedAny == 1) {
+                burst(id.pos(), 12, "shrine-particle", 130.0)
+                playSound("hex", 0.6, 0.8)
+                floatText(id.pos(), tr("HEX!", "MALDICION!"), Palette.shrine)
+            }
+        }
+    }
+    if (kind == "BOMBER") {
+        // Bombers sprint at the nearest hero and light their fuse in
+        // contact range. The blast hurts everyone, foes included, so a
+        // well-timed dash turns them into a weapon.
+        val fuse = id.dataFloat("fuse", -1.0)
+        if (fuse >= 0.0) {
+            setEntityData(id, "fuse", fuse - dt)
+            setVelocity(id, 0.0, 0.0)
+            if (rngChance(0.6, "fx")) { burst(id.pos(), 2, "ember-particle", 90.0) }
+            if (fuse - dt <= 0.0) { explodeBomber(id) }
+            return
+        }
+        if (distance < 74.0) {
+            setEntityData(id, "fuse", 0.72)
+            playSound("fuse", 0.8, 1.4)
+            floatText(id.pos(), "!", Palette.danger)
+            return
+        }
+        setFoeVelocityToward(id, target.pos(), 1.0)
+        return
     }
     if (ranged) {
         if (distance < 210.0) {
@@ -1540,7 +2023,7 @@ fun updateFoeCombat(id: Int, kind: String, target: Int, targetPlayer: Int,
             val damage = id.dataFloat("damage", 10.0)
             if (kind == "BRUTE") {
                 // Slam: both heroes in the radius take the hit.
-                screenShake(7.0)
+                shake(7.0)
                 playSound("brute-slam", 0.9, 0.7)
                 burst(id.pos(), 20, "ash-particle", 200.0)
                 for (player in [1, 2]) {
@@ -1577,7 +2060,7 @@ fun spawnBoss() {
     say("Emberlord", "Two little flames. I will snuff you one at a time.")
     playMusic("boss-theme", 0.75)
     playSound("boss-roar", 0.95, 0.7)
-    screenShake(10.0)
+    shake(10.0)
     emitEvent("boss-spawned", 1)
 }
 
@@ -1594,7 +2077,7 @@ fun updateBossPhase(id: Int) {
             "Then we all burn together!"
         })
         playSound("boss-enrage", 0.95, 0.65)
-        screenShake(9.0)
+        shake(9.0)
         setSprite(id, "emberlord-phase" + toString(phase))
         bossRadialBurst(id, 8 + phase * 4)
         summonBossAdds(id, phase + 1)
@@ -1650,7 +2133,7 @@ fun updateBoss(id: Int, target: Int, targetPlayer: Int, distance: Float, dt: Flo
     } else {
         setVelocity(id, 0.0, 0.0)
         if (id.dataFloat("attackCd", 0.0) <= 0.0) {
-            screenShake(8.0)
+            shake(8.0)
             playSound("boss-slam", 0.95, 0.65)
             burst(id.pos(), 26, "ember-particle", 230.0)
             for (player in [1, 2]) {
@@ -1688,6 +2171,9 @@ fun updateNights(dt: Float) {
         if (night > bestNight) { bestNight = night }
         nightTimer = nightSeconds
         spawnQueue += nightBudget()
+        phoenixReady = 1
+        rollWeather()
+        if (bountyState == 0) { generateBounty() }
         banner("Night " + toString(night) + " falls")
         say("Elder Maren", "They come again. Hold the court, together.")
         playSound("night-horn", 0.85, 0.8)
@@ -1777,6 +2263,7 @@ fun updatePickups(dt: Float) {
                 val amount = id.dataInt("amount", 1)
                 despawnEntity(id)
                 pickupsCollected += 1
+                advanceBounty(5, "", 1)
                 applyReward(player, rewardOf(kind, amount))
             }
         }
@@ -1833,7 +2320,8 @@ fun updateContactDamage() {
         for (player in [1, 2]) {
             if (!heroDowned(player) &&
                 entityDistance(foe, heroId(player)) < enemyContactRange * 0.8) {
-                hurtHero(player, foe.dataFloat("damage", 10.0) * 0.35)
+                val hexMult = if (foe.dataFloat("hexed", 0.0) > 0.0) { 1.3 } else { 1.0 }
+                hurtHero(player, foe.dataFloat("damage", 10.0) * 0.35 * hexMult)
             }
         }
     }
@@ -1867,7 +2355,7 @@ fun defeat() {
 }
 
 fun saveGame(): String {
-    saveSetVersion(2)
+    saveSetVersion(3)
     saveSet("gold", gold)
     saveSet("shards", shards)
     saveSet("kills", kills)
@@ -1887,6 +2375,49 @@ fun saveGame(): String {
     saveSet("gamesPlayed", gamesPlayed)
     saveSet("victories", victories)
     saveSet("masterVolume", masterVolumeSetting)
+    // Wave-6 state (v3). Older saves simply lack these keys; loadGame
+    // fills defaults, which is the migration.
+    saveSet("talentPoints", talentPoints)
+    saveSet("tEmberEdge", tEmberEdge)
+    saveSet("tEmberHeart", tEmberHeart)
+    saveSet("tEmberNova", tEmberNova)
+    saveSet("tWardSkin", tWardSkin)
+    saveSet("tWardAegis", tWardAegis)
+    saveSet("tWardPhoenix", tWardPhoenix)
+    saveSet("tFlowBoots", tFlowBoots)
+    saveSet("tFlowWell", tFlowWell)
+    saveSet("tFlowEcho", tFlowEcho)
+    saveSet("elixirMight", elixirMight)
+    saveSet("elixirGuard", elixirGuard)
+    saveSet("elixirSwift", elixirSwift)
+    saveSet("runeFlame", runeFlame)
+    saveSet("runeFrost", runeFrost)
+    saveSet("runeStone", runeStone)
+    saveSet("bountiesDone", bountiesDone)
+    saveSet("bountiesTotal", bountiesTotal)
+    saveSet("achievementsUnlocked", achievementsUnlocked)
+    saveSet("achFirstBlood", achFirstBlood)
+    saveSet("achCenturion", achCenturion)
+    saveSet("achRich", achRich)
+    saveSet("achReviver", achReviver)
+    saveSet("achBossSlayer", achBossSlayer)
+    saveSet("achNightOwl", achNightOwl)
+    saveSet("achComboKing", achComboKing)
+    saveSet("achCritter", achCritter)
+    saveSet("achPotionMaster", achPotionMaster)
+    saveSet("achChestHunter", achChestHunter)
+    saveSet("achBountyHunter", achBountyHunter)
+    saveSet("achPhoenix", achPhoenix)
+    saveSet("achWardenBreaker", achWardenBreaker)
+    saveSet("achHexBreaker", achHexBreaker)
+    saveSet("achTalentMaster", achTalentMaster)
+    saveSet("goldEarnedTotal", goldEarnedTotal)
+    saveSet("bestCombo", bestCombo)
+    saveSet("language", language)
+    saveSet("textScale", textScale)
+    saveSet("reducedFlash", reducedFlash)
+    saveSet("highContrastHud", highContrastHud)
+    saveSet("shakeScale", shakeScale)
     persistSet("bestNight", bestNight)
     persistSet("victories", victories)
     return saveExport()
@@ -1894,7 +2425,13 @@ fun saveGame(): String {
 
 fun loadGame(text: String): Bool {
     if (!saveImport(text)) { return false }
-    // Version 1 saves predate co-op tiers; defaults fill the gaps.
+    // Migration: v1 predates co-op tiers, v2 predates talents/crafting/
+    // bounties/achievements/settings. Every new key has a default below,
+    // so old saves load as a fresh-but-progressed party instead of failing.
+    migratedFromVersion = if (saveHas("tEmberEdge")) { 3 } else if (saveHas("questState")) { 2 } else { 1 }
+    if (migratedFromVersion < 3) {
+        emitEvent("save-migrated", migratedFromVersion)
+    }
     gold = int(saveGet("gold", 0))
     shards = int(saveGet("shards", 0))
     kills = int(saveGet("kills", 0))
@@ -1914,6 +2451,49 @@ fun loadGame(text: String): Bool {
     gamesPlayed = int(saveGet("gamesPlayed", 0))
     victories = int(saveGet("victories", 0))
     masterVolumeSetting = float(saveGet("masterVolume", 0.8))
+    talentPoints = int(saveGet("talentPoints", 0))
+    tEmberEdge = int(saveGet("tEmberEdge", 0))
+    tEmberHeart = int(saveGet("tEmberHeart", 0))
+    tEmberNova = int(saveGet("tEmberNova", 0))
+    tWardSkin = int(saveGet("tWardSkin", 0))
+    tWardAegis = int(saveGet("tWardAegis", 0))
+    tWardPhoenix = int(saveGet("tWardPhoenix", 0))
+    tFlowBoots = int(saveGet("tFlowBoots", 0))
+    tFlowWell = int(saveGet("tFlowWell", 0))
+    tFlowEcho = int(saveGet("tFlowEcho", 0))
+    elixirMight = int(saveGet("elixirMight", 0))
+    elixirGuard = int(saveGet("elixirGuard", 0))
+    elixirSwift = int(saveGet("elixirSwift", 0))
+    runeFlame = int(saveGet("runeFlame", 0))
+    runeFrost = int(saveGet("runeFrost", 0))
+    runeStone = int(saveGet("runeStone", 0))
+    bountiesDone = int(saveGet("bountiesDone", 0))
+    bountiesTotal = int(saveGet("bountiesTotal", 0))
+    achievementsUnlocked = int(saveGet("achievementsUnlocked", 0))
+    achFirstBlood = int(saveGet("achFirstBlood", 0))
+    achCenturion = int(saveGet("achCenturion", 0))
+    achRich = int(saveGet("achRich", 0))
+    achReviver = int(saveGet("achReviver", 0))
+    achBossSlayer = int(saveGet("achBossSlayer", 0))
+    achNightOwl = int(saveGet("achNightOwl", 0))
+    achComboKing = int(saveGet("achComboKing", 0))
+    achCritter = int(saveGet("achCritter", 0))
+    achPotionMaster = int(saveGet("achPotionMaster", 0))
+    achChestHunter = int(saveGet("achChestHunter", 0))
+    achBountyHunter = int(saveGet("achBountyHunter", 0))
+    achPhoenix = int(saveGet("achPhoenix", 0))
+    achWardenBreaker = int(saveGet("achWardenBreaker", 0))
+    achHexBreaker = int(saveGet("achHexBreaker", 0))
+    achTalentMaster = int(saveGet("achTalentMaster", 0))
+    goldEarnedTotal = int(saveGet("goldEarnedTotal", 0))
+    bestCombo = int(saveGet("bestCombo", 0))
+    language = int(saveGet("language", 0))
+    textScale = float(saveGet("textScale", 1.0))
+    reducedFlash = int(saveGet("reducedFlash", 0))
+    highContrastHud = int(saveGet("highContrastHud", 0))
+    shakeScale = float(saveGet("shakeScale", 1.0))
+    shield1 = aegisCapacity()
+    shield2 = aegisCapacity()
     setMasterVolume(masterVolumeSetting)
     emitEvent("loaded", night)
     return true
@@ -1944,8 +2524,8 @@ fun resetRunState() {
     bossPhase = 0
     bossEnrages = 0
     bossId = -1
-    mana1 = maxMana
-    mana2 = maxMana
+    mana1 = maxManaNow()
+    mana2 = maxManaNow()
     combo1 = 0
     combo2 = 0
     downed1 = 0
@@ -1965,6 +2545,44 @@ fun resetRunState() {
     faceY1 = 0.0
     faceX2 = -1.0
     faceY2 = 0.0
+    // Wave-6 run state resets; achievements/settings/bounty totals are
+    // meta-progression and deliberately survive.
+    talentPoints = 0
+    tEmberEdge = 0
+    tEmberHeart = 0
+    tEmberNova = 0
+    tWardSkin = 0
+    tWardAegis = 0
+    tWardPhoenix = 0
+    tFlowBoots = 0
+    tFlowWell = 0
+    tFlowEcho = 0
+    shield1 = 0.0
+    shield2 = 0.0
+    phoenixReady = 1
+    elixirMight = 0
+    elixirGuard = 0
+    elixirSwift = 0
+    mightTimer = 0.0
+    guardTimer = 0.0
+    swiftTimer = 0.0
+    runeFlame = 0
+    runeFrost = 0
+    runeStone = 0
+    shopPurchases = 0
+    bountyKind = 0
+    bountyFoe = ""
+    bountyTarget = 0
+    bountyProgress = 0
+    bountyState = 0
+    weather = 0
+    weatherTimer = 0.0
+    meteorTimer = 0.0
+    eventTimer = 42.0
+    goldSpriteId = -1
+    companionId = -1
+    companionZapTimer = 0.0
+    achievementToastTimer = 0.0
 }
 
 fun startGame() {
@@ -1976,6 +2594,8 @@ fun startGame() {
     hero2Id = spawnHero(2, Vec2(120.0, 460.0))
     spawnElder()
     populateDungeon()
+    spawnCompanion()
+    generateBounty()
     sceneGo("game")
     sceneEnter("game")
     say("Elder Maren", "You came. Both of you. The ember remembers.")
@@ -2044,7 +2664,7 @@ fun drawFloatTexts() {
 fun drawHeroPanel(player: Int, x: Float, y: Float) {
     val id = heroId(player)
     val accent = if (player == 1) { Palette.hero1 } else { Palette.hero2 }
-    drawRect(x, y, 300.0, 86.0, Palette.panel, 20)
+    drawRect(x, y, 300.0, 86.0, panelColor(), 20)
     drawRect(x, y, 300.0, 4.0, accent, 21)
     val title = if (heroDowned(player)) {
         "HERO " + toString(player) + " — DOWN"
@@ -2056,14 +2676,19 @@ fun drawHeroPanel(player: Int, x: Float, y: Float) {
     val healthColor = if (fraction < 0.3) { Palette.healthLow } else { Palette.health }
     drawBar(x + 12.0, y + 36.0, 276.0, 14.0, fraction, healthColor, "#2a2340", 21)
     val mana = if (player == 1) { mana1 } else { mana2 }
-    drawBar(x + 12.0, y + 56.0, 276.0, 9.0, mana / maxMana, Palette.mana, "#2a2340", 21)
+    drawBar(x + 12.0, y + 56.0, 276.0, 9.0, mana / maxManaNow(), Palette.mana, "#2a2340", 21)
+    if (aegisCapacity() > 0.0) {
+        val shield = if (player == 1) { shield1 } else { shield2 }
+        drawBar(x + 12.0, y + 50.0, 276.0, 4.0, shield / aegisCapacity(),
+            Palette.frost, "#2a2340", 22)
+    }
     val combo = if (player == 1) { combo1 } else { combo2 }
     if (combo >= 2) {
         drawText(x + 12.0, y + 82.0, "COMBO x" + toString(combo), 16.0,
             Palette.accent, 21)
     }
     val dashCd = if (player == 1) { dashCd1 } else { dashCd2 }
-    val dashFraction = 1.0 - dashCd / dashCooldownSeconds
+    val dashFraction = 1.0 - dashCd / dashCooldownNow()
     drawBar(x + 180.0, y + 72.0, 108.0, 7.0, clamp(dashFraction, 0.0, 1.0),
         Palette.muted, "#2a2340", 21)
     if (heroDowned(player)) {
@@ -2160,12 +2785,14 @@ fun drawWorld() {
     drawEntities(6)
     drawObjectiveMarker()
     drawFloatTexts()
+    val flashColor = if (reducedFlash == 1) { "#14ff2222" } else { "#33ff2222" }
     if (hurtFlash1 > 0.0) {
-        drawRect(0.0, 0.0, worldWidth / 2.0, worldHeight, "#33ff2222", 15)
+        drawRect(0.0, 0.0, worldWidth / 2.0, worldHeight, flashColor, 15)
     }
     if (hurtFlash2 > 0.0) {
-        drawRect(worldWidth / 2.0, 0.0, worldWidth / 2.0, worldHeight, "#33ff2222", 15)
+        drawRect(worldWidth / 2.0, 0.0, worldWidth / 2.0, worldHeight, flashColor, 15)
     }
+    drawWeatherOverlay()
 }
 
 fun drawHud() {
@@ -2177,10 +2804,704 @@ fun drawHud() {
     drawDialogue()
     drawBanner()
     drawRevivePrompt()
+    drawBountyTracker()
+    drawBuffBar()
     val gear = "Sword tier " + toString(swordTier) + "   Armor tier " +
         toString(armorTier) + "   Kills " + toString(kills)
     drawText(14.0, 782.0, gear, 15.0, Palette.muted, 21)
-    drawText(880.0, 782.0, "P pause   1/2/3 shop at Elder", 15.0, Palette.muted, 21)
+    drawText(760.0, 782.0, "P pause  T talents  B bounty  1-9/0 Elder", 15.0,
+        Palette.muted, 21)
+}
+
+// ---------------------------------------------------------------------------
+// Wave-6 systems: talents, bounties, achievements, weather/events,
+// companion, procedural presentation. All gameplay, all Rotlang; the
+// Kotlin shell only feeds input and reads the draw list, as before.
+// ---------------------------------------------------------------------------
+
+// --- Talents ---------------------------------------------------------------
+
+fun talentRank(node: Int): Int = when (node) {
+    1 -> tEmberEdge
+    2 -> tEmberHeart
+    3 -> tEmberNova
+    4 -> tWardSkin
+    5 -> tWardAegis
+    6 -> tWardPhoenix
+    7 -> tFlowBoots
+    8 -> tFlowWell
+    else -> tFlowEcho
+}
+
+fun talentName(node: Int): String = when (node) {
+    1 -> tr("Ember Edge", "Filo de brasa")
+    2 -> tr("Ember Heart", "Corazon de brasa")
+    3 -> tr("Ember Nova", "Nova de brasa")
+    4 -> tr("Ward Skin", "Piel guardian")
+    5 -> tr("Ward Aegis", "Egida guardian")
+    6 -> tr("Ward Phoenix", "Fenix guardian")
+    7 -> tr("Flow Boots", "Botas de flujo")
+    8 -> tr("Flow Well", "Pozo de flujo")
+    else -> tr("Flow Echo", "Eco de flujo")
+}
+
+fun talentDescription(node: Int): String = when (node) {
+    1 -> tr("+8% party damage per rank", "+8% de dano del grupo por rango")
+    2 -> tr("+12 max health per rank", "+12 de salud maxima por rango")
+    3 -> tr("Bolts splash embers to nearby foes", "Los rayos salpican brasas cercanas")
+    4 -> tr("+4 armor per rank", "+4 de armadura por rango")
+    5 -> tr("Regenerating shield bubble", "Burbuja escudo regenerativa")
+    6 -> tr("Once per night, refuse to fall", "Una vez por noche, negarse a caer")
+    7 -> tr("+6% speed, faster dash", "+6% velocidad, dash mas rapido")
+    8 -> tr("+15 max mana, faster regen", "+15 de mana maximo y regeneracion")
+    else -> tr("+2% crit, longer combo window", "+2% critico, combo mas largo")
+}
+
+fun talentBranch(node: Int): String = when {
+    node <= 3 -> tr("EMBER", "BRASA")
+    node <= 6 -> tr("WARD", "GUARDIA")
+    else -> tr("FLOW", "FLUJO")
+}
+
+fun totalTalentRanks(): Int =
+    tEmberEdge + tEmberHeart + tEmberNova + tWardSkin + tWardAegis +
+        tWardPhoenix + tFlowBoots + tFlowWell + tFlowEcho
+
+// Buys one rank. Returns true when the purchase happened; the talents
+// scene and tests both drive this, so the rules live in exactly one place.
+fun buyTalent(node: Int): Bool {
+    if (node < 1 || node > 9) { return false }
+    if (talentRank(node) >= 5) {
+        banner(talentName(node) + tr(" is mastered", " esta dominado"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    if (talentPoints <= 0) {
+        banner(tr("No talent points — level up together", "Sin puntos — suban de nivel juntos"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    talentPoints -= 1
+    when (node) {
+        1 -> tEmberEdge += 1
+        2 -> {
+            tEmberHeart += 1
+            setMaxHealth(hero1Id, heroMaxHealthNow(), false)
+            setMaxHealth(hero2Id, heroMaxHealthNow(), false)
+            healEntity(hero1Id, 12.0)
+            healEntity(hero2Id, 12.0)
+        }
+        3 -> tEmberNova += 1
+        4 -> tWardSkin += 1
+        5 -> {
+            tWardAegis += 1
+            shield1 = aegisCapacity()
+            shield2 = aegisCapacity()
+        }
+        6 -> {
+            tWardPhoenix += 1
+            phoenixReady = 1
+        }
+        7 -> tFlowBoots += 1
+        8 -> {
+            tFlowWell += 1
+            mana1 = min(maxManaNow(), mana1 + 15.0)
+            mana2 = min(maxManaNow(), mana2 + 15.0)
+        }
+        else -> tFlowEcho += 1
+    }
+    banner(talentName(node) + tr(" rank ", " rango ") + toString(talentRank(node)))
+    playSound("talent", 0.9, 1.1)
+    playArpeggio(1.0)
+    burst(hero1Id.pos(), 14, "ember-particle", 140.0)
+    burst(hero2Id.pos(), 14, "frost-particle", 140.0)
+    emitEvent("talent", node)
+    checkAchievements()
+    return true
+}
+
+fun updateBuffsAndShields(dt: Float) {
+    mightTimer = max(0.0, mightTimer - dt)
+    guardTimer = max(0.0, guardTimer - dt)
+    swiftTimer = max(0.0, swiftTimer - dt)
+    achievementToastTimer = max(0.0, achievementToastTimer - dt)
+    // Aegis bubbles refill after four seconds without taking a hit.
+    shieldRegenTimer1 = max(0.0, shieldRegenTimer1 - dt)
+    shieldRegenTimer2 = max(0.0, shieldRegenTimer2 - dt)
+    if (shieldRegenTimer1 <= 0.0 && downed1 == 0) {
+        shield1 = min(aegisCapacity(), shield1 + 9.0 * dt)
+    }
+    if (shieldRegenTimer2 <= 0.0 && downed2 == 0) {
+        shield2 = min(aegisCapacity(), shield2 + 9.0 * dt)
+    }
+    // Stone rune: slow party regeneration, the tank's quiet engine.
+    if (runeStone > 0) {
+        if (downed1 == 0) { healEntity(hero1Id, runeStone * 0.55 * dt) }
+        if (downed2 == 0) { healEntity(hero2Id, runeStone * 0.55 * dt) }
+    }
+}
+
+// --- Bomber ----------------------------------------------------------------
+
+fun explodeBomber(id: Int) {
+    val at = id.pos()
+    val damage = id.dataFloat("damage", 26.0)
+    despawnEntity(id)
+    kills += 1
+    advanceBounty(1, "BOMBER", 1)
+    shake(9.0)
+    playSound("bomber-blast", 0.95, 0.75)
+    burst(at, 34, "ember-particle", 260.0)
+    burst(at, 18, "ash-particle", 190.0)
+    emitEvent("bomber-blast", kills)
+    for (player in [1, 2]) {
+        if (!heroDowned(player) && (heroId(player).pos() - at).magnitude() < 118.0) {
+            hurtHero(player, damage)
+            applyStatus(heroId(player), "burn", burnSeconds)
+        }
+    }
+    // Friendly fire is the point: a bomber in the pack is a free nova.
+    for (foe in queryEntities("enemy")) {
+        if (entityAlive(foe) && (foe.pos() - at).magnitude() < 118.0) {
+            damageFoe(foe, damage * 1.15, 1, false)
+        }
+    }
+    gainXp(14)
+}
+
+// --- Bounties ---------------------------------------------------------------
+
+fun bountyTitle(): String = when (bountyKind) {
+    1 -> tr("Slay ", "Caza ") + toString(bountyTarget) + " " + foeDisplayName(bountyFoe)
+    2 -> tr("Gather ", "Reune ") + toString(bountyTarget) + tr(" ember shards", " fragmentos")
+    3 -> tr("Land ", "Logra ") + toString(bountyTarget) + tr(" critical hits", " golpes criticos")
+    4 -> tr("Open ", "Abre ") + toString(bountyTarget) + tr(" chests", " cofres")
+    5 -> tr("Collect ", "Recoge ") + toString(bountyTarget) + tr(" pickups", " objetos")
+    6 -> tr("Co-op deeds: ", "Hazanas cooperativas: ") + toString(bountyTarget)
+    else -> tr("No bounty posted", "Sin recompensa publicada")
+}
+
+// Deterministic board: the same night + completion count always posts the
+// same contract, so co-op peers and replays agree without extra sync.
+fun generateBounty() {
+    val roll = rngInt(6, "bounty") + 1
+    bountyKind = roll
+    bountyProgress = 0
+    bountyState = 1
+    bountyFoe = when (rngInt(7, "bounty")) {
+        0 -> "HUSK"
+        1 -> "WISP"
+        2 -> "STALKER"
+        3 -> "ACOLYTE"
+        4 -> "BOMBER"
+        5 -> "HEXER"
+        else -> "BRUTE"
+    }
+    bountyTarget = when (roll) {
+        1 -> 4 + night
+        2 -> 3 + night
+        3 -> 6 + night * 2
+        4 -> 1
+        5 -> 8 + night * 2
+        else -> 1
+    }
+    bountyRewardGold = 45 + night * 22 + bountiesDone * 6
+    bountyRewardXp = 40 + night * 18
+    emitEvent("bounty-posted", bountyKind)
+}
+
+fun advanceBounty(kind: Int, foeKind: String, amount: Int) {
+    if (bountyState != 1 || bountyKind != kind) { return }
+    if (kind == 1 && foeKind != bountyFoe) { return }
+    bountyProgress += amount
+    emitEvent("bounty-progress", bountyProgress)
+    if (bountyProgress >= bountyTarget) {
+        bountyState = 2
+        banner(tr("Bounty complete — claim it at the Elder (B)",
+            "Recompensa completa — cobrala con la Anciana (B)"))
+        playSound("bounty-complete", 0.9, 1.05)
+    }
+}
+
+// B near the Elder: claim a finished contract, or hear the posted one.
+fun bountyBoard() {
+    if (!nearElder()) {
+        banner(tr("The bounty board hangs by Elder Maren", "El tablero esta junto a la Anciana"))
+        return
+    }
+    if (bountyState == 2) {
+        gold += bountyRewardGold
+        goldEarnedTotal += bountyRewardGold
+        bountiesDone += 1
+        bountiesTotal += 1
+        banner(tr("Bounty claimed: +", "Recompensa cobrada: +") +
+            toString(bountyRewardGold) + tr(" gold", " de oro"))
+        playSound("coin", 0.9, 1.15)
+        playArpeggio(1.05)
+        emitEvent("bounty-claimed", bountiesDone)
+        gainXp(bountyRewardXp)
+        generateBounty()
+        checkAchievements()
+        return
+    }
+    if (bountyState == 0) { generateBounty() }
+    say(tr("Bounty board", "Tablero"), bountyTitle() + " (" +
+        toString(bountyProgress) + "/" + toString(bountyTarget) + ") — " +
+        toString(bountyRewardGold) + tr(" gold", " de oro"))
+    playSound("board", 0.7, 1.0)
+}
+
+// --- Achievements ------------------------------------------------------------
+
+fun partyTitle(): String = when {
+    achievementsUnlocked >= 12 -> tr("Dawnbringers", "Portadores del alba")
+    achievementsUnlocked >= 8 -> tr("Ember Wardens", "Guardianes de brasas")
+    achievementsUnlocked >= 5 -> tr("Night Walkers", "Caminantes nocturnos")
+    achievementsUnlocked >= 2 -> tr("Shard Seekers", "Buscadores de fragmentos")
+    else -> tr("Two Little Flames", "Dos llamitas")
+}
+
+fun unlockAchievement(flag: Int, name: String): Int {
+    if (flag == 1) { return 1 }
+    achievementsUnlocked += 1
+    achievementToast = name
+    achievementToastTimer = 4.0
+    banner(tr("Achievement: ", "Logro: ") + name)
+    playSound("achievement", 0.9, 1.2)
+    playArpeggio(1.2)
+    emitEvent("achievement", achievementsUnlocked)
+    return 1
+}
+
+// Checked on a one-second cadence from the game tick plus at the moments
+// that can unlock the rare ones, so the cost stays negligible.
+fun checkAchievements() {
+    if (kills >= 1) {
+        achFirstBlood = unlockAchievement(achFirstBlood, tr("First Blood", "Primera sangre"))
+    }
+    if (kills >= 100) {
+        achCenturion = unlockAchievement(achCenturion, tr("Centurion", "Centurion"))
+    }
+    if (goldEarnedTotal >= 1200) {
+        achRich = unlockAchievement(achRich, tr("Ember Rich", "Ricos en brasas"))
+    }
+    if (revives >= 5) {
+        achReviver = unlockAchievement(achReviver, tr("Not On My Watch", "No en mi guardia"))
+    }
+    if (victories >= 1) {
+        achBossSlayer = unlockAchievement(achBossSlayer, tr("Emberlord's End", "Fin del Senor de brasas"))
+    }
+    if (night >= 5 || bestNight >= 5) {
+        achNightOwl = unlockAchievement(achNightOwl, tr("Night Owl", "Buho nocturno"))
+    }
+    if (bestCombo >= 12) {
+        achComboKing = unlockAchievement(achComboKing, tr("Combo Royalty", "Realeza del combo"))
+    }
+    if (crits >= 50) {
+        achCritter = unlockAchievement(achCritter, tr("Critical Mass", "Masa critica"))
+    }
+    if (potionsUsed >= 10) {
+        achPotionMaster = unlockAchievement(achPotionMaster, tr("Potion Master", "Maestro de pociones"))
+    }
+    if (chestsOpened >= 5) {
+        achChestHunter = unlockAchievement(achChestHunter, tr("Chest Hunter", "Cazacofres"))
+    }
+    if (bountiesTotal >= 5) {
+        achBountyHunter = unlockAchievement(achBountyHunter, tr("Bounty Hunter", "Cazarrecompensas"))
+    }
+    if (phoenixUsed >= 1) {
+        achPhoenix = unlockAchievement(achPhoenix, tr("Ashes, Rising", "Cenizas que se alzan"))
+    }
+    if (wardensBroken >= 1) {
+        achWardenBreaker = unlockAchievement(achWardenBreaker, tr("Shieldbreaker", "Rompeescudos"))
+    }
+    if (hexersSlain >= 3) {
+        achHexBreaker = unlockAchievement(achHexBreaker, tr("Hexbreaker", "Rompehechizos"))
+    }
+    if (totalTalentRanks() >= 10) {
+        achTalentMaster = unlockAchievement(achTalentMaster, tr("Talent Master", "Maestro de talentos"))
+    }
+}
+
+fun achievementLine(index: Int): String = when (index) {
+    0 -> tr("First Blood — slay a foe", "Primera sangre — caza un enemigo")
+    1 -> tr("Centurion — 100 kills", "Centurion — 100 muertes")
+    2 -> tr("Ember Rich — earn 1200 gold", "Ricos en brasas — gana 1200 de oro")
+    3 -> tr("Not On My Watch — 5 revives", "No en mi guardia — 5 reanimaciones")
+    4 -> tr("Emberlord's End — win a run", "Fin del Senor — gana una partida")
+    5 -> tr("Night Owl — reach night 5", "Buho nocturno — llega a la noche 5")
+    6 -> tr("Combo Royalty — 12 combo", "Realeza del combo — combo de 12")
+    7 -> tr("Critical Mass — 50 crits", "Masa critica — 50 criticos")
+    8 -> tr("Potion Master — drink 10", "Maestro de pociones — bebe 10")
+    9 -> tr("Chest Hunter — open 5", "Cazacofres — abre 5")
+    10 -> tr("Bounty Hunter — claim 5", "Cazarrecompensas — cobra 5")
+    11 -> tr("Ashes, Rising — phoenix revive", "Cenizas — resurreccion fenix")
+    12 -> tr("Shieldbreaker — break a Warden", "Rompeescudos — rompe un Guardian")
+    13 -> tr("Hexbreaker — slay 3 hexers", "Rompehechizos — caza 3 hechiceros")
+    else -> tr("Talent Master — 10 ranks", "Maestro de talentos — 10 rangos")
+}
+
+fun achievementDone(index: Int): Bool = when (index) {
+    0 -> achFirstBlood == 1
+    1 -> achCenturion == 1
+    2 -> achRich == 1
+    3 -> achReviver == 1
+    4 -> achBossSlayer == 1
+    5 -> achNightOwl == 1
+    6 -> achComboKing == 1
+    7 -> achCritter == 1
+    8 -> achPotionMaster == 1
+    9 -> achChestHunter == 1
+    10 -> achBountyHunter == 1
+    11 -> achPhoenix == 1
+    12 -> achWardenBreaker == 1
+    13 -> achHexBreaker == 1
+    else -> achTalentMaster == 1
+}
+
+// --- Weather and events -------------------------------------------------------
+
+fun weatherName(): String = when (weather) {
+    1 -> tr("Ember rain", "Lluvia de brasas")
+    2 -> tr("Ash fog", "Niebla de ceniza")
+    3 -> tr("Ember wind", "Viento de brasas")
+    4 -> tr("Shrine surge", "Oleada del santuario")
+    else -> tr("Calm", "Calma")
+}
+
+fun rollWeather() {
+    weather = rngInt(5, "weather")
+    weatherTimer = nightSeconds
+    meteorTimer = 2.5
+    banner(tr("Weather: ", "Clima: ") + weatherName())
+    emitEvent("weather", weather)
+    if (weather == 2) {
+        say("Elder Maren", tr("Fog. They will not see you until you are close.",
+            "Niebla. No los veran hasta estar cerca."))
+    }
+    if (weather == 1) {
+        say("Elder Maren", tr("Ember rain — watch the sky, both of you.",
+            "Lluvia de brasas — miren el cielo, los dos."))
+    }
+}
+
+fun updateWeather(dt: Float) {
+    if (weather == 1) {
+        // Ember rain: telegraphed meteors fall near a random hero. The
+        // marker is a short-lived entity; standing in it when it lands
+        // hurts heroes and foes alike.
+        meteorTimer -= dt
+        if (meteorTimer <= 0.0) {
+            meteorTimer = rngRange(1.6, 3.0, "weather")
+            val hero = if (rngChance(0.5, "weather")) { hero1Id } else { hero2Id }
+            val at = hero.pos() + Vec2(rngRange(-150.0, 150.0, "weather"),
+                rngRange(-120.0, 120.0, "weather"))
+            val marker = spawnEntity("meteor", clampToWorld(at.x, worldWidth),
+                clampToWorld(at.y, worldHeight), 74.0, 74.0)
+            setSprite(marker, "meteor-marker")
+            setEntityData(marker, "life", 0.95)
+        }
+        for (id in queryEntities("meteor")) {
+            val life = id.dataFloat("life", 0.0) - dt
+            setEntityData(id, "life", life)
+            if (life <= 0.0) {
+                val at = id.pos()
+                despawnEntity(id)
+                burst(at, 22, "ember-particle", 210.0)
+                playSound("meteor", 0.75, 0.85)
+                shake(4.0)
+                for (player in [1, 2]) {
+                    if (!heroDowned(player) &&
+                        (heroId(player).pos() - at).magnitude() < 62.0) {
+                        hurtHero(player, 17.0)
+                    }
+                }
+                for (foe in queryEntities("enemy")) {
+                    if (entityAlive(foe) && (foe.pos() - at).magnitude() < 62.0) {
+                        damageFoe(foe, 24.0, 1, false)
+                    }
+                }
+            }
+        }
+    }
+    if (weather == 3 && rngChance(0.5, "fx")) {
+        val at = Vec2(rngRange(40.0, worldWidth - 40.0, "fx"),
+            rngRange(40.0, worldHeight - 40.0, "fx"))
+        val id = spawnEntity("particle", at.x, at.y, 6.0, 6.0)
+        setSprite(id, "ember-particle")
+        setVelocity(id, 190.0, 36.0)
+        setEntityData(id, "life", 1.4)
+    }
+}
+
+// The director: every ~45 seconds something interrupts the routine. All
+// rolls come from the "event" stream so replays reproduce the same night.
+fun updateEventDirector(dt: Float) {
+    eventTimer -= dt
+    if (goldSpriteId > 0 && entityAlive(goldSpriteId)) {
+        updateGoldSprite(dt)
+    }
+    if (eventTimer > 0.0) { return }
+    eventTimer = rngRange(38.0, 58.0, "event")
+    eventsFired += 1
+    val roll = rngInt(4, "event")
+    when (roll) {
+        0 -> {
+            banner(tr("Ambush!", "Emboscada!"))
+            playSound("ambush", 0.9, 0.8)
+            val center = Vec2((entityX(hero1Id) + entityX(hero2Id)) / 2.0,
+                (entityY(hero1Id) + entityY(hero2Id)) / 2.0)
+            val count = 3 + night
+            for (i in 0 until count) {
+                val angle = i * 6.283 / max(1.0, count * 1.0)
+                val at = center + Vec2(cos(angle) * 300.0, sin(angle) * 240.0)
+                spawnFoeByName(if (rngChance(0.4, "event")) { "STALKER" } else { "HUSK" },
+                    at.x, at.y)
+            }
+            emitEvent("event-ambush", count)
+        }
+        1 -> {
+            banner(tr("A gold sprite darts through the court!", "Un duende de oro cruza el patio!"))
+            playSound("gold-sprite", 0.85, 1.3)
+            goldSpriteId = spawnEntity("goldsprite", 180.0, 180.0, 26.0, 26.0)
+            setSprite(goldSpriteId, "gold-sprite")
+            setEntityData(goldSpriteId, "life", 16.0)
+            emitEvent("event-goldsprite", 1)
+        }
+        2 -> {
+            banner(tr("The shrine exhales — mana and health return",
+                "El santuario exhala — vuelven mana y salud"))
+            playSound("shrine-gift", 0.9, 1.1)
+            healEntity(hero1Id, 30.0)
+            healEntity(hero2Id, 30.0)
+            mana1 = maxManaNow()
+            mana2 = maxManaNow()
+            burst(shrineId.pos(), 30, "shrine-particle", 200.0)
+            emitEvent("event-shrine-gift", 1)
+        }
+        else -> {
+            banner(tr("The traps grow restless", "Las trampas se inquietan"))
+            playSound("trap-surge", 0.8, 0.9)
+            for (id in queryEntities("trap")) {
+                setEntityData(id, "phase", trapCycleSeconds - 0.9)
+            }
+            emitEvent("event-trap-surge", 1)
+        }
+    }
+}
+
+fun updateGoldSprite(dt: Float) {
+    val life = goldSpriteId.dataFloat("life", 0.0) - dt
+    setEntityData(goldSpriteId, "life", life)
+    if (life <= 0.0) {
+        floatText(goldSpriteId.pos(), tr("ESCAPED", "ESCAPO"), Palette.muted)
+        despawnEntity(goldSpriteId)
+        goldSpriteId = -1
+        return
+    }
+    // It flees the nearer hero; cornering it takes both of you.
+    val near = nearestHeroTo(goldSpriteId)
+    val away = directionTo(near.pos(), goldSpriteId.pos())
+    setVelocity(goldSpriteId, away.x * 215.0, away.y * 215.0)
+    if (rngChance(0.7, "fx")) { burst(goldSpriteId.pos(), 1, "gold-particle", 60.0) }
+    for (player in [1, 2]) {
+        if (goldSpriteId > 0 && !heroDowned(player) &&
+            entityDistance(goldSpriteId, heroId(player)) < 46.0) {
+            val at = goldSpriteId.pos()
+            despawnEntity(goldSpriteId)
+            goldSpriteId = -1
+            goldSpritesCaught += 1
+            val prize = 90 + night * 25
+            gold += prize
+            goldEarnedTotal += prize
+            banner(tr("Gold sprite caught: +", "Duende atrapado: +") +
+                toString(prize) + tr(" gold", " de oro"))
+            playSound("coin", 0.95, 1.35)
+            playArpeggio(1.3)
+            burst(at, 30, "gold-particle", 220.0)
+            dropPickup("shard", at, 1)
+            emitEvent("goldsprite-caught", goldSpritesCaught)
+        }
+    }
+}
+
+// --- Companion -----------------------------------------------------------------
+
+fun spawnCompanion() {
+    companionId = spawnEntity("companion", 640.0, 340.0, 20.0, 20.0)
+    setSprite(companionId, "ember-sprite")
+    setTag(companionId, "companion")
+    companionZapTimer = 2.0
+}
+
+// The ember sprite: a third, tiny party member. It hovers at the heroes'
+// midpoint, vacuums pickups the pair walks past, and zaps the nearest foe
+// for modest damage. It cannot die; it is made of the same ember.
+fun updateCompanion(dt: Float) {
+    if (companionId <= 0 || !entityAlive(companionId)) { return }
+    val mid = Vec2((entityX(hero1Id) + entityX(hero2Id)) / 2.0,
+        (entityY(hero1Id) + entityY(hero2Id)) / 2.0 - 54.0)
+    val toMid = mid - companionId.pos()
+    val distance = toMid.magnitude()
+    if (distance > 8.0) {
+        val direction = toMid.normalized()
+        val speed = min(360.0, 90.0 + distance * 2.4)
+        setVelocity(companionId, direction.x * speed, direction.y * speed)
+    } else {
+        setVelocity(companionId, 0.0, sin(timeSeconds() * 3.1) * 22.0)
+    }
+    if (rngChance(0.45, "fx")) { burst(companionId.pos(), 1, "ember-particle", 42.0) }
+    // Pickup vacuum: anything close drifts to the sprite and is banked
+    // for hero 1 (party resources are shared anyway).
+    for (id in queryEntities("pickup")) {
+        if (entityDistance(companionId, id) < 130.0 &&
+            entityDistance(companionId, id) > 30.0) {
+            val direction = directionTo(id.pos(), companionId.pos())
+            setVelocity(id, direction.x * 200.0, direction.y * 200.0)
+        }
+        if (entityAlive(id) && entityDistance(companionId, id) <= 30.0) {
+            val kind = id.dataText("kind")
+            val amount = id.dataInt("amount", 1)
+            despawnEntity(id)
+            pickupsCollected += 1
+            advanceBounty(5, "", 1)
+            applyReward(1, rewardOf(kind, amount))
+        }
+    }
+    companionZapTimer -= dt
+    if (companionZapTimer <= 0.0) {
+        companionZapTimer = 2.6
+        var nearest = -1
+        var nearestDistance = 330.0
+        for (foe in queryEntities("enemy")) {
+            val foeDistance = entityDistance(companionId, foe)
+            if (foeDistance < nearestDistance) {
+                nearestDistance = foeDistance
+                nearest = foe
+            }
+        }
+        if (nearest > 0) {
+            companionZaps += 1
+            damageFoe(nearest, 7.0 + heroLevel * 1.6, 1, false)
+            burst(nearest.pos(), 7, "ember-particle", 130.0)
+            playSound("sprite-zap", 0.5, 1.45)
+            emitEvent("companion-zap", companionZaps)
+        }
+    }
+}
+
+// --- Procedural presentation ----------------------------------------------------
+
+// A tiny deterministic arpeggio: four notes, pitch rising with `lift`.
+// Audio assets are generated by code, like the banners below.
+fun playArpeggio(lift: Float) {
+    playSound("arp-1", 0.55, lift)
+    playSound("arp-2", 0.55, lift * 1.26)
+    playSound("arp-3", 0.55, lift * 1.5)
+    playSound("arp-4", 0.6, lift * 2.0)
+}
+
+// Procedural heraldic banner: the rune pattern is a hash of the night and
+// the party's achievements, so the hall literally redecorates as you win.
+fun drawProceduralBanner(x: Float, y: Float, seedValue: Int) {
+    drawRect(x, y, 54.0, 120.0, "#2a1a3a", 4)
+    drawRect(x, y, 54.0, 6.0, Palette.accent, 5)
+    for (row in 0 until 6) {
+        for (col in 0 until 3) {
+            val bit = (seedValue * 31 + row * 7 + col * 13 + night * 17) % 5
+            if (bit < 2) {
+                val color = if (bit == 0) { Palette.ember } else { Palette.accent }
+                drawRect(x + 8.0 + col * 14.0, y + 16.0 + row * 16.0, 9.0, 9.0, color, 5)
+            }
+        }
+    }
+    drawCircle(x + 27.0, y + 132.0, 7.0, Palette.ember, 5)
+}
+
+fun drawWeatherOverlay() {
+    if (weather == 2) {
+        // Ash fog: layered translucent bands; reduced-flash players get a
+        // steadier, thinner veil.
+        val alpha = if (reducedFlash == 1) { "#3314101d" } else { "#6614101d" }
+        drawRect(0.0, 0.0, worldWidth, worldHeight, alpha, 14)
+        for (i in 0 until 7) {
+            val y = (i * 137.0 + timeSeconds() * 14.0) % worldHeight
+            drawRect(0.0, y, worldWidth, 44.0, "#22a99bc4", 14)
+        }
+    }
+    if (weather == 1) {
+        for (i in 0 until 36) {
+            val x = (i * 173.0 + timeSeconds() * 260.0) % worldWidth
+            val y = (i * 211.0 + timeSeconds() * 430.0) % worldHeight
+            drawCircle(x, y, 3.0, "#aaFF7a33", 14)
+        }
+    }
+    for (id in queryEntities("meteor")) {
+        val life = id.dataFloat("life", 0.0)
+        val pulse = 0.75 + 0.25 * sin(timeSeconds() * 18.0)
+        drawCircle(entityX(id), entityY(id), 62.0 * pulse, "#44ff5a33", 13)
+        drawCircle(entityX(id), entityY(id), 10.0, Palette.danger, 13)
+        drawText(entityX(id) - 8.0, entityY(id) + 6.0,
+            toString(int(life * 10.0)), 16.0, Palette.text, 14)
+    }
+}
+
+fun drawBountyTracker() {
+    if (bountyState == 0) { return }
+    drawRect(14.0, 212.0, 300.0, 64.0, panelColor(), 20)
+    drawRect(14.0, 212.0, 300.0, 4.0, Palette.gold, 21)
+    drawText(26.0, 238.0, tr("BOUNTY", "RECOMPENSA") + "  " + bountyTitle(),
+        15.0 * textScale, Palette.gold, 21)
+    val progress = if (bountyState == 2) {
+        tr("Claim at the Elder (B)", "Cobrala con la Anciana (B)")
+    } else {
+        toString(bountyProgress) + " / " + toString(bountyTarget) +
+            "   +" + toString(bountyRewardGold) + tr(" gold", " de oro")
+    }
+    drawText(26.0, 264.0, progress, 15.0 * textScale, Palette.text, 21)
+}
+
+fun drawBuffBar() {
+    var x = 440.0
+    if (mightTimer > 0.0) {
+        drawText(x, 122.0, tr("MIGHT ", "PODER ") + toString(int(mightTimer)),
+            15.0, Palette.ember, 21)
+        x += 110.0
+    }
+    if (guardTimer > 0.0) {
+        drawText(x, 122.0, tr("GUARD ", "GUARDIA ") + toString(int(guardTimer)),
+            15.0, Palette.frost, 21)
+        x += 110.0
+    }
+    if (swiftTimer > 0.0) {
+        drawText(x, 122.0, tr("SWIFT ", "PRISA ") + toString(int(swiftTimer)),
+            15.0, Palette.health, 21)
+        x += 110.0
+    }
+    if (talentPoints > 0) {
+        drawText(x, 122.0, tr("TALENT POINTS ", "PUNTOS ") + toString(talentPoints) + " (T)",
+            15.0, Palette.accent, 21)
+    }
+    drawText(14.0, 756.0, weatherName() + "  ·  " + partyTitle(),
+        15.0, Palette.muted, 21)
+    if (achievementToastTimer > 0.0) {
+        drawRect(440.0, 716.0, 400.0, 44.0, panelColor(), 32)
+        drawText(470.0, 744.0, tr("Achievement: ", "Logro: ") + achievementToast,
+            18.0 * textScale, Palette.accent, 33)
+    }
+}
+
+// One update entry for every wave-6 system, called from the game scene.
+fun updateWave6Systems(dt: Float) {
+    updateBuffsAndShields(dt)
+    updateWeather(dt)
+    updateEventDirector(dt)
+    updateCompanion(dt)
+    metaTimer -= dt
+    if (metaTimer <= 0.0) {
+        metaTimer = 1.0
+        checkAchievements()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2202,6 +3523,14 @@ scene menu {
         if (keyPressed("h")) {
             scenePush("help")
             sceneEnter("help")
+        }
+        if (keyPressed("c")) {
+            scenePush("codex")
+            sceneEnter("codex")
+        }
+        if (keyPressed("s")) {
+            scenePush("settings")
+            sceneEnter("settings")
         }
         if (keyPressed("m")) {
             masterVolumeSetting = if (masterVolumeSetting > 0.0) { 0.0 } else { 0.8 }
@@ -2225,6 +3554,10 @@ scene menu {
             Palette.text, 10)
         drawText(470.0, 380.0, "H — how to play      M — mute", 22.0,
             Palette.text, 10)
+        drawText(470.0, 560.0, "C — codex      S — settings / ajustes", 20.0,
+            Palette.muted, 10)
+        drawProceduralBanner(120.0, 180.0, achievementsUnlocked + 5)
+        drawProceduralBanner(1106.0, 180.0, achievementsUnlocked + 9)
         val difficultyLabel = when {
             difficulty < 0.9 -> "Story (1)"
             difficulty > 1.1 -> "Ember (3)"
@@ -2295,6 +3628,27 @@ scene game {
         if (keyPressed("1")) { buyFromElder(1) }
         if (keyPressed("2")) { buyFromElder(2) }
         if (keyPressed("3")) { buyFromElder(3) }
+        if (keyPressed("4")) { buyFromElder(4) }
+        if (keyPressed("5")) { buyFromElder(5) }
+        if (keyPressed("6")) { buyFromElder(6) }
+        if (keyPressed("7")) { buyFromElder(7) }
+        if (keyPressed("8")) { buyFromElder(8) }
+        if (keyPressed("9")) { buyFromElder(9) }
+        if (keyPressed("0")) { buyFromElder(0) }
+        if (keyPressed("b")) { bountyBoard() }
+        if (keyPressed("r")) { useElixir(1) }
+        if (keyPressed("y")) { useElixir(2) }
+        if (keyPressed("o")) { useElixir(3) }
+        if (keyPressed("t")) {
+            scenePush("talents")
+            sceneEnter("talents")
+            return
+        }
+        if (keyPressed("c")) {
+            scenePush("codex")
+            sceneEnter("codex")
+            return
+        }
         updateHero(1, dt)
         updateHero(2, dt)
         updateReviveChannel(dt)
@@ -2310,6 +3664,7 @@ scene game {
         updateHeroStatus(1, dt)
         updateHeroStatus(2, dt)
         updateNights(dt)
+        updateWave6Systems(dt)
         updateEffects(dt)
         if (timerFired("autosave")) {
             saveGame()
@@ -2410,12 +3765,213 @@ scene defeat {
     }
 }
 
+scene talents {
+    enter {
+        playSound("menu-open", 0.6, 1.05)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("t") || keyPressed("enter")) {
+            scenePop()
+            playSound("resume", 0.6, 1.1)
+        }
+        for (index in 0 until 9) {
+            if (keyPressed(toString(index + 1))) { buyTalent(index + 1) }
+        }
+    }
+    draw {
+        drawWorld()
+        drawRect(0.0, 0.0, worldWidth, worldHeight, "#aa000000", 40)
+        drawRect(190.0, 70.0, 900.0, 660.0, panelColor(), 41)
+        drawText(430.0, 130.0, tr("TALENTS", "TALENTOS"), 40.0 * textScale,
+            Palette.accent, 42)
+        drawText(430.0, 166.0,
+            tr("Points: ", "Puntos: ") + toString(talentPoints) +
+                tr("   (one per level, shared by both heroes)",
+                    "   (uno por nivel, compartidos)"),
+            18.0 * textScale, Palette.text, 42)
+        for (index in 0 until 9) {
+            val node = index + 1
+            val branch = int((node - 1) / 3)
+            val row = (node - 1) % 3
+            val x = 230.0 + branch * 290.0
+            val y = 230.0 + row * 150.0
+            if (row == 0) {
+                drawText(x, y - 34.0, talentBranch(node), 20.0, Palette.ember, 42)
+            }
+            drawRect(x, y, 260.0, 118.0, "#241c38", 42)
+            drawText(x + 14.0, y + 32.0,
+                toString(node) + ". " + talentName(node), 19.0 * textScale,
+                Palette.text, 43)
+            drawText(x + 14.0, y + 60.0, talentDescription(node),
+                14.0 * textScale, Palette.muted, 43)
+            for (pip in 0 until 5) {
+                val color = if (pip < talentRank(node)) {
+                    Palette.accent
+                } else {
+                    "#3a2f57"
+                }
+                drawCircle(x + 24.0 + pip * 26.0, y + 92.0, 9.0, color, 43)
+            }
+        }
+        drawText(430.0, 706.0, tr("1-9 buy rank     ESC/T — back to the fight",
+            "1-9 comprar rango     ESC/T — volver"), 17.0, Palette.muted, 42)
+    }
+}
+
+scene codex {
+    enter {
+        playSound("menu-open", 0.6, 0.95)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("c") || keyPressed("enter")) {
+            scenePop()
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
+        drawRect(150.0, 50.0, 980.0, 700.0, panelColor(), 5)
+        drawProceduralBanner(190.0, 90.0, achievementsUnlocked + 3)
+        drawProceduralBanner(1036.0, 90.0, achievementsUnlocked + 11)
+        drawText(470.0, 120.0, tr("CODEX", "CODICE"), 42.0 * textScale,
+            Palette.accent, 10)
+        drawText(470.0, 156.0, partyTitle() + "  ·  " +
+            toString(achievementsUnlocked) + "/15 " +
+            tr("achievements", "logros"), 19.0, Palette.text, 10)
+        drawText(300.0, 210.0, tr("BESTIARY", "BESTIARIO"), 21.0, Palette.ember, 10)
+        for (index in 0 until 9) {
+            val kind = when (index) {
+                0 -> "HUSK"
+                1 -> "WISP"
+                2 -> "STALKER"
+                3 -> "ACOLYTE"
+                4 -> "HEXER"
+                5 -> "BOMBER"
+                6 -> "BRUTE"
+                7 -> "WARDEN"
+                else -> "EMBERLORD"
+            }
+            val y = 246.0 + index * 34.0
+            drawText(300.0, y, foeDisplayName(kind), 18.0 * textScale,
+                Palette.text, 10)
+            drawText(560.0, y, foeCodexLine(kind), 15.0 * textScale,
+                Palette.muted, 10)
+        }
+        drawText(300.0, 586.0, tr("ACHIEVEMENTS", "LOGROS"), 21.0,
+            Palette.ember, 10)
+        for (index in 0 until 15) {
+            val col = int(index / 5)
+            val row = index % 5
+            val x = 300.0 + col * 300.0
+            val y = 622.0 + row * 26.0
+            val mark = if (achievementDone(index)) { "[x] " } else { "[ ] " }
+            val color = if (achievementDone(index)) {
+                Palette.accent
+            } else {
+                Palette.muted
+            }
+            drawText(x, y, mark + achievementLine(index), 13.0 * textScale,
+                color, 10)
+        }
+    }
+}
+
+fun foeCodexLine(kind: String): String = when (kind) {
+    "HUSK" -> tr("Flees when wounded", "Huye herido")
+    "WISP" -> tr("Kites and slows", "Hostiga y ralentiza")
+    "STALKER" -> tr("Dash-strikes, poisons", "Embiste y envenena")
+    "ACOLYTE" -> tr("Mends its allies", "Cura a sus aliados")
+    "HEXER" -> tr("Enrages the pack — kill first", "Enfurece la manada — matalo primero")
+    "BOMBER" -> tr("Explodes; friendly fire", "Explota; fuego amigo")
+    "BRUTE" -> tr("Slams both heroes", "Golpea a ambos heroes")
+    "WARDEN" -> tr("Shield must shatter first", "Primero rompe su escudo")
+    else -> tr("Three phases. Together.", "Tres fases. Juntos.")
+}
+
+scene settings {
+    enter {
+        playSound("menu-open", 0.6, 1.0)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("s")) {
+            scenePop()
+            saveGame()
+        }
+        if (keyPressed("l")) {
+            language = if (language == 1) { 0 } else { 1 }
+            playSound("menu-move", 0.6, 1.1)
+            emitEvent("language", language)
+        }
+        if (keyPressed("f")) {
+            reducedFlash = if (reducedFlash == 1) { 0 } else { 1 }
+            emitEvent("reduced-flash", reducedFlash)
+        }
+        if (keyPressed("x")) {
+            highContrastHud = if (highContrastHud == 1) { 0 } else { 1 }
+            emitEvent("high-contrast", highContrastHud)
+        }
+        if (keyPressed("t")) {
+            textScale = if (textScale < 1.1) {
+                1.25
+            } else if (textScale < 1.4) {
+                1.5
+            } else {
+                1.0
+            }
+            emitEvent("text-scale", textScale)
+        }
+        if (keyPressed("g")) {
+            shakeScale = if (shakeScale > 0.75) {
+                0.5
+            } else if (shakeScale > 0.25) {
+                0.0
+            } else {
+                1.0
+            }
+            emitEvent("shake-scale", shakeScale)
+        }
+        if (keyPressed("left")) {
+            masterVolumeSetting = clamp(masterVolumeSetting - 0.1, 0.0, 1.0)
+            setMasterVolume(masterVolumeSetting)
+        }
+        if (keyPressed("right")) {
+            masterVolumeSetting = clamp(masterVolumeSetting + 0.1, 0.0, 1.0)
+            setMasterVolume(masterVolumeSetting)
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
+        drawRect(340.0, 110.0, 600.0, 580.0, panelColor(), 5)
+        drawText(470.0, 190.0, tr("SETTINGS", "AJUSTES"), 40.0 * textScale,
+            Palette.accent, 10)
+        drawText(410.0, 270.0, tr("L — Language: ", "L — Idioma: ") +
+            if (language == 1) { "Espanol" } else { "English" },
+            21.0 * textScale, Palette.text, 10)
+        drawText(410.0, 326.0, tr("F — Reduced flash: ", "F — Destellos reducidos: ") +
+            if (reducedFlash == 1) { "ON" } else { "OFF" },
+            21.0 * textScale, Palette.text, 10)
+        drawText(410.0, 382.0, tr("X — High contrast HUD: ", "X — HUD alto contraste: ") +
+            if (highContrastHud == 1) { "ON" } else { "OFF" },
+            21.0 * textScale, Palette.text, 10)
+        drawText(410.0, 438.0, tr("T — Text scale: ", "T — Escala de texto: ") +
+            toString(int(textScale * 100.0)) + "%",
+            21.0 * textScale, Palette.text, 10)
+        drawText(410.0, 494.0, tr("G — Screen shake: ", "G — Vibracion: ") +
+            toString(int(shakeScale * 100.0)) + "%",
+            21.0 * textScale, Palette.text, 10)
+        drawText(410.0, 550.0, tr("Left/Right — Volume: ", "Izq/Der — Volumen: ") +
+            toString(int(masterVolumeSetting * 100.0)) + "%",
+            21.0 * textScale, Palette.text, 10)
+        drawText(410.0, 640.0, tr("ESC — save and back", "ESC — guardar y volver"),
+            17.0, Palette.muted, 10)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entry points the Kotlin shell calls. Everything else is script-internal.
 // ---------------------------------------------------------------------------
 
 fun boot() {
-    saveSetVersion(2)
+    saveSetVersion(3)
     sceneGo("menu")
     sceneEnter("menu")
 }
@@ -2439,5 +3995,11 @@ fun summary(): String {
         " enemies=" + toString(entityCount("enemy")) +
         " hp1=" + toString(int(entityHealth(hero1Id))) +
         " hp2=" + toString(int(entityHealth(hero2Id))) +
-        " downed=" + toString(downed1) + toString(downed2)
+        " downed=" + toString(downed1) + toString(downed2) +
+        " talents=" + toString(totalTalentRanks()) +
+        " points=" + toString(talentPoints) +
+        " bounty=" + toString(bountyKind) + ":" + toString(bountyProgress) +
+        "/" + toString(bountyTarget) +
+        " weather=" + toString(weather) +
+        " achievements=" + toString(achievementsUnlocked)
 }
