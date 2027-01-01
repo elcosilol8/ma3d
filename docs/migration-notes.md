@@ -25,3 +25,18 @@
   keep that mechanical, but it has not been done or verified.
 - A future GPU backend will sit behind the existing draw-list contract;
   the software PBR renderer is a reference, not the shipping path.
+
+## Wave 5: telemetry module removed (ADR-0027)
+
+- The `telemetry` module (consent-gated events from the early phases)
+  is deleted, along with its `settings.gradle.kts` entry and its
+  Maven description. Zero telemetry means the code path does not
+  exist: nothing in Studio, the toolchain or the runtime sends
+  analytics, and there is no opt-in to turn on. Local diagnostics
+  stay local (`ma3d doctor`, structured check diagnostics, the LSP
+  `--log-file`, export reports) and are shared only when the user
+  chooses to share them.
+- New toolchain surfaces: `ma3d export` (AOT Rotlang -> Rust ->
+  native library), `ma3d lsp` (Rotlang language server over stdio)
+  and the `dev.ma3d` Gradle plugin for game projects. See
+  `docs/adr/0042-toolchain-plugin-lsp-export.md`.

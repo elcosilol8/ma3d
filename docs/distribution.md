@@ -27,7 +27,7 @@ Ma3d ships in three different shapes, and they must not be confused:
 
 Publishable to Maven (apply the convention to these, in this order of
 dependency): `math`, `ecs`, `assets`, `rotlang`, `i18n`, `a11y`,
-`telemetry`, `platform-android`, `core`, `physics`, `audio`, `animation`,
+`platform-android`, `core`, `physics`, `audio`, `animation`,
 `gameplay`, `render`, `content`, `net`, `rotlang-vm`, `rotlang-stdlib`,
 `render-pbr`, `platform-jvm`, `gpu-lwjgl`.
 

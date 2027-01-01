@@ -52,5 +52,5 @@ asset in sorted order; cooking the same tree twice is byte-identical.
 - Rotlang: `rotlang` (host API), `rotlang-vm` (lexer/parser/checker/VM),
   `rotlang-stdlib`.
 - Editor: `editor` (session/command model), `platform-jvm` (desktop window).
-- Cross-cutting: `bench`, `cli`, `i18n`, `telemetry`, `a11y`, `testkit`.
+- Cross-cutting: `bench`, `cli`, `i18n`, `a11y`, `testkit` (no telemetry module: ADR-0027, zero telemetry).
 - Decisions: `docs/adr/`. Limits: `docs/honest-limits.md`.
