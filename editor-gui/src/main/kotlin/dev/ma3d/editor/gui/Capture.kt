@@ -1,5 +1,6 @@
 package dev.ma3d.editor.gui
 
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.unit.Density
 import org.jetbrains.skia.EncodedImageFormat
@@ -68,6 +69,25 @@ public val captureVariants: List<CaptureVariant> =
         CaptureVariant("editor-frame-profiler", 1600, 1000) { state ->
             state.togglePanel(EditorPanel.FrameProfiler)
             state.activatePanelTab(EditorPanel.FrameProfiler)
+        },
+        CaptureVariant("editor-visual-script", 1600, 1000) { state ->
+            state.activatePanelTab(EditorPanel.VisualScript)
+            state.visualScript.clickNode("branch", additive = false)
+        },
+        CaptureVariant("editor-visual-palette", 1600, 1000) { state ->
+            state.activatePanelTab(EditorPanel.VisualScript)
+            state.visualScript.openPalette(
+                dev.ma3d.editor.GraphPoint(300f, 200f),
+            )
+            state.visualScript.setPaletteQuery("branch")
+        },
+        CaptureVariant("editor-history", 1600, 1000) { state ->
+            state.activatePanelTab(EditorPanel.History)
+            state.visualScript.addNodeFromPalette(dev.ma3d.editor.VisualNodeKind.BRANCH)
+            state.visualScript.undo()
+        },
+        CaptureVariant("editor-deep-inspector", 1600, 1000) { state ->
+            state.togglePanel(EditorPanel.DeepInspector)
         },
         CaptureVariant("editor-console-commands", 1600, 1000) { state ->
             state.executeConsoleCommand("select Crate*")
@@ -196,3 +216,74 @@ public fun editorUsage(): String =
     Without capture flags the editor window opens. Capture modes render the
     UI headlessly with ImageComposeScene (no display needed) and exit.
     """.trimIndent()
+
+/**
+ * Renders any composable headlessly and returns its pixels as ARGB ints
+ * (row-major, [width]×[height]). Panel capture tests use this to verify
+ * real drawing — distinct colours, accent presence, hash stability —
+ * instead of only checking that a PNG exists.
+ */
+public fun captureComposablePixels(
+    width: Int,
+    height: Int,
+    content: @Composable () -> Unit,
+): IntArray {
+    require(width > 0 && height > 0) { "capture size must be positive" }
+    val scene =
+        ImageComposeScene(
+            width = width,
+            height = height,
+            density = Density(1f),
+        ) {
+            EditorTheme { content() }
+        }
+    try {
+        val image = scene.render()
+        val bitmap = org.jetbrains.skia.Bitmap()
+        bitmap.allocPixels(
+            org.jetbrains.skia.ImageInfo
+                .makeN32Premul(width, height),
+        )
+        check(image.readPixels(bitmap, 0, 0)) { "Skiko failed to read capture pixels" }
+        val pixels = IntArray(width * height)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                pixels[y * width + x] = bitmap.getColor(x, y)
+            }
+        }
+        return pixels
+    } finally {
+        scene.close()
+    }
+}
+
+/** Distinct-colour count of a capture (a blank panel has ~1). */
+public fun distinctColors(pixels: IntArray): Int = pixels.toSet().size
+
+/** Fraction of pixels close to [argb] within per-channel [tolerance]. */
+public fun colorFraction(
+    pixels: IntArray,
+    argb: Int,
+    tolerance: Int = 24,
+): Double {
+    if (pixels.isEmpty()) return 0.0
+
+    fun channel(
+        color: Int,
+        shift: Int,
+    ): Int = (color shr shift) and 0xFF
+    val matches =
+        pixels.count { pixel ->
+            kotlin.math.abs(channel(pixel, 16) - channel(argb, 16)) <= tolerance &&
+                kotlin.math.abs(channel(pixel, 8) - channel(argb, 8)) <= tolerance &&
+                kotlin.math.abs(channel(pixel, 0) - channel(argb, 0)) <= tolerance
+        }
+    return matches.toDouble() / pixels.size
+}
+
+/** Stable content hash of a capture for regression comparison. */
+public fun pixelHash(pixels: IntArray): Int {
+    var hash = 1
+    for (pixel in pixels) hash = hash * 31 + pixel
+    return hash
+}

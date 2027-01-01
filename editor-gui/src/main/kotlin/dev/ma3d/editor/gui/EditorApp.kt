@@ -241,6 +241,9 @@ private fun PanelContent(
         EditorPanel.Profiler -> ProfilerPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.Assets -> AssetsPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.FrameProfiler -> FrameProfilerPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.VisualScript -> VisualScriptPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.History -> HistoryPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.DeepInspector -> DeepInspectorPanel(state, Modifier.fillMaxSize(), showHeader)
     }
 }
 

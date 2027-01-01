@@ -41,6 +41,9 @@ public enum class EditorPanel(
     Profiler("profiler", "Profiler", 220f, 120f),
     Assets("assets", "Assets", 220f, 160f),
     FrameProfiler("frame-profiler", "Frame Profiler", 300f, 140f),
+    VisualScript("visualScript", "Visual Script", 420f, 260f),
+    History("history", "History", 240f, 160f),
+    DeepInspector("deepInspector", "Inspector+", 280f, 240f),
     ;
 
     public companion object {
@@ -280,9 +283,9 @@ public class GuiDockLayout(
         val side =
             when (panel) {
                 EditorPanel.Hierarchy, EditorPanel.Project, EditorPanel.Assets -> DockSide.LEFT
-                EditorPanel.Inspector, EditorPanel.Profiler -> DockSide.RIGHT
+                EditorPanel.Inspector, EditorPanel.Profiler, EditorPanel.DeepInspector -> DockSide.RIGHT
                 EditorPanel.Console, EditorPanel.Timeline, EditorPanel.Material,
-                EditorPanel.FrameProfiler,
+                EditorPanel.FrameProfiler, EditorPanel.VisualScript, EditorPanel.History,
                 -> DockSide.BOTTOM
                 EditorPanel.Viewport -> DockSide.CENTER
             }
@@ -462,7 +465,14 @@ public fun defaultDockTree(): DockNode {
         )
     val bottom =
         DockNode.Tabs(
-            panelIdsList = listOf(EditorPanel.Console.id, EditorPanel.Timeline.id, EditorPanel.Material.id),
+            panelIdsList =
+                listOf(
+                    EditorPanel.Console.id,
+                    EditorPanel.Timeline.id,
+                    EditorPanel.Material.id,
+                    EditorPanel.VisualScript.id,
+                    EditorPanel.History.id,
+                ),
             activeIndex = 0,
             minWidth = EditorPanel.Console.minWidth,
             minHeight = EditorPanel.Console.minHeight,
