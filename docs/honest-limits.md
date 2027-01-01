@@ -1,46 +1,84 @@
 # Ma3d honest limits
 
-This page states plainly what Ma3d does not do yet. It is updated every phase
+This page states plainly what Ma3d does not do yet. It is updated every wave
 and is part of every release report. A declared limit is acceptable; a hidden
-one is not.
+one is not. Last updated: wave 6 (346k Kotlin lines, ~49% of the 700k
+envelope; the envelope is a scope plan, not a quota, and no padding is added
+to approach it).
 
 ## Platforms
 
-- JVM desktop is the verified platform. Builds and tests run on JDK 21.
-- Android runtime behavior is **unverified**: the build VM has no Android SDK
-  or emulator. `platform-android` is pure-Kotlin lifecycle/touch/permission
-  model code tested on JVM. It is not an Android app and does not claim to be.
-- iOS, consoles and Web/Wasm are not targets and are not claimed.
+- Desktop JVM (Windows/Linux/macOS) and Android are first-class and verified
+  in CI: build+test on three OSes, Android GameActivity app in an emulator
+  with instrumented tests and screenshot, GPU captures on lavapipe/llvmpipe,
+  editor captures on three OSes, KMP js/wasmJs/linuxX64 tests.
+- Android **real-device** behavior (gyro, gamepad, haptics, thermals) is
+  unverified: only the CI emulator has run it.
+- KMP Android target is wired behind `-Pma3d.kmp.androidTargets=true` and
+  exercised by the CI android job; it is not part of the default offline
+  build (AGP is only resolved when the gate is on).
+- Web comes later, iOS last, consoles never (Emanuel's decision, ADR-0041).
+  VR/AR is architecture-ready for OpenXR later, not implemented.
 
 ## Rendering
 
-- There is no GPU in the build VM. The reference renderer is a deterministic
-  software PBR renderer (GGX shading, directional shadows, hemispheric IBL
-  approximation, ACES tonemapping) producing framebuffer images headlessly.
-- No Vulkan or OpenGL backend has been exercised. GPU performance, driver
-  behavior and platform float differences are unverified.
-- Image-based lighting is an analytic hemispheric approximation, not a
-  prefiltered environment map pipeline yet.
+- Vulkan presenter with swapchain, clustered lights in the fragment shader,
+  shadow cascades, frame graph execution and ID picking run on lavapipe in
+  CI. That is a software Vulkan driver: real-GPU performance and driver
+  quirks are unverified.
+- Clustered light assignment is CPU-side (no compute assignment yet); Hi-Z
+  culling, GPU profiler timestamps and the persistent particle system exist
+  but are not wired into the presenter's draw path yet.
+- TAA/temporal upscaling, volumetrics, decals, virtual texturing and SSR are
+  deterministic CPU reference models with GPU-mirrored layouts, not GPU
+  passes yet. Shadows cover directional light 0 with constant bias; the
+  OpenGL path caps point lights at 16 (Vulkan: 256 clustered).
+- The particle compute pipeline's lavapipe rejection (VK -13) was root-caused
+  (nested SPIR-V Block) and fixed in wave 6; CI is the proof, not local runs.
 
-## Language and editor
+## Language, stdlib and editor
 
-- Rotlang is a real lexer/parser/checker/bytecode-VM pipeline for a documented
-  subset. It is not yet the full language of the mega-prompt Part II: no
-  generics, no coroutines, limited stdlib. The subset is documented in the
-  Rotlang guide and enforced by conformance tests.
-- The editor is a tested command/session model plus a desktop window host.
-  It is not yet a full Compose editor with viewport gizmos and material graph.
+- Rotlang is a full lexer/parser/checker/bytecode-VM with Kotlin-style syntax
+  and its own identity, structured `suspend` coroutines with a deterministic
+  scheduler, typed results (no exceptions), hot reload, LSP over stdio, and a
+  Rotlang-to-Rust AOT backend. AOT does not lower `suspend` yet (clear
+  diagnostic), and native AOT execution is verified in CI (rustc), not in
+  the offline VM.
+- The host API covers ECS/scenes, input, physics, render/HUD/UI, audio,
+  animation, AI primitives, networking, save, assets, math, time, events,
+  coroutines and headless simulation testing. Real network transport from
+  script still goes through a shell hook (deterministic simulated transport
+  in tests).
+- Ma3d Studio (Compose, editor UI only) has docking, hierarchy, inspector,
+  visual scripting nodes that generate Rotlang round-trip, history,
+  profiler and capture-verified panels. The live profiler is fed by a seeded
+  window until wired to the play loop; the deep inspector edits demo values
+  until bound to the selected entity; AssetStudio is a model, not yet the
+  Assets panel. No AI in Studio (ADR-0023), no official mods (ADR-0021),
+  zero telemetry without exception (ADR-0027).
 
-## Scale
+## Games
 
-- Line budgets in the mega-prompt (700,000 total) measure scope ambition, not
-  a quota. Every phase reports its real line count and the numeric gap.
-  Padding code to approach a budget is treated as falsification.
-- Performance numbers come from a shared VM (4 cores, no GPU) and are labeled
+- Two flagships: Emberfall (3D, Rotlang edition with co-op rollback) and the
+  2D campaign (20 levels, autopilot-proven). Emberfall's total Rotlang share
+  including the legacy Kotlin edition is ~44%; deleting/migrating the legacy
+  edition is the remaining lever. Dialog/quest localization EN/ES is partial
+  outside wave-6 surfaces.
+
+## Distribution
+
+- Apache-2.0 for everything, no royalties. Maven publishing is prepared but
+  **not published** until Emanuel buys the domain for `dev.ma3d:*`
+  coordinates; dependencies are added manually/locally until then.
+- The open package registry protocol (signed packages, resolver, lockfile)
+  exists as models and CLI; there is no hosted registry yet. Ed25519 signing
+  is correct against RFC 8032 vectors but BigInteger-based and not
+  constant-time; session crypto likewise is not audited for adversaries.
+
+## Determinism and scale
+
+- Fixed-timestep simulation, seeded RNG, deterministic iteration, replay and
+  rollback are tested on JVM and in CI. Cross-device float determinism on
+  real Android hardware and real GPUs is unverified.
+- Performance numbers come from shared CI runners and a shared VM, labeled
   as such wherever they appear.
-
-## Determinism
-
-- Fixed-timestep simulation, seeded RNG streams, deterministic iteration and
-  reproducible cooking are tested on JVM. Determinism across GPU drivers and
-  Android devices is unverified because those lanes do not exist yet.

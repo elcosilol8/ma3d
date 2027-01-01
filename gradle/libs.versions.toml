@@ -37,6 +37,10 @@ skiko = "0.8.18"
 # declares no dependencies, so appcompat is explicit; 1.7.0 is the
 # newest release allowing compileSdk 34.
 androidx-games-activity = "3.0.5"
+# Android Gradle Plugin, same pin as android-app. Applied only when
+# -Pma3d.kmp.androidTargets=true (kmp-core), so the offline build
+# never resolves it.
+agp = "8.5.2"
 # Ma3d's own Gradle plugin (build-logic, dev.ma3d). Prepared version
 # pin only: not published to the Plugin Portal/Maven yet (no domain),
 # consumed via composite build or local jar. See docs/adr/0042.
@@ -68,6 +72,7 @@ skiko-awt-runtime-macos-arm64 = { module = "org.jetbrains.skiko:skiko-awt-runtim
 
 androidx-games-activity = { module = "androidx.games:games-activity", version.ref = "androidx-games-activity" }
 androidx-appcompat = { module = "androidx.appcompat:appcompat", version.ref = "androidx-appcompat" }
+agp-gradle = { module = "com.android.tools.build:gradle", version.ref = "agp" }
 
 [bundles]
 test = ["kotlin-test", "junit-jupiter"]
@@ -78,6 +83,7 @@ kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 # the versions are pinned in one place; no module applies them yet.
 kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+android-library = { id = "com.android.library", version.ref = "agp" }
 # Prepared: quality as a Gradle plugin once CI provisions the tools.
 # Today tools/quality.sh runs the pinned binaries directly.
 detekt = { id = "io.gitlab.arturbosch.detekt", version.ref = "detekt" }

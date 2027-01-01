@@ -12,6 +12,11 @@
     <uses-feature
         android:name="android.hardware.gamepad"
         android:required="false" />
+    <uses-feature
+        android:name="android.hardware.sensor.gyroscope"
+        android:required="false" />
+    <!-- Haptic feedback patterns (InputBridge/HapticsBridge). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
         android:label="Ma3d"
