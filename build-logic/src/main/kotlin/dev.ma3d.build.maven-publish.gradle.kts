@@ -151,7 +151,6 @@ val moduleDescriptions =
         "net" to "Ma3d net: input frames, snapshots/deltas and loopback transport.",
         "i18n" to "Ma3d i18n: EN/ES strings and pseudo-locale.",
         "a11y" to "Ma3d accessibility: UI audit and contrast checks.",
-        "telemetry" to "Ma3d telemetry: consent-gated events, off by default.",
         "gpu-lwjgl" to "Ma3d native GPU backend on LWJGL (GLFW/OpenGL/Vulkan).",
         "kmp-core" to "Ma3d KMP core: platform-neutral deterministic primitives.",
     )
