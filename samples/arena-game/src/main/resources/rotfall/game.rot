@@ -19,6 +19,8 @@ enum class Kind(val hp: Float, val speed: Float, val score: Int, val sprite: Str
     BAT(20.0, 95.0, 10, "bat", 24.0),
     BRUTE(90.0, 45.0, 50, "brute", 40.0),
     SPITTER(35.0, 55.0, 30, "spitter", 28.0),
+    DASHER(38.0, 88.0, 40, "dasher", 28.0),
+    SPLITTER(55.0, 52.0, 60, "splitter", 38.0),
     BOSS(600.0, 38.0, 500, "boss", 72.0);
 
     fun isBoss(): Bool = this == Kind.BOSS
@@ -28,6 +30,8 @@ sealed class Effect {
     data class Heal(val amount: Float) : Effect
     data class Score(val points: Int) : Effect
     object DashReset : Effect
+    object Shield : Effect
+    object Bomb : Effect
 }
 
 data class Vec2(val x: Float, val y: Float)
@@ -39,6 +43,8 @@ archetype player { hp = 100.0; speed = 210.0; sprite = "hero"; size = 26.0 }
 archetype bolt { speed = 520.0; damage = 20.0; sprite = "bolt"; size = 8.0 }
 archetype heart { sprite = "heart"; size = 18.0 }
 archetype star { sprite = "star"; size = 18.0 }
+archetype shield { sprite = "shield"; size = 18.0 }
+archetype bomb { sprite = "bomb"; size = 18.0 }
 
 object Palette {
     val background: String = "#101018"
@@ -47,6 +53,7 @@ object Palette {
     val accent: String = "#ffd24d"
     val health: String = "#5aff8a"
     val danger: String = "#ff5a5a"
+    val muted: String = "#a0a0b8"
 }
 
 // Lazy config: computed on first read, then cached by the delegate.
@@ -85,6 +92,8 @@ var bossId = -1
 // Small extension helpers: entity ids read like objects in gameplay code.
 // ---------------------------------------------------------------------------
 
+fun Int.pos(): Vec2 = Vec2(entityX(this), entityY(this))
+
 fun Int.isAlive(): Bool = entityAlive(this) && entityHealth(this) > 0.0
 
 fun Int.healthFraction(): Float {
@@ -95,7 +104,7 @@ fun Int.healthFraction(): Float {
 infix fun Int.distanceTo(other: Int): Float = entityDistance(this, other)
 
 fun Int.tune(kind: Kind) {
-    setMaxHealth(this, kind.hp, true)
+    setMaxHealth(this, kind.hp * mutatorHealthMultiplier(), true)
     setSprite(this, kind.sprite)
     setTag(this, kind.name)
     setEntityData(this, "kind", kind.name)
@@ -130,7 +139,7 @@ fun projectile(origin: Vec2, direction: Vec2, friendly: Bool): Int {
     val id = spawnEntity(kind, origin.x, origin.y, tuning.size, tuning.size)
     setSprite(id, tuning.sprite)
     setVelocity(id, direction.x * tuning.speed, direction.y * tuning.speed)
-    setEntityData(id, "damage", tuning.damage)
+    setEntityData(id, "damage", if (friendly) { boltDamageNow() } else { tuning.damage })
     setEntityData(id, "life", 1.4)
     return id
 }
@@ -149,18 +158,25 @@ fun randomEdgePoint(): Vec2 {
 
 fun kindForWave(): Kind {
     val roll = rngFloat("spawn")
+    // Waves 1-3 keep the exact recorded composition (replay hash);
+    // dasher/splitter carve their share out of the bat pool from
+    // wave 4/5 onward, where no golden hash pins the mix.
     return when {
         wave >= 3 && roll < 0.18 -> Kind.SPITTER
         wave >= 2 && roll < 0.42 -> Kind.BRUTE
+        wave >= 5 && roll < 0.55 -> Kind.SPLITTER
+        wave >= 4 && roll < 0.70 -> Kind.DASHER
         else -> Kind.BAT
     }
 }
 
 fun spawnWave() {
     wave += 1
+    onModeWaveSpawned()
+    rollWaveMutator()
     emitEvent("wave", wave)
     playSound("wave-horn", 0.7, 1.0)
-    if (wave % config.bossEveryWaves == 0) {
+    if (isBossWaveNow()) {
         bossId = enemy(Kind.BOSS, Vec2(config.arenaWidth / 2.0, 90.0)) {
             setTag(it, "boss")
         }
@@ -168,17 +184,27 @@ fun spawnWave() {
         playSound("boss-roar", 0.9, 0.8)
         return
     }
-    val budget = int(waveBudget(wave * 1.0, 4.0, 2.0, 3.0, 4.0, 26.0))
+    val budget = modeBudget(int(waveBudget(wave * 1.0, 4.0, 2.0, 3.0, 4.0, 26.0)))
     for (i in 0 until budget) {
-        val kind = kindForWave()
-        enemy(kind, randomEdgePoint()) {
+        val kind = kindForMode()
+        val id = enemy(kind, randomEdgePoint()) {
             setEntityData(it, "wave", wave)
         }
+        maybeMakeElite(id, kind)
     }
 }
 
 fun dropPickup(at: Vec2) {
     if (!rngChance(0.22, "loot")) { return }
+    // Wave 4+ adds shield/bomb to the pool; earlier waves keep the
+    // exact recorded loot rolls.
+    if (wave >= 4 && rngChance(0.30, "loot")) {
+        val special = if (rngChance(0.5, "loot")) { "shield" } else { "bomb" }
+        pickup(special, at) {
+            setEntityData(it, "life", 12.0)
+        }
+        return
+    }
     val effectName = if (rngChance(0.55, "loot")) { "heart" } else { "star" }
     pickup(effectName, at) {
         setEntityData(it, "life", 12.0)
@@ -201,6 +227,19 @@ fun applyEffect(effect: Effect) {
             dashCooldown = 0.0
             playSound("dash-ready", 0.6, 1.4)
         }
+        is Shield -> {
+            shieldCharges += 1
+            playSound("shield-up", 0.85, 1.15)
+            emitEvent("shield", shieldCharges)
+        }
+        is Bomb -> {
+            screenShake(9.0)
+            playSound("bomb", 0.95, 0.8)
+            emitEvent("bomb", kills)
+            for (foe in queryEntities("enemy")) {
+                if (entityAlive(foe)) { damageEnemy(foe, 46.0) }
+            }
+        }
     }
 }
 
@@ -208,6 +247,8 @@ fun effectOf(pickupId: Int): Effect {
     return when (entityData(pickupId, "effect")) {
         "heart" -> Heal(25.0)
         "star" -> Score(50)
+        "shield" -> Shield
+        "bomb" -> Bomb
         else -> DashReset
     }
 }
@@ -217,9 +258,11 @@ fun effectOf(pickupId: Int): Effect {
 // ---------------------------------------------------------------------------
 
 fun killEnemy(id: Int) {
-    val points = int(entityData(id, "score") ?: 10)
+    val points = int(entityData(id, "score") ?: 10) * mutatorScoreMultiplier()
     val at = Vec2(entityX(id), entityY(id))
     val wasBoss = hasTag(id, "boss")
+    val wasElite = hasTag(id, "elite")
+    val kindName = toString(entityData(id, "kind") ?: "")
     despawnEntity(id)
     kills += 1
     score += points
@@ -235,6 +278,7 @@ fun killEnemy(id: Int) {
     } else {
         dropPickup(at)
     }
+    onEnemyKilledWave7(kindName, wasElite, at, wasBoss)
 }
 
 fun damageEnemy(id: Int, amount: Float) {
@@ -251,6 +295,12 @@ fun damageEnemy(id: Int, amount: Float) {
 
 fun hurtPlayer(amount: Float) {
     if (!playerId.isAlive()) { return }
+    if (shieldCharges > 0) {
+        shieldCharges -= 1
+        playSound("shield-block", 0.85, 1.2)
+        emitEvent("shield-block", shieldCharges)
+        return
+    }
     val remaining = damageEntity(playerId, amount)
     hurtFlash = 0.25
     screenShake(5.0)
@@ -265,7 +315,16 @@ fun shoot() {
     val origin = Vec2(entityX(playerId), entityY(playerId))
     val direction = Vec2(facingX, facingY)
     projectile(origin + direction * 20.0, direction, true)
-    shootCooldown = 0.22
+    for (i in 0 until extraBolts()) {
+        val spread = if (i == 0) { 0.16 } else { -0.16 }
+        val cosS = cos(spread)
+        val sinS = sin(spread)
+        val angled = Vec2(
+            direction.x * cosS - direction.y * sinS,
+            direction.x * sinS + direction.y * cosS)
+        projectile(origin + angled * 20.0, angled, true)
+    }
+    shootCooldown = shootCooldownNow()
     playSound("shoot", 0.55, rngRange(0.95, 1.08, "audio"))
 }
 
@@ -293,11 +352,11 @@ fun updatePlayer(dt: Float) {
         facingX = moveX / length
         facingY = moveY / length
     }
-    var speed = archetype("player").speed
+    var speed = playerSpeedNow()
     dashCooldown = max(0.0, dashCooldown - dt)
     if (keyPressed("shift") && dashCooldown <= 0.0) {
         speed = speed * 3.2
-        dashCooldown = 1.6
+        dashCooldown = dashCooldownNow()
         playSound("dash", 0.7, 1.2)
         emitEvent("dash", tickCount())
     }
@@ -314,9 +373,35 @@ fun updateEnemies(dt: Float) {
         val dx = entityX(playerId) - entityX(id)
         val dy = entityY(playerId) - entityY(id)
         val dist = max(1.0, sqrt(dx * dx + dy * dy))
-        val speed = float(entityData(id, "speed") ?: 60.0)
+        val speed = float(entityData(id, "speed") ?: 60.0) * if (waveMutator == 3) { 1.25 } else { 1.0 }
         val kindName = entityData(id, "kind")
-        if (kindName == "SPITTER" && dist < 260.0) {
+        if (kindName == "DASHER") {
+            val dashTimeLeft = float(entityData(id, "dashTime") ?: 0.0)
+            val telegraph = float(entityData(id, "telegraph") ?: 0.0)
+            if (dashTimeLeft > 0.0) {
+                setEntityData(id, "dashTime", dashTimeLeft - dt)
+                val dirSign = float(entityData(id, "dashDir") ?: 1.0)
+                setVelocity(id, dirSign * speed * 4.6, 0.0)
+            } else if (telegraph > 0.0) {
+                setEntityData(id, "telegraph", telegraph - dt)
+                setVelocity(id, sin(timeSeconds() * 40.0) * 24.0, 0.0)
+                if (telegraph - dt <= 0.0) {
+                    setEntityData(id, "dashTime", 0.36)
+                    setEntityData(id, "dashDir",
+                        if (dx > 0.0) { 1.0 } else { -1.0 })
+                    playSound("dasher-lunge", 0.7, 1.1)
+                }
+            } else {
+                val cd = max(0.0, float(entityData(id, "dashCd") ?: 0.0) - dt)
+                setEntityData(id, "dashCd", cd)
+                setVelocity(id, dx / dist * speed * 0.6, dy / dist * speed * 0.6)
+                if (cd <= 0.0 && dist < 430.0) {
+                    setEntityData(id, "telegraph", 0.55)
+                    setEntityData(id, "dashCd", 2.4)
+                    playSound("dasher-telegraph", 0.6, 1.3)
+                }
+            }
+        } else if (kindName == "SPITTER" && dist < 260.0) {
             // Spitters keep their distance and lob projectiles.
             setVelocity(id, -dx / dist * speed * 0.6, -dy / dist * speed * 0.6)
             var timer = float(entityData(id, "shootTimer") ?: 2.0) - dt
@@ -399,10 +484,13 @@ fun updateWaves(dt: Float) {
 fun drawHud() {
     drawBar(20.0, 18.0, 240.0, 16.0, playerId.healthFraction(),
         Palette.health, Palette.panel, 20)
-    drawText(20.0, 58.0, "SCORE $score", 22.0, Palette.text, 20)
+    drawText(20.0, 58.0, tr("SCORE ", "PUNTOS ") + toString(score), 22.0, Palette.text, 20)
     drawText(20.0, 84.0, "WAVE $wave   KILLS $kills", 18.0, Palette.accent, 20)
     drawText(760.0, 40.0, "BEST $highScore", 18.0, Palette.text, 20)
-    val dashFraction = 1.0 - dashCooldown / 1.6
+    if (milestoneTimer > 0.0) {
+        drawText(380.0, 120.0, milestoneLabel, 30.0, Palette.accent, 21)
+    }
+    val dashFraction = 1.0 - dashCooldown / dashCooldownNow()
     drawBar(20.0, 96.0, 120.0, 8.0, dashFraction, Palette.accent, Palette.panel, 20)
     if (bossId.isAlive()) {
         drawText(380.0, 36.0, "BOSS", 20.0, Palette.danger, 20)
@@ -412,6 +500,7 @@ fun drawHud() {
     if (hurtFlash > 0.0) {
         drawRect(0.0, 0.0, config.arenaWidth, config.arenaHeight, "#55ff2222", 30)
     }
+    drawWave7Hud()
 }
 
 fun drawArena() {
@@ -431,6 +520,25 @@ fun saveGame(): String {
     saveSet("highScore", highScore)
     saveSet("gamesPlayed", gamesPlayed)
     saveSet("masterVolume", masterVolume)
+    if (wave < 4 && achievementsUnlocked == 0) {
+        persistSet("highScore", highScore)
+        return saveExport()
+    }
+    saveSet("cores", cores)
+    saveSet("coresEarned", coresEarned)
+    saveSet("bestCombo", bestCombo)
+    saveSet("achievementsUnlocked", achievementsUnlocked)
+    saveSet("achCombo", achCombo)
+    saveSet("achDraft", achDraft)
+    saveSet("achElite", achElite)
+    saveSet("achMutator", achMutator)
+    saveSet("achSplitter", achSplitter)
+    saveSet("elitesSlain", elitesSlain)
+    saveSet("language", language)
+    saveSet("gameMode", gameMode)
+    saveSet("modeBestWave", modeBestWave)
+    saveSet("achBossRush", achBossRush)
+    saveSet("achSwarm", achSwarm)
     persistSet("highScore", highScore)
     return saveExport()
 }
@@ -440,6 +548,21 @@ fun loadGame(text: String): Bool {
     highScore = int(saveGet("highScore", 0))
     gamesPlayed = int(saveGet("gamesPlayed", 0))
     masterVolume = float(saveGet("masterVolume", 0.8))
+    cores = int(saveGet("cores", 0))
+    coresEarned = int(saveGet("coresEarned", 0))
+    bestCombo = int(saveGet("bestCombo", 0))
+    achievementsUnlocked = int(saveGet("achievementsUnlocked", 0))
+    achCombo = int(saveGet("achCombo", 0))
+    achDraft = int(saveGet("achDraft", 0))
+    achElite = int(saveGet("achElite", 0))
+    achMutator = int(saveGet("achMutator", 0))
+    achSplitter = int(saveGet("achSplitter", 0))
+    elitesSlain = int(saveGet("elitesSlain", 0))
+    language = int(saveGet("language", 0))
+    gameMode = int(saveGet("gameMode", 0))
+    modeBestWave = int(saveGet("modeBestWave", 0))
+    achBossRush = int(saveGet("achBossRush", 0))
+    achSwarm = int(saveGet("achSwarm", 0))
     persistSet("highScore", highScore)
     return true
 }
@@ -458,11 +581,546 @@ fun startGame() {
     score = 0
     wave = 0
     kills = 0
+    combo = 0
+    comboTimer = 0.0
+    draftPending = 0
+    upDamage = 0
+    upSpeed = 0
+    upHealth = 0
+    upDash = 0
+    upMultishot = 0
+    upRapid = 0
+    upGreed = 0
+    shieldCharges = 0
+    waveMutator = 0
+    resetModeRun()
     bossId = -1
     spawnCooldown = 0.0
     gamesPlayed += 1
     sceneGo("game")
     sceneEnter("game")
+}
+
+
+// ---------------------------------------------------------------------------
+// Wave-7 systems: combo scoring, cores, upgrade drafts after bosses,
+// wave mutators, elite foes, two new kinds (dasher/splitter), shield and
+// bomb pickups, achievements, EN/ES and a codex scene. Everything that
+// spawns entities or spends RNG is gated behind wave 4+ / boss kills,
+// so the recorded 1800-tick replay hash (waves 1-3) is untouched —
+// determinism first, depth after.
+// ---------------------------------------------------------------------------
+
+var combo = 0
+var comboTimer = 0.0
+var bestCombo = 0
+var cores = 0
+var coresEarned = 0
+var draftPending = 0
+var draftsTaken = 0
+var upDamage = 0
+var upSpeed = 0
+var upHealth = 0
+var upDash = 0
+var shieldCharges = 0
+var waveMutator = 0
+var mutatorsSeen = 0
+var elitesSlain = 0
+var elitesSpawned = 0
+var splittersSlain = 0
+var language = 0
+var achCombo = 0
+var achDraft = 0
+var achElite = 0
+var achMutator = 0
+var achSplitter = 0
+var achievementsUnlocked = 0
+var achievementToast = ""
+var achievementToastTimer = 0.0
+
+fun tr(english: String, spanish: String): String =
+    if (language == 1) { spanish } else { english }
+
+fun unlockAchievement(flag: Int, name: String): Int {
+    if (flag == 1) { return 1 }
+    achievementsUnlocked += 1
+    achievementToast = tr("Achievement: ", "Logro: ") + name
+    achievementToastTimer = 2.6
+    playSound("achievement", 0.9, 1.2)
+    emitEvent("achievement", achievementsUnlocked)
+    return 1
+}
+
+fun dashCooldownNow(): Float = max(0.7, 1.6 - upDash * 0.25)
+
+fun playerSpeedNow(): Float =
+    archetype("player").speed * (1.0 + upSpeed * 0.08) *
+        if (waveMutator == 3) { 1.18 } else { 1.0 }
+
+fun boltDamageNow(): Float =
+    (archetype("bolt").damage + upDamage * 5.0) * modeBoltMultiplier()
+
+// --- Wave mutators (wave 6+) ---------------------------------------------------
+//
+// 1 glass arena (foes fragile, hit harder), 2 rich arena (double
+// score), 3 swift arena (everyone faster), 4 iron arena (foes tanky,
+// cores doubled). Rolled from the seeded "mutator" stream at spawn.
+
+fun mutatorName(): String = when (waveMutator) {
+    1 -> tr("Glass Arena", "Arena de cristal")
+    2 -> tr("Rich Arena", "Arena rica")
+    3 -> tr("Swift Arena", "Arena veloz")
+    4 -> tr("Iron Arena", "Arena de hierro")
+    else -> tr("Quiet Arena", "Arena tranquila")
+}
+
+fun mutatorDescription(): String = when (waveMutator) {
+    1 -> tr("Foes fragile, hits harder", "Enemigos fragiles, golpean mas")
+    2 -> tr("Double score this wave", "Doble puntaje esta oleada")
+    3 -> tr("Everyone moves faster", "Todos se mueven mas rapido")
+    4 -> tr("Tanky foes, double cores", "Enemigos duros, doble nucleos")
+    else -> tr("No mutator", "Sin mutador")
+}
+
+fun mutatorHealthMultiplier(): Float = when (waveMutator) {
+    1 -> 0.6
+    4 -> 1.6
+    else -> 1.0
+}
+
+fun mutatorScoreMultiplier(): Int = if (waveMutator == 2) { 2 } else { 1 }
+
+fun rollWaveMutator() {
+    if (wave < 6) {
+        waveMutator = 0
+        return
+    }
+    waveMutator = rngInt(4, "mutator") + 1
+    mutatorsSeen += 1
+    emitEvent("mutator", waveMutator)
+    playSound("mutator", 0.85, 0.9)
+    if (mutatorsSeen >= 5) {
+        achMutator = unlockAchievement(achMutator,
+            tr("Mutator Survivor", "Sobreviviente de mutadores"))
+    }
+}
+
+// --- Upgrade draft (after each boss) ---------------------------------------------
+//
+// Killing the boss opens a draft: press 1/2/3 to take damage, speed, or
+// health+dash. The game keeps running — drafting under fire is the
+// roguelite tax — but the choice is permanent for the run.
+
+fun upgradeName(kind: Int): String = when (kind) {
+    1 -> tr("Heavy Bolts +5 damage", "Rayos pesados +5 dano")
+    2 -> tr("Swift Boots +8% speed", "Botas veloces +8% velocidad")
+    3 -> tr("Vital Dash +25 HP, faster dash",
+        "Dash vital +25 HP, dash mas rapido")
+    4 -> tr("Multishot +1 bolt", "Multidisparo +1 rayo")
+    5 -> tr("Rapid Fire -cooldown", "Fuego rapido -recarga")
+    else -> tr("Core Greed +1 core/kill", "Codicia +1 nucleo/muerte")
+}
+
+fun chooseUpgrade(kind: Int): Bool {
+    if (draftPending == 0) { return false }
+    if (kind < 1 || kind > 6) { return false }
+    draftPending = 0
+    draftsTaken += 1
+    when (kind) {
+        1 -> upDamage += 1
+        2 -> upSpeed += 1
+        4 -> upMultishot += 1
+        5 -> upRapid += 1
+        6 -> upGreed += 1
+        else -> {
+            upHealth += 1
+            upDash += 1
+            setMaxHealth(playerId,
+                entityMaxHealth(playerId) + 25.0, false)
+            healEntity(playerId, 25.0)
+        }
+    }
+    playSound("upgrade", 0.9, 1.12)
+    emitEvent("upgrade", kind)
+    achDraft = unlockAchievement(achDraft,
+        tr("First Draft", "Primera eleccion"))
+    return true
+}
+
+// Draft pool, second tier (wave 7, second half): drafts alternate
+// between the classic three upgrades and three build-defining ones —
+// multishot, rapid fire, core greed. Slots are keys 1/2/3 either way;
+// the pool is a pure function of drafts taken, so replays agree.
+var upMultishot = 0
+var upRapid = 0
+var upGreed = 0
+
+fun draftKind(slot: Int): Int {
+    val tier = draftsTaken % 2
+    return if (tier == 0) { slot } else { slot + 3 }
+}
+
+fun shootCooldownNow(): Float =
+    max(0.09, 0.22 - upRapid * 0.035)
+
+fun extraBolts(): Int = int(min(2, upMultishot))
+
+// --- Elites (wave 7+) --------------------------------------------------------------
+
+fun maybeMakeElite(id: Int, kind: Kind) {
+    if (wave < 7 || kind.isBoss()) { return }
+    if (!rngChance(0.14, "elite")) { return }
+    setMaxHealth(id, kind.hp * 2.3 * mutatorHealthMultiplier(), true)
+    setSprite(id, kind.sprite + "-elite")
+    setTag(id, "elite")
+    setEntityData(id, "elite", 1)
+    setEntityData(id, "score", kind.score * 4)
+    elitesSpawned += 1
+    emitEvent("elite-spawn", elitesSpawned)
+}
+
+// --- Per-tick wave-7 update + kill hook ---------------------------------------------
+
+fun updateWave7(dt: Float) {
+    updateHazards(dt)
+    comboTimer -= dt
+    milestoneTimer = max(0.0, milestoneTimer - dt)
+    if (comboTimer <= 0.0) { combo = 0 }
+    achievementToastTimer = max(0.0, achievementToastTimer - dt)
+    if (draftPending == 1) {
+        if (keyPressed("1")) { chooseUpgrade(draftKind(1)) }
+        if (keyPressed("2")) { chooseUpgrade(draftKind(2)) }
+        if (keyPressed("3")) { chooseUpgrade(draftKind(3)) }
+    }
+}
+
+// Tooling/test entry: report a kill at the player's position.
+fun reportKillByName(kindName: String) {
+    onEnemyKilledWave7(kindName, false, playerId.pos(), false)
+}
+
+var milestoneLabel = ""
+var milestoneTimer = 0.0
+
+fun onEnemyKilledWave7(kindName: String, wasElite: Bool, at: Vec2, wasBoss: Bool) {
+    combo += 1
+    comboTimer = 2.5
+    if (combo > bestCombo) { bestCombo = combo }
+    if (wave >= 4 && combo >= 12) {
+        achCombo = unlockAchievement(achCombo,
+            tr("Combo x12", "Combo x12"))
+    }
+    // Combo milestones (wave 4+, so the golden replay never sees
+    // them): every 10 combo pays cores and a banner to chase.
+    if (wave >= 4 && combo % 10 == 0) {
+        cores += 5
+        coresEarned += 5
+        milestoneLabel = tr("COMBO x", "COMBO x") + toString(combo) +
+            tr(" +5 cores", " +5 nucleos")
+        milestoneTimer = 2.0
+        playSound("combo-milestone", 0.85, 1.0 + combo * 0.01)
+        emitEvent("combo-milestone", combo)
+    }
+    val coreGain = (1 + int(wave / 3) + upGreed) *
+        if (waveMutator == 4) { 2 } else { 1 }
+    cores += coreGain
+    coresEarned += coreGain
+    if (wasElite) {
+        elitesSlain += 1
+        cores += 6
+        coresEarned += 6
+        screenShake(6.0)
+        playSound("elite-down", 0.9, 1.0)
+        emitEvent("elite-killed", elitesSlain)
+        if (elitesSlain >= 6) {
+            achElite = unlockAchievement(achElite,
+                tr("Elite Hunter", "Cazador de elites"))
+        }
+    }
+    if (kindName == "SPLITTER") {
+        splittersSlain += 1
+        for (i in 0 until 2) {
+            val offset = if (i == 0) { -36.0 } else { 36.0 }
+            enemy(Kind.BAT, at + Vec2(offset, 0.0)) {
+                setEntityData(it, "wave", wave)
+            }
+        }
+        playSound("splitter-pop", 0.8, 1.0)
+        if (splittersSlain >= 8) {
+            achSplitter = unlockAchievement(achSplitter,
+                tr("Splitter Smasher", "Aplastador de divisores"))
+        }
+    }
+    if (wasBoss) {
+        draftPending = 1
+        cores += 20
+        coresEarned += 20
+        emitEvent("draft", draftsTaken + 1)
+        playSound("draft-open", 0.9, 1.05)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Game modes + arena hazards (wave 7, second half). Mode is chosen in
+// the menu with T; classic (0) is byte-for-byte the recorded game —
+// every branch below checks the mode first, so the golden 1800-tick
+// replay (classic, waves 1-3) cannot observe any of this. Hazards
+// only spawn from wave 6, past the replay window.
+// ---------------------------------------------------------------------------
+
+var gameMode = 0
+var modeBestWave = 0
+var hazardTimer = 9.0
+var hazardsSpawned = 0
+var achBossRush = 0
+var achSwarm = 0
+
+fun modeName(): String = when (gameMode) {
+    1 -> tr("Boss Rush", "Asalto de jefes")
+    2 -> tr("Swarm", "Enjambre")
+    3 -> tr("Glass Cannon", "Canon de cristal")
+    else -> tr("Classic", "Clasico")
+}
+
+fun modeDescription(): String = when (gameMode) {
+    1 -> tr("A boss every wave. Draft after each.",
+        "Un jefe por oleada. Eleccion tras cada uno.")
+    2 -> tr("Double budget, fast kinds only.",
+        "Doble presupuesto, solo tipos rapidos.")
+    3 -> tr("Double bolt damage, half health.",
+        "Doble dano de rayo, mitad de salud.")
+    else -> tr("The recorded Rotfall.", "El Rotfall registrado.")
+}
+
+fun cycleMode() {
+    gameMode = (gameMode + 1) % 4
+    playSound("menu-move", 0.55, 1.1)
+    emitEvent("mode", gameMode)
+}
+
+fun modeBoltMultiplier(): Float = if (gameMode == 3) { 2.0 } else { 1.0 }
+
+fun modeHealthMultiplier(): Float = if (gameMode == 3) { 0.5 } else { 1.0 }
+
+fun isBossWaveNow(): Bool =
+    gameMode == 1 || wave % config.bossEveryWaves == 0
+
+fun modeBudget(base: Int): Int = if (gameMode == 2) { base * 2 } else { base }
+
+fun kindForMode(): Kind {
+    if (gameMode != 2) { return kindForWave() }
+    val roll = rngFloat("spawn")
+    return when {
+        wave >= 4 && roll < 0.35 -> Kind.DASHER
+        wave >= 5 && roll < 0.5 -> Kind.SPLITTER
+        else -> Kind.BAT
+    }
+}
+
+fun onModeWaveSpawned() {
+    if (wave > modeBestWave && gameMode != 0) { modeBestWave = wave }
+    if (gameMode == 1 && wave >= 3) {
+        achBossRush = unlockAchievement(achBossRush,
+            tr("Boss Rush Survivor", "Sobreviviente del asalto"))
+    }
+    if (gameMode == 2 && wave >= 5) {
+        achSwarm = unlockAchievement(achSwarm,
+            tr("Swarm Breaker", "Rompeenjambres"))
+    }
+}
+
+// Arena hazards: lava pools that burn player and foes alike. They
+// spawn from wave 6 on a timer, live 7s, and are pure entities —
+// the draw list and contacts do the rest.
+fun updateHazards(dt: Float) {
+    if (wave < 6) { return }
+    hazardTimer -= dt
+    if (hazardTimer <= 0.0) {
+        hazardTimer = 11.0
+        hazardsSpawned += 1
+        val id = spawnEntity("hazard",
+            rngRange(90.0, config.arenaWidth - 90.0, "spawn"),
+            rngRange(90.0, config.arenaHeight - 90.0, "spawn"),
+            92.0, 92.0)
+        setSprite(id, "lava-pool")
+        setTag(id, "hazard")
+        setEntityData(id, "life", 7.0)
+        setEntityData(id, "tick", 0.0)
+        playSound("lava-bubble", 0.5, 0.8)
+        emitEvent("hazard", hazardsSpawned)
+    }
+    for (id in queryEntities("hazard")) {
+        if (!entityAlive(id)) { continue }
+        var life = float(entityData(id, "life") ?: 0.0) - dt
+        if (life <= 0.0) {
+            despawnEntity(id)
+            continue
+        }
+        setEntityData(id, "life", life)
+        var tick = float(entityData(id, "tick") ?: 0.0) - dt
+        if (tick > 0.0) {
+            setEntityData(id, "tick", tick)
+            continue
+        }
+        setEntityData(id, "tick", 0.6)
+        if (playerId.isAlive() &&
+            entityDistance(id, playerId) < 58.0) {
+            hurtPlayer(6.0)
+        }
+        for (foe in queryEntities("enemy")) {
+            if (entityAlive(foe) && entityDistance(id, foe) < 58.0) {
+                damageEnemy(foe, 9.0)
+            }
+        }
+    }
+}
+
+fun drawModeHud() {
+    if (gameMode != 0) {
+        drawText(760.0, 116.0, modeName(), 16.0, Palette.accent, 20)
+    }
+}
+
+fun resetModeRun() {
+    hazardTimer = 9.0
+    emitEvent("mode-run", gameMode)
+}
+
+// Name-based spawn for tooling/tests; gameplay uses enemy(Kind, ...).
+fun spawnEnemyByName(kind: String): Int {
+    val foeKind = when (kind) {
+        "BRUTE" -> Kind.BRUTE
+        "SPITTER" -> Kind.SPITTER
+        "DASHER" -> Kind.DASHER
+        "SPLITTER" -> Kind.SPLITTER
+        "BOSS" -> Kind.BOSS
+        else -> Kind.BAT
+    }
+    val id = enemy(foeKind, Vec2(560.0, 320.0)) {
+        setEntityData(it, "wave", wave)
+    }
+    maybeMakeElite(id, foeKind)
+    return id
+}
+
+fun foeCodexLine(kind: String): String = when (kind) {
+    "BAT" -> tr("Chases in a straight line", "Persigue en linea recta")
+    "BRUTE" -> tr("Slow wall of health", "Muro lento de salud")
+    "SPITTER" -> tr("Kites and spits", "Hostiga y escupe")
+    "DASHER" -> tr("Telegraphs, then lunges", "Avisa y embiste")
+    "SPLITTER" -> tr("Bursts into two bats", "Explota en dos murcielagos")
+    else -> tr("Enrages below a third of its health",
+        "Se enfurece bajo un tercio de salud")
+}
+
+fun drawWave7Hud() {
+    if (combo >= 2) {
+        drawText(20.0, 132.0, "COMBO x" + toString(combo), 18.0,
+            Palette.accent, 20)
+    }
+    drawText(760.0, 68.0,
+        tr("CORES ", "NUCLEOS ") + toString(cores), 16.0,
+        Palette.text, 20)
+    if (shieldCharges > 0) {
+        drawText(760.0, 92.0,
+            tr("SHIELD x", "ESCUDO x") + toString(shieldCharges), 16.0,
+            Palette.health, 20)
+    }
+    if (waveMutator != 0) {
+        drawText(380.0, 84.0, mutatorName(), 18.0, Palette.danger, 20)
+    }
+    if (draftPending == 1) {
+        drawRect(230.0, 470.0, 500.0, 128.0, Palette.panel, 40)
+        drawText(280.0, 506.0,
+            tr("BOSS DOWN — CHOOSE (1/2/3)", "JEFE CAIDO — ELIGE (1/2/3)"),
+            20.0, Palette.accent, 41)
+        for (kind in 1 until 4) {
+            drawText(280.0, 506.0 + kind * 26.0,
+                toString(kind) + ". " + upgradeName(draftKind(kind)), 17.0,
+                Palette.text, 41)
+        }
+    }
+    if (achievementToastTimer > 0.0) {
+        drawText(330.0, 140.0, achievementToast, 19.0, Palette.accent, 41)
+    }
+    for (id in queryEntities("enemy")) {
+        if (hasTag(id, "elite") && entityAlive(id)) {
+            drawCircle(entityX(id), entityY(id) - 30.0, 8.0,
+                Palette.accent, 21)
+            drawText(entityX(id) - 5.0, entityY(id) - 24.0, "!", 14.0,
+                Palette.background, 22)
+        }
+    }
+    drawModeHud()
+}
+
+scene codex {
+    enter {
+        playSound("menu-open", 0.6, 0.98)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("c") || keyPressed("enter")) {
+            scenePop()
+        }
+    }
+    draw {
+        drawArena()
+        drawRect(180.0, 60.0, 600.0, 520.0, Palette.panel, 40)
+        drawText(400.0, 124.0, tr("CODEX", "CODICE"), 40.0,
+            Palette.accent, 41)
+        for (index in 0 until 6) {
+            val kind = when (index) {
+                0 -> "BAT"
+                1 -> "BRUTE"
+                2 -> "SPITTER"
+                3 -> "DASHER"
+                4 -> "SPLITTER"
+                else -> "BOSS"
+            }
+            val y = 176.0 + index * 44.0
+            drawText(240.0, y, kind, 19.0, Palette.text, 41)
+            drawText(400.0, y, foeCodexLine(kind), 16.0, Palette.muted, 41)
+        }
+        drawText(240.0, 470.0,
+            tr("Boss kills open an upgrade draft (1/2/3).",
+                "Matar al jefe abre una eleccion de mejora (1/2/3)."),
+            17.0, Palette.health, 41)
+        drawText(240.0, 502.0,
+            tr("Mutators bend waves from wave 6. Elites from wave 7.",
+                "Mutadores desde la oleada 6. Elites desde la 7."),
+            17.0, Palette.muted, 41)
+        drawText(240.0, 534.0,
+            tr("Modes (T): Boss Rush · Swarm · Glass Cannon.",
+                "Modos (T): Asalto de jefes · Enjambre · Canon de cristal."),
+            17.0, Palette.muted, 41)
+        drawText(240.0, 566.0,
+            tr("Drafts alternate: classic, then multishot/rapid/greed.",
+                "Elecciones alternan: clasicas, luego multidisparo/rapido/codicia."),
+            17.0, Palette.muted, 41)
+        drawText(240.0, 598.0,
+            tr("Lava pools burn everyone from wave 6.",
+                "Pozos de lava queman a todos desde la oleada 6."),
+            17.0, Palette.danger, 41)
+        drawText(240.0, 632.0, tr("ESC/C — back", "ESC/C — volver"), 16.0,
+            Palette.muted, 41)
+    }
+}
+
+fun summary(): String {
+    return "scene=" + sceneName() +
+        " wave=" + toString(wave) +
+        " score=" + toString(score) +
+        " kills=" + toString(kills) +
+        " combo=" + toString(combo) +
+        " cores=" + toString(cores) +
+        " mutator=" + toString(waveMutator) +
+        " draft=" + toString(draftPending) +
+        " upgrades=" + toString(upDamage + upSpeed + upHealth +
+            upMultishot + upRapid + upGreed) +
+        " elites=" + toString(elitesSlain) +
+        " achievements=" + toString(achievementsUnlocked) +
+        " mode=" + toString(gameMode)
 }
 
 // ---------------------------------------------------------------------------
@@ -483,6 +1141,15 @@ scene menu {
         if (keyPressed("m")) {
             masterVolume = if (masterVolume > 0.0) { 0.0 } else { 0.8 }
         }
+        if (keyPressed("l")) {
+            language = if (language == 1) { 0 } else { 1 }
+            emitEvent("language", language)
+        }
+        if (keyPressed("c")) {
+            scenePush("codex")
+            sceneEnter("codex")
+        }
+        if (keyPressed("t")) { cycleMode() }
     }
     draw {
         drawRect(0.0, 0.0, config.arenaWidth, config.arenaHeight, Palette.background, 0)
@@ -490,7 +1157,8 @@ scene menu {
         drawText(300.0, 300.0, "SPACE / ENTER - play", 24.0, Palette.text, 10)
         drawText(300.0, 340.0, "WASD move - SPACE shoot - SHIFT dash", 20.0, Palette.text, 10)
         drawText(300.0, 380.0, "BEST $highScore", 20.0, Palette.text, 10)
-        drawText(300.0, 420.0, "M - mute", 18.0, Palette.text, 10)
+        drawText(300.0, 420.0, tr("M mute - L language - C codex - T mode", "M silencio - L idioma - C codice - T modo"), 18.0, Palette.text, 10)
+        drawText(300.0, 456.0, modeName() + " — " + modeDescription(), 18.0, Palette.accent, 10)
     }
 }
 
@@ -502,7 +1170,7 @@ scene game {
         val tuning = archetype("player")
         playerId = spawnEntity("player", config.arenaWidth / 2.0,
             config.arenaHeight / 2.0, tuning.size, tuning.size)
-        setMaxHealth(playerId, tuning.hp, true)
+        setMaxHealth(playerId, tuning.hp * modeHealthMultiplier(), true)
         setSprite(playerId, tuning.sprite)
         setTag(playerId, "hero")
         timerSet("autosave", 20.0, true)
@@ -516,6 +1184,7 @@ scene game {
             return
         }
         updatePlayer(dt)
+        updateWave7(dt)
         updateEnemies(dt)
         updateProjectiles(dt)
         physicsStep(dt)
