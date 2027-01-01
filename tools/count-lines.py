@@ -19,7 +19,7 @@ MODULE_PART = {
     "rotlang": "II", "rotlang-vm": "II", "rotlang-stdlib": "II",
     "editor": "III", "gameplay": "III",
     "testkit": "IV", "build-logic": "IV", "cli": "IV", "bench": "IV",
-    "i18n": "IV", "a11y": "IV", "telemetry": "IV",
+    "i18n": "IV", "a11y": "IV",
     "samples/hello-engine": "III", "samples/vertical-slice": "III",
     "samples/ui-hud": "III",
 }
