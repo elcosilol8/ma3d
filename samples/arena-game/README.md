@@ -5,17 +5,14 @@ Three games share this module, in increasing ambition:
 - **Arena** (`dev.ma3d.sample.arena`): twin-stick survival in Kotlin.
 - **Rotfall** (`dev.ma3d.sample.rotfall` + `rotfall/game.rot`): a complete
   arena game written in Rotlang against the game host API.
-- **Emberfall, Kotlin edition** (`dev.ma3d.sample.emberfall`): action RPG
-  integration forcing function — ECS, physics, animation LOD, audio
-  director, replication, Rotlang tuning scripts, save/replay.
-- **Emberfall, Rotlang edition** (`dev.ma3d.sample.emberfall.rot` +
+- **Emberfall** (`dev.ma3d.sample.emberfall.rot` +
   `emberfall/emberfall.rot`): the flagship. The whole game — two-hero
   co-op, dungeon, Elder quest chain, inventory/equipment, enemy AI,
   status effects, shrine channel, night waves, Emberlord boss, HUD,
   minimap, dialogue, scenes, save data — is Rotlang. Kotlin hosts the
   engine systems and the co-op session layer.
 
-## Emberfall (Rotlang edition) co-op
+## Emberfall co-op
 
 `dev.ma3d.sample.emberfall.coop.CoopSession` is GGPO-style deterministic
 netcode over the script simulation: input delay, prediction (repeat last
@@ -55,3 +52,55 @@ codex/talents/settings scenes with EN/ES and accessibility options,
 procedural banners/arpeggios, and save v3 with v2 migration.
 Keys: T talents, C codex, B bounty, R/Y/O elixirs, 1-9/0 trading at
 the Elder, S settings from the menu.
+
+## Wave 7 — legacy Kotlin edition migrated and deleted
+
+The parallel Kotlin edition of Emberfall is gone. Its unique systems
+moved into `emberfall.rot`: the difficulty director + threat model
+(stress EMA, calm/build/peak/relax phases, mercy and pressure beats,
+budget scaling), procedural dungeon wings (six seeded layouts with
+room roles over the hand-laid dungeon, doorways always clear), the
+item database + party satchel (24 named pieces, rarities, affixes,
+auto-equip upgrades, salvage), and save migration discipline (now
+save v4, migrating v1-v3). New with the migration: three factions
+(village / Shrine Wardens / Ash Court) with ranks, discounts and
+blessings; night mutators from night 2; elite affixes (vampiric,
+thorned, swift, shielded, volatile); and a party journal. One game,
+one gameplay path: Rotlang. Determinism is preserved (same seed +
+inputs, same hash); hash values changed deliberately with the new
+systems. Keys: V gear/factions/journal (TAB/X pages), N salvage.
+
+## Wave 7 (second half) — Act 2, Shardhold, Rotfall modes
+
+Emberfall Act 2 opens when the Emberlord falls: foe scaling (Act 1
+multipliers are exactly 1.0), ash-touched variants, the four-relic
+hunt, a party ultimate (Z), companion growth, caravans (H trade /
+X escort), satchel transmutation (U in the inventory), journal
+entries 19-24 and save v5 migrating v4. NG+ scales further.
+
+**Shardhold** (`dev.ma3d.sample.shardhold` +
+`shardhold/shardhold.rot`) is a new complete tower-defense game in
+Rotlang: two maps (Ash Road, Lantern Descent; M in the menu), four
+tower kinds with upgrades/selling, seven creep kinds plus a Warden
+boss every tenth wave, deterministic wave composition, economy with
+interest and early-call bonuses, a meteor panic button (R),
+achievements, codex, EN/ES and versioned saves. Kotlin only hosts.
+
+Rotfall gained game modes (T in the menu: Classic / Boss Rush /
+Swarm / Glass Cannon) and lava-pool hazards from wave 6. Classic is
+the default and every mode branch checks first, so the recorded
+1800-tick golden replay hash is untouched by construction.
+
+Wave-7 close-out additions: Emberfall gains the Revenant (Act 2
+phase-cycling teleporter; strike it while solid), companion stances
+(M cycles Follow/Guard/Fetch), Act 2 bounty contracts hunting
+revenants and wardens, shrine trials, elder dialogue topics, wing
+events, a 30-entry journal and all 26 achievements in the codex.
+Shardhold gains tower synergies (same-kind neighbours +15% damage,
+Frost+Arcane +25%), a frost nova (E) and endless scaling past wave
+20 with rotating mutators (swift/armored/gilded). Rotfall drafts now
+alternate classic and second-tier pools (multishot/rapid/greed).
+Rotfall combo milestones pay cores every 10 combo from wave 4, and
+the vertical slice shop gains a shield charm (key 4) that absorbs
+contact damage. Endless summaries report ghost progress; Hello
+summaries report the active save slot and patterns seen.

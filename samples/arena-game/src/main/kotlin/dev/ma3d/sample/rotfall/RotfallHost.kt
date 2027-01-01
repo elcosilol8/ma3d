@@ -123,7 +123,14 @@ public class RotfallHost(
             }
         }
 
-    private fun callScript(
+    internal fun summaryGlobal(name: String): RotValue? = module.global(name)
+
+    internal fun writeGlobal(
+        name: String,
+        value: RotValue,
+    ): Boolean = module.setGlobal(name, value)
+
+    internal fun callScript(
         name: String,
         vararg args: RotValue,
     ): RotValue =
