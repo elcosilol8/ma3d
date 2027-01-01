@@ -34,7 +34,6 @@ include(
     "rotlang-vm",
     "audio",
     "i18n",
-    "telemetry",
     "a11y",
     "cli",
     "bench",
