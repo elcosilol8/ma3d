@@ -1,0 +1,294 @@
+package dev.ma3d.cli
+
+/**
+ * Help texts for the Ma3d Toolchain. `ma3d help` lists every command;
+ * `ma3d help <command>` (or `ma3d <command> --help`) prints the full
+ * usage, options and examples. The same texts back Ma3d Studio's
+ * command palette descriptions, so they live in one place.
+ */
+internal object Help {
+    data class CommandHelp(
+        val name: String,
+        val summary: String,
+        val usage: String,
+        val options: List<OptionSpec>,
+        val details: List<String>,
+        val examples: List<String>,
+    )
+
+    val commands: List<CommandHelp> =
+        listOf(
+            CommandHelp(
+                name = "new",
+                summary = "create a new Ma3d project from a template",
+                usage = "ma3d new <name> [--template <id>] [--force]",
+                options = ProjectCommands.newSpecs,
+                details =
+                    listOf(
+                        "Templates: " +
+                            ProjectTemplate.entries.joinToString("; ") {
+                                "${it.id} — ${it.description}"
+                            },
+                        "The project is created in ./<name> with ma3d.project, rot.toml,",
+                        "scripts/, assets/, tests/ and a README. It checks, cooks and",
+                        "runs immediately, and opens directly in Ma3d Studio.",
+                    ),
+                examples = listOf("ma3d new my-game", "ma3d new my-game --template 3d"),
+            ),
+            CommandHelp(
+                name = "check",
+                summary = "validate a project and compile every Rotlang script",
+                usage = "ma3d check [project-dir] [--strict]",
+                options = ProjectCommands.checkSpecs,
+                details =
+                    listOf(
+                        "Validates the descriptor, layout, rot.toml manifest and compiles",
+                        "all scripts under scripts/ and tests/. Every problem is reported",
+                        "in one pass with a stable diagnostic code (E1xx layout, E2xx",
+                        "descriptor, E3xx scripts, E4xx package, Wxxx warnings).",
+                        "With no directory, the project is discovered upward from here.",
+                    ),
+                examples = listOf("ma3d check", "ma3d check my-game --strict --json"),
+            ),
+            CommandHelp(
+                name = "build",
+                summary = "check + cook + distributable .ma3dpak and build report",
+                usage = "ma3d build [project-dir] [--output <dir>] [--strict]",
+                options = ProjectCommands.buildSpecs,
+                details =
+                    listOf(
+                        "Produces build/<name>.ma3dpak (descriptor, manifest, scripts and",
+                        "assets, deduplicated and hash-verified) and build/build-report.json.",
+                        "Builds are deterministic: same input tree, same bytes, same hash.",
+                    ),
+                examples = listOf("ma3d build", "ma3d build my-game --output dist"),
+            ),
+            CommandHelp(
+                name = "cook",
+                summary = "cook assets and scripts into cooked/ (manifest + package)",
+                usage = "ma3d cook [project-dir] [--clean]",
+                options = ProjectCommands.cookSpecs,
+                details =
+                    listOf(
+                        "Writes cooked/manifest.txt (content hash per asset and script,",
+                        "sorted) and cooked/package.ma3dpak. Cooking the same tree twice",
+                        "is byte-identical; the package is read back and verified.",
+                    ),
+                examples = listOf("ma3d cook", "ma3d cook my-game --clean"),
+            ),
+            CommandHelp(
+                name = "run",
+                summary = "run a project's entry script (or a single .rot file)",
+                usage = "ma3d run [project-dir] [--frames <n>] [--dt <seconds>]",
+                options = ProjectCommands.runSpecs,
+                details =
+                    listOf(
+                        "Loads the entry script with the full Rotlang standard library,",
+                        "calls main(), then optionally steps update(dt) for --frames",
+                        "fixed frames (default dt 1/60) — deterministic headless play.",
+                        "`ma3d run file.rot [function]` runs a single script instead.",
+                    ),
+                examples =
+                    listOf(
+                        "ma3d run",
+                        "ma3d run my-game --frames 600",
+                        "ma3d run scripts/main.rot",
+                    ),
+            ),
+            CommandHelp(
+                name = "doctor",
+                summary = "check the environment: JDK, project, Android SDK, disk",
+                usage = "ma3d doctor [project-dir]",
+                options = emptyList(),
+                details =
+                    listOf(
+                        "Reports [ok]/[warn]/[fail]/[info] per check. Fails (exit 1) only",
+                        "on problems that block the toolchain; a missing Android SDK is a",
+                        "warning because it only affects the android-app runtime build.",
+                    ),
+                examples = listOf("ma3d doctor", "ma3d doctor --json"),
+            ),
+            CommandHelp(
+                name = "version",
+                summary = "print toolchain, Studio and runtime versions",
+                usage = "ma3d version",
+                options = emptyList(),
+                details = listOf("Also available as `ma3d --version` / `ma3d -V`."),
+                examples = listOf("ma3d version", "ma3d --version --json"),
+            ),
+            CommandHelp(
+                name = "clean",
+                summary = "remove cooked/ and build/ outputs of a project",
+                usage = "ma3d clean [project-dir]",
+                options = ProjectCommands.cleanSpecs,
+                details =
+                    listOf(
+                        "Only runs inside a directory holding ma3d.project, and only",
+                        "ever deletes the cooked/ and build/ output directories.",
+                    ),
+                examples = listOf("ma3d clean", "ma3d clean my-game"),
+            ),
+            CommandHelp(
+                name = "info",
+                summary = "describe a project: name, entry, script/asset counts",
+                usage = "ma3d info [project-dir]",
+                options = ProjectCommands.infoSpecs,
+                details = listOf("Machine-readable with --json for Studio and CI."),
+                examples = listOf("ma3d info", "ma3d info my-game --json"),
+            ),
+            CommandHelp(
+                name = "lock",
+                summary = "generate ma3d.lock pinning ma3d.rot dependencies",
+                usage = "ma3d lock [project-dir]",
+                options = emptyList(),
+                details =
+                    listOf(
+                        "ma3d.lock is generated, never hand-edited (ADR-0011). It pins",
+                        "the Rotlang dependencies declared in ma3d.rot plus a content",
+                        "hash of ma3d.rot, so `ma3d check` can warn when it is stale.",
+                        "Build regenerates it too.",
+                    ),
+                examples = listOf("ma3d lock", "ma3d lock my-game --json"),
+            ),
+            CommandHelp(
+                name = "migrate",
+                summary = "migrate/generate ma3d.rot at the current schema",
+                usage = "ma3d migrate [project-dir]",
+                options = emptyList(),
+                details =
+                    listOf(
+                        "Rewrites an older ma3d.rot canonically at the current schema,",
+                        "or generates ma3d.rot from a legacy ma3d.project descriptor.",
+                        "Also refreshes ma3d.lock.",
+                    ),
+                examples = listOf("ma3d migrate", "ma3d migrate my-game"),
+            ),
+            CommandHelp(
+                name = "rot",
+                summary = "Rotlang language tools: run/check/fmt/test/repl/pkg/...",
+                usage = "ma3d rot <command> [args]",
+                options = emptyList(),
+                details =
+                    listOf(
+                        "run, check, fmt, disasm, transpile, test, repl, examples,",
+                        "docs and pkg. `ma3d rot help` lists them; fmt/test/docs/",
+                        "examples/repl also work at the top level.",
+                    ),
+                examples = listOf("ma3d rot run scripts/main.rot", "ma3d rot docs clamp"),
+            ),
+            CommandHelp(
+                name = "help",
+                summary = "show this help, or help for one command",
+                usage = "ma3d help [command]",
+                options = emptyList(),
+                details = listOf("`ma3d <command> --help` works too."),
+                examples = listOf("ma3d help", "ma3d help build"),
+            ),
+        )
+
+    fun commandNames(): List<String> = commands.map { it.name }
+
+    fun overview(): List<String> {
+        val width = commands.maxOf { it.name.length }
+        val lines =
+            mutableListOf(
+                Toolchain.banner(),
+                "",
+                "usage: ma3d <command> [args] [--json]",
+                "",
+                "commands:",
+            )
+        for (command in commands) {
+            lines += "  ${command.name.padEnd(width)}  ${command.summary}"
+        }
+        lines +=
+            listOf(
+                "",
+                "global options:",
+                "  --json        machine-readable JSON output (one line)",
+                "  --help, -h    help for a command: ma3d <command> --help",
+                "  --version, -V toolchain version",
+                "",
+                "exit codes: 0 ok, 1 problem found, 2 usage error",
+                "Ma3d Studio drives these same commands; anything Studio can do,",
+                "CI can do headlessly with the toolchain.",
+            )
+        return lines
+    }
+
+    fun forCommand(name: String): List<String>? {
+        val command = commands.firstOrNull { it.name == name } ?: return null
+        val lines =
+            mutableListOf(
+                "ma3d ${command.name} — ${command.summary}",
+                "",
+                "usage: ${command.usage}",
+            )
+        if (command.options.isNotEmpty()) {
+            lines += ""
+            lines += "options:"
+            lines += Options.helpLines(command.options)
+            lines += "  --json        machine-readable JSON output"
+        }
+        if (command.details.isNotEmpty()) {
+            lines += ""
+            lines += command.details
+        }
+        if (command.examples.isNotEmpty()) {
+            lines += ""
+            lines += "examples:"
+            lines += command.examples.map { "  $it" }
+        }
+        return lines
+    }
+
+    fun overviewJson(): JsonValue =
+        jsonObj(
+            "command" to JsonValue.Str("help"),
+            "ok" to JsonValue.Bool(true),
+            "toolchain" to Toolchain.versionJson(),
+            "commands" to
+                JsonValue.Arr(
+                    commands.map { command ->
+                        jsonObj(
+                            "name" to JsonValue.Str(command.name),
+                            "summary" to JsonValue.Str(command.summary),
+                            "usage" to JsonValue.Str(command.usage),
+                        )
+                    },
+                ),
+            "exitCodes" to
+                jsonObj(
+                    "ok" to JsonValue.Num(ExitCodes.OK.toLong()),
+                    "failure" to JsonValue.Num(ExitCodes.FAILURE.toLong()),
+                    "usage" to JsonValue.Num(ExitCodes.USAGE.toLong()),
+                ),
+        )
+
+    /** Closest known command for a typo, or null when nothing is close. */
+    fun suggest(input: String): String? {
+        val candidates = commandNames() + listOf("fmt", "test", "docs", "examples", "repl")
+        return candidates
+            .map { it to editDistance(input.lowercase(), it) }
+            .filter { (_, distance) -> distance <= 2 }
+            .minByOrNull { it.second }
+            ?.first
+    }
+
+    private fun editDistance(
+        a: String,
+        b: String,
+    ): Int {
+        var previous = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            val current = IntArray(b.length + 1)
+            current[0] = i
+            for (j in 1..b.length) {
+                val substitution = previous[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1
+                current[j] = minOf(previous[j] + 1, current[j - 1] + 1, substitution)
+            }
+            previous = current
+        }
+        return previous[b.length]
+    }
+}

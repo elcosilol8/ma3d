@@ -1,6 +1,5 @@
 package dev.ma3d.cli
 
-import dev.ma3d.assets.ContentHash
 import java.io.File
 
 /** Result of one CLI invocation: exit code plus lines for stdout. */
@@ -10,11 +9,17 @@ public data class CliResult(
 )
 
 /**
- * Ma3d command line: new / check / cook.
+ * Ma3d Toolchain entry point: the command line Ma3d Studio drives and
+ * that ships standalone for terminals and CI (ADR-0009).
  *
- * A project is a directory with `ma3d.project` (name=...), `scripts/` and
- * `assets/`. Cooking writes `cooked/manifest.txt` with a content hash per
- * asset in sorted order, so two cooks of the same tree are byte-identical.
+ * Commands: new / check / build / cook / run / doctor / version /
+ * clean / info / help, plus `rot` for the Rotlang language tools
+ * (fmt/test/docs/examples/repl also work at the top level, and
+ * `run file.rot` / `check file.rot` target a single script).
+ *
+ * `--json` anywhere in the arguments switches to machine-readable
+ * output: exactly one JSON object on one line. Exit codes are the
+ * stable contract in [ExitCodes]: 0 ok, 1 problem, 2 usage error.
  */
 public object Ma3dCli {
     public fun run(
@@ -22,150 +27,216 @@ public object Ma3dCli {
         workingDir: File,
         stdin: List<String> = emptyList(),
     ): CliResult {
-        if (args.isEmpty()) return CliResult(2, listOf(usage()))
-        return when (args[0]) {
-            "new" -> newProject(args.drop(1), workingDir)
-            "check" -> checkProject(args.drop(1), workingDir)
-            "cook" -> cookProject(args.drop(1), workingDir)
-            "rot" -> RotlangCommands.run(args.drop(1), workingDir, stdin)
-            "run", "fmt", "test", "docs", "examples", "repl" ->
-                RotlangCommands.run(args, workingDir, stdin)
-            "help", "--help" -> CliResult(0, listOf(usage()) + RotlangCommands.usage())
-            else -> CliResult(2, listOf("unknown command: ${args[0]}", usage()))
+        val json = "--json" in args
+        val rest = args.filter { it != "--json" }
+        if (rest.isEmpty()) {
+            return if (json) {
+                CliResult(ExitCodes.USAGE, listOf(Help.overviewJson().render()))
+            } else {
+                CliResult(ExitCodes.USAGE, Help.overview())
+            }
         }
+        val command = rest[0]
+        val commandArgs = rest.drop(1)
+        // `ma3d <command> --help` for toolchain commands; rot keeps its
+        // own help handling.
+        if (command in Help.commandNames() &&
+            command != "rot" &&
+            commandArgs.any { it == "--help" || it == "-h" }
+        ) {
+            return CliResult(ExitCodes.OK, Help.forCommand(command) ?: Help.overview())
+        }
+        val result = dispatch(command, commandArgs, rest, workingDir, stdin, json)
+        return finish(command, commandArgs, workingDir, json, result)
     }
 
-    public fun usage(): String = "usage: ma3d <new|check|cook|rot> [project-dir]"
-
-    private fun newProject(
-        args: List<String>,
+    private fun dispatch(
+        command: String,
+        commandArgs: List<String>,
+        rest: List<String>,
         workingDir: File,
-    ): CliResult {
-        val name = args.firstOrNull() ?: return CliResult(2, listOf("new needs a project name"))
-        require(name.matches(Regex("[A-Za-z0-9_-]+"))) { "invalid project name" }
-        val dir = File(workingDir, name)
-        if (dir.exists()) return CliResult(1, listOf("already exists: ${dir.path}"))
-        File(dir, "scripts").mkdirs()
-        File(dir, "assets").mkdirs()
-        File(dir, "ma3d.project").writeText("name=$name\nversion=1\n")
-        File(dir, "scripts/main.rot").writeText(
-            "// $name entry script\n" +
-                "let speed = 4.0\n" +
-                "fn update(dt: Float) -> Float { return speed * dt }\n" +
-                "fn main() { print(\"hello from $name\") }\n",
-        )
-        File(dir, "rot.toml").writeText(
-            "[package]\nname = \"$name\"\nversion = \"0.1.0\"\nentry = \"scripts/main.rot\"\n",
-        )
-        File(dir, "tests").mkdirs()
-        File(dir, "tests/main_test.rot").writeText(
-            "fn testSpeed() { assertTrue(4.0 > 0.0) }\n",
-        )
-        File(dir, "README.md").writeText("# $name\n\nA Ma3d project. Cook with: ma3d cook .\n")
-        return CliResult(0, listOf("created project $name at ${dir.path}"))
-    }
-
-    private fun projectDir(
-        args: List<String>,
-        workingDir: File,
-    ): File = if (args.isEmpty()) workingDir else File(workingDir, args[0])
-
-    private fun checkProject(
-        args: List<String>,
-        workingDir: File,
-    ): CliResult {
-        val dir = projectDir(args, workingDir)
-        val problems = mutableListOf<String>()
-        val descriptor = File(dir, "ma3d.project")
-        if (!descriptor.isFile) {
-            problems.add("missing ma3d.project")
-        } else {
-            val text = descriptor.readText()
-            if (!text.lines().any { it.startsWith("name=") }) problems.add("ma3d.project has no name")
-            if (!text.lines().any { it.startsWith("version=") }) problems.add("ma3d.project has no version")
-        }
-        if (!File(dir, "scripts").isDirectory) problems.add("missing scripts/")
-        if (!File(dir, "assets").isDirectory) problems.add("missing assets/")
-        val scriptsDir = File(dir, "scripts")
-        if (scriptsDir.isDirectory) {
-            val registry = dev.ma3d.rotlang.HostRegistry()
-            dev.ma3d.rotlang.stdlib.RotlangStdlib
-                .registerAll(registry)
-            scriptsDir
-                .walkTopDown()
-                .filter { it.isFile && it.extension == "rot" }
-                .sortedBy { it.path }
-                .forEach { script ->
-                    val result =
-                        dev.ma3d.rotlang.vm.Rotlang.compile(
-                            script.readText(),
-                            registry,
-                            dev.ma3d.rotlang.vm.CompileOptions(
-                                moduleSource =
-                                    dev.ma3d.rotlang.vm.FileModuleSource(
-                                        scriptsDir.toPath(),
-                                    ),
-                            ),
-                        )
-                    if (result is dev.ma3d.rotlang.vm.CompileResult.Failed) {
-                        result.errors.forEach { error ->
-                            problems.add("${script.name}: $error")
-                        }
-                    }
+        stdin: List<String>,
+        json: Boolean,
+    ): CliResult =
+        when (command) {
+            "new" -> ProjectCommands.newProject(commandArgs, workingDir, json)
+            "check" ->
+                if (isScriptArgument(commandArgs, workingDir)) {
+                    RotlangCommands.run(listOf("check") + commandArgs, workingDir, stdin)
+                } else {
+                    ProjectCommands.checkProject(commandArgs, workingDir, json)
                 }
+            "build" -> ProjectCommands.buildProject(commandArgs, workingDir, json)
+            "cook" -> ProjectCommands.cookProject(commandArgs, workingDir, json)
+            "run" ->
+                if (isScriptArgument(commandArgs, workingDir)) {
+                    RotlangCommands.run(listOf("run") + commandArgs, workingDir, stdin)
+                } else {
+                    ProjectCommands.runProject(commandArgs, workingDir, json)
+                }
+            "doctor" -> doctor(commandArgs, workingDir, json)
+            "version", "--version", "-V" -> version(json)
+            "clean" -> ProjectCommands.cleanProject(commandArgs, workingDir, json)
+            "lock" -> ProjectCommands.lockProject(commandArgs, workingDir, json)
+            "migrate" -> ProjectCommands.migrateProject(commandArgs, workingDir, json)
+            "info" -> ProjectCommands.infoProject(commandArgs, workingDir, json)
+            "rot" -> RotlangCommands.run(commandArgs, workingDir, stdin)
+            "fmt", "test", "docs", "examples", "repl", "disasm", "transpile" ->
+                RotlangCommands.run(rest, workingDir, stdin)
+            "help", "--help", "-h" -> help(commandArgs, json)
+            else -> unknown(command, json)
         }
-        return if (problems.isEmpty()) {
-            CliResult(0, listOf("project ok: ${dir.path}"))
+
+    private fun finish(
+        command: String,
+        commandArgs: List<String>,
+        workingDir: File,
+        json: Boolean,
+        result: CliResult,
+    ): CliResult {
+        // Rotlang subcommands print human lines; wrap them so --json is
+        // honored uniformly across the whole toolchain surface. The
+        // project form of run/check already emits structured JSON.
+        val wrapJson =
+            json &&
+                (
+                    command in ROT_COMMANDS ||
+                        ((command == "run" || command == "check") && isScriptArgument(commandArgs, workingDir))
+                )
+        return if (wrapJson) {
+            CliResult(
+                result.exitCode,
+                listOf(
+                    jsonObj(
+                        "command" to JsonValue.Str(command),
+                        "ok" to JsonValue.Bool(result.exitCode == ExitCodes.OK),
+                        "exitCode" to JsonValue.Num(result.exitCode.toLong()),
+                        "lines" to jsonStrings(result.lines),
+                    ).render(),
+                ),
+            )
         } else {
-            CliResult(1, problems.map { "problem: $it" })
+            result
         }
     }
 
-    private fun cookProject(
+    public fun usage(): String = "usage: ma3d <new|check|build|cook|run|doctor|version|rot> [args]"
+
+    private val ROT_COMMANDS: Set<String> =
+        setOf("rot", "fmt", "test", "docs", "examples", "repl", "disasm", "transpile")
+
+    /**
+     * `run`/`check` target a project by default, but a `.rot` argument
+     * (or an existing script file) targets that single script, matching
+     * `ma3d rot run|check`.
+     */
+    private fun isScriptArgument(
         args: List<String>,
         workingDir: File,
+    ): Boolean {
+        val first = args.firstOrNull { !it.startsWith("-") } ?: return false
+        if (first.endsWith(".rot")) return true
+        val file = ProjectLayout.resolve(workingDir, first)
+        return file.isFile && file.extension == "rot"
+    }
+
+    private fun doctor(
+        args: List<String>,
+        workingDir: File,
+        json: Boolean,
     ): CliResult {
-        val dir = projectDir(args, workingDir)
-        val check = checkProject(args, workingDir)
-        if (check.exitCode != 0) return check
-        val assetsDir = File(dir, "assets")
-        val files =
-            assetsDir
-                .walkTopDown()
-                .filter { it.isFile }
-                .sortedBy { it.relativeTo(assetsDir).path }
-                .toList()
-        val cookedDir = File(dir, "cooked")
-        cookedDir.mkdirs()
+        val options = Options.parse(args, emptyList())
+        if (!options.isValid) {
+            return if (json) {
+                CliResult(
+                    ExitCodes.USAGE,
+                    listOf(
+                        jsonObj(
+                            "command" to JsonValue.Str("doctor"),
+                            "ok" to JsonValue.Bool(false),
+                            "errors" to jsonStrings(options.errors),
+                        ).render(),
+                    ),
+                )
+            } else {
+                CliResult(ExitCodes.USAGE, options.errors + "run `ma3d help doctor` for usage")
+            }
+        }
+        val dir = ProjectCommands.resolveProjectDir(options.positional.firstOrNull(), workingDir)
+        return Doctor.run(dir, json)
+    }
+
+    private fun version(json: Boolean): CliResult =
+        if (json) {
+            CliResult(
+                ExitCodes.OK,
+                listOf(
+                    jsonObj(
+                        "command" to JsonValue.Str("version"),
+                        "ok" to JsonValue.Bool(true),
+                        "toolchain" to Toolchain.versionJson(),
+                    ).render(),
+                ),
+            )
+        } else {
+            CliResult(ExitCodes.OK, Toolchain.versionLines())
+        }
+
+    private fun help(
+        args: List<String>,
+        json: Boolean,
+    ): CliResult {
+        val topic = args.firstOrNull()
+        if (topic == null) {
+            return if (json) {
+                CliResult(ExitCodes.OK, listOf(Help.overviewJson().render()))
+            } else {
+                CliResult(ExitCodes.OK, Help.overview() + RotlangCommands.usage())
+            }
+        }
         val lines =
-            files.map { file ->
-                val relative = file.relativeTo(assetsDir).path
-                val hash = ContentHash.of(file.readBytes())
-                "$relative ${hash.hex} ${hash.byteLength}"
-            }
-        val scriptsDir = File(dir, "scripts")
-        val scripts =
-            scriptsDir
-                .walkTopDown()
-                .filter { it.isFile && it.extension == "rot" }
-                .sortedBy { it.relativeTo(scriptsDir).path }
-                .toList()
-        val scriptLines =
-            scripts.map { script ->
-                val relative = script.relativeTo(scriptsDir).path
-                val hash = ContentHash.of(script.readBytes())
-                "script $relative ${hash.hex} ${hash.byteLength}"
-            }
-        File(cookedDir, "manifest.txt").writeText(
-            (
-                listOf("ma3d-cook v1", "assets=${files.size}", "scripts=${scripts.size}") +
-                    lines + scriptLines
-            ).joinToString("\n") + "\n",
-        )
-        return CliResult(
-            0,
-            listOf("cooked ${files.size} assets and ${scripts.size} scripts into ${cookedDir.path}"),
-        )
+            Help.forCommand(topic)
+                ?: return unknown(topic, json)
+        return if (json) {
+            CliResult(
+                ExitCodes.OK,
+                listOf(
+                    jsonObj(
+                        "command" to JsonValue.Str("help"),
+                        "ok" to JsonValue.Bool(true),
+                        "topic" to JsonValue.Str(topic),
+                        "lines" to jsonStrings(lines),
+                    ).render(),
+                ),
+            )
+        } else {
+            CliResult(ExitCodes.OK, lines)
+        }
+    }
+
+    private fun unknown(
+        command: String,
+        json: Boolean,
+    ): CliResult {
+        val suggestion = Help.suggest(command)
+        if (json) {
+            return CliResult(
+                ExitCodes.USAGE,
+                listOf(
+                    jsonObj(
+                        "command" to JsonValue.Str(command),
+                        "ok" to JsonValue.Bool(false),
+                        "errors" to jsonStrings(listOf("unknown command: $command")),
+                        "suggestion" to (suggestion?.let { JsonValue.Str(it) } ?: JsonValue.Null),
+                    ).render(),
+                ),
+            )
+        }
+        val lines = mutableListOf("unknown command: $command")
+        if (suggestion != null) lines += "did you mean `ma3d $suggestion`?"
+        lines += usage()
+        lines += "run `ma3d help` for all commands"
+        return CliResult(ExitCodes.USAGE, lines)
     }
 }
 
