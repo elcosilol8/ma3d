@@ -17,7 +17,8 @@
 //     (high contrast, text scale, reduced motion);
 //   - hot-reloadable `val` theme tuning with `var` menu state preserved.
 //
-// Screens: 0 title, 1 HUD, 2 pause, 3 settings, 4 inventory, 5 quests.
+// Screens: 0 title, 1 HUD, 2 pause, 3 settings, 4 inventory, 5 quests,
+// 6 shop, 7 achievements, 8 dialogue (wave 7).
 
 val viewWidth = 1280.0
 val viewHeight = 720.0
@@ -161,7 +162,8 @@ fun drawTitle() {
         emitEvent("settings", 0)
     }
     centeredLabel(640.0, 580.0,
-        tr("Arrows + ENTER · L language", "Flechas + ENTER · L idioma"),
+        tr("Arrows + ENTER · L language · B shop · A achievements · D talk · P profile",
+            "Flechas + ENTER · L idioma · B tienda · A logros · D hablar"),
         16.0, Theme.muted)
 }
 
@@ -317,6 +319,10 @@ fun updateMenus() {
                 announce(tr("Language: English", "Idioma: Espanol"))
                 emitEvent("language", language)
             }
+            if (keyPressed("b")) { emitEvent("shop", 0) }
+            if (keyPressed("a")) { emitEvent("achievements", 0) }
+            if (keyPressed("d")) { emitEvent("dialogue", 0) }
+            if (keyPressed("p")) { cycleProfile() }
         }
         1 -> {
             if (keyPressed("escape") || keyPressed("p")) {
@@ -325,6 +331,8 @@ fun updateMenus() {
             }
             if (keyPressed("i")) { emitEvent("inventory", 0) }
             if (keyPressed("j")) { emitEvent("quests", 0) }
+            if (keyPressed("b")) { emitEvent("shop", 0) }
+            if (keyPressed("a")) { emitEvent("achievements", 0) }
         }
         2 -> {
             if (keyPressed("down") || keyPressed("s")) { moveFocus(1, 3) }
@@ -358,8 +366,15 @@ fun updateMenus() {
                 emitEvent("back", 0)
             }
         }
-        else -> {
+        5 -> {
             if (keyPressed("escape") || keyPressed("j")) {
+                emitEvent("back", 0)
+            }
+        }
+        6 -> updateShop()
+        8 -> updateDialogue()
+        else -> {
+            if (keyPressed("escape") || keyPressed("a")) {
                 emitEvent("back", 0)
             }
         }
@@ -419,6 +434,318 @@ fun updateSettings() {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Wave 7 screens: shop (6), achievements (7), dialogue (8).
+//
+// Same widget DSL, same focus model. The shop spends the gold the
+// shell feeds in and emits `buy` so the shell's economy stays the
+// source of truth; achievements render the unlocked count the shell
+// feeds through `achievementsUnlocked`; dialogue is a choice list
+// whose pick is emitted as `dialogue-choice` for the quest system.
+// ---------------------------------------------------------------------------
+
+var shopCursor = 0
+var achievementsUnlocked = 0
+var dialogueCursor = 0
+var dialogueSpeaker = "Elder Maren"
+var dialogueLine = "The shrine bell rang twice last night. Will you go?"
+var purchasesMade = 0
+
+fun shopItemName(index: Int): String = when (index) {
+    0 -> tr("Ember potion", "Pocion de brasa")
+    1 -> tr("Mana draught", "Brebaje de mana")
+    2 -> tr("Warded armor (tier 2)", "Armadura protegida (nivel 2)")
+    3 -> tr("Ember sword (tier 3)", "Espada de brasa (nivel 3)")
+    4 -> tr("Shard magnet charm", "Amuleto iman de fragmentos")
+    else -> tr("Wayfarer boots", "Botas de caminante")
+}
+
+fun shopItemPrice(index: Int): Int = when (index) {
+    0 -> 25
+    1 -> 20
+    2 -> 180
+    3 -> 240
+    4 -> 90
+    else -> 70
+}
+
+fun shopItemBlurb(index: Int): String = when (index) {
+    0 -> tr("Restores 40 health.", "Restaura 40 de salud.")
+    1 -> tr("Restores 30 mana.", "Restaura 30 de mana.")
+    2 -> tr("Less damage from husks.", "Menos dano de los cascarones.")
+    3 -> tr("Burns brighter, cuts deeper.", "Arde mas, corta mas.")
+    4 -> tr("Shards drift toward you.", "Los fragmentos vienen a ti.")
+    else -> tr("Faster on the ash roads.", "Mas rapido en los caminos de ceniza.")
+}
+
+fun canAfford(index: Int): Bool = gold >= shopItemPrice(index)
+
+fun buyShopItem(index: Int): Bool {
+    if (!canAfford(index)) {
+        toast(tr("Not enough gold", "Oro insuficiente"))
+        announce(shopItemName(index) + tr(" costs ", " cuesta ") +
+            toString(shopItemPrice(index)) + tr(" gold.", " de oro."))
+        playSound("denied", 0.65, 0.85)
+        emitEvent("buy-denied", index)
+        return false
+    }
+    gold -= shopItemPrice(index)
+    purchasesMade += 1
+    if (index == 0) { potions += 1 }
+    toast(tr("Bought: ", "Comprado: ") + shopItemName(index))
+    announce(tr("Bought ", "Comprado ") + shopItemName(index))
+    playSound("coin", 0.85, 1.15)
+    emitEvent("buy", index)
+    return true
+}
+
+fun drawShop() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Theme.dim, 18)
+    panel(290.0, 70.0, 700.0, 580.0)
+    centeredLabel(640.0, 150.0, tr("SHOP", "TIENDA"), 34.0, Theme.accent)
+    label(360.0, 196.0,
+        tr("Gold ", "Oro ") + toString(gold) +
+            tr("   Potions ", "   Pociones ") + toString(potions),
+        19.0, textColor())
+    for (index in 0 until 6) {
+        val y = 258.0 + index * 58.0
+        if (index == shopCursor) {
+            drawRect(350.0, y - 32.0, 580.0, 48.0, "#33ffd24d", 21)
+        }
+        val marker = if (index == shopCursor) { "> " } else { "  " }
+        val nameColor = if (canAfford(index)) { textColor() } else { Theme.muted }
+        label(370.0, y, marker + shopItemName(index), 20.0,
+            if (index == shopCursor) { Theme.accent } else { nameColor })
+        label(760.0, y, toString(shopItemPrice(index)) +
+            tr(" gold", " de oro"), 19.0,
+            if (canAfford(index)) { Theme.good } else { Theme.danger })
+    }
+    centeredLabel(640.0, 618.0, shopItemBlurb(shopCursor), 17.0, Theme.muted)
+    centeredLabel(640.0, 648.0,
+        tr("ENTER buy · ESC back", "ENTER comprar · ESC volver"),
+        16.0, Theme.muted)
+}
+
+fun achievementName(index: Int): String = when (index) {
+    0 -> tr("First Steps", "Primeros pasos")
+    1 -> tr("Shard Gatherer", "Recolector de fragmentos")
+    2 -> tr("Husk Bane", "Azote de cascarones")
+    3 -> tr("Night Survivor", "Sobreviviente nocturno")
+    4 -> tr("Boss Slayer", "Cazador de jefes")
+    5 -> tr("Master Crafter", "Artesano maestro")
+    6 -> tr("Faction Friend", "Amigo de facciones")
+    7 -> tr("Wing Walker", "Caminante de alas")
+    8 -> tr("Storm Rider", "Jinete de tormenta")
+    9 -> tr("Relic Hunter", "Cazador de reliquias")
+    10 -> tr("Combo Artist", "Artista del combo")
+    else -> tr("Dawn Bringer", "Portador del alba")
+}
+
+fun achievementHint(index: Int): String = when (index) {
+    0 -> tr("Leave the village", "Sal de la aldea")
+    1 -> tr("Gather 50 shards", "Junta 50 fragmentos")
+    2 -> tr("Slay 100 husks", "Mata 100 cascarones")
+    3 -> tr("Survive 3 nights", "Sobrevive 3 noches")
+    4 -> tr("Defeat a boss", "Derrota a un jefe")
+    5 -> tr("Craft 10 items", "Fabrica 10 objetos")
+    6 -> tr("Earn a faction rank", "Gana un rango de faccion")
+    7 -> tr("Clear a dungeon wing", "Limpia un ala del calabozo")
+    8 -> tr("Survive an Ember Storm", "Sobrevive una tormenta de brasas")
+    9 -> tr("Equip a relic gear piece", "Equipa una pieza reliquia")
+    10 -> tr("Reach combo x20", "Alcanza combo x20")
+    else -> tr("Finish the campaign", "Termina la campana")
+}
+
+fun drawAchievements() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Theme.dim, 18)
+    panel(290.0, 70.0, 700.0, 580.0)
+    centeredLabel(640.0, 150.0, tr("ACHIEVEMENTS", "LOGROS"), 34.0,
+        Theme.accent)
+    centeredLabel(640.0, 192.0,
+        toString(achievementsUnlocked) + " / 12", 19.0, Theme.muted)
+    for (index in 0 until 12) {
+        val column = index / 6
+        val row = index % 6
+        val x = 350.0 + column * 330.0
+        val y = 258.0 + row * 62.0
+        val unlocked = index < achievementsUnlocked
+        val mark = if (unlocked) { "[x] " } else { "[ ] " }
+        label(x, y, mark + achievementName(index), 18.0,
+            if (unlocked) { Theme.good } else { Theme.muted })
+        label(x + 28.0, y + 24.0, achievementHint(index), 14.0, Theme.muted)
+    }
+    centeredLabel(640.0, 648.0, tr("ESC — back", "ESC — volver"), 16.0,
+        Theme.muted)
+}
+
+fun dialogueChoice(index: Int): String = when (index) {
+    0 -> tr("I will go at dawn.", "Ire al amanecer.")
+    1 -> tr("What rang the bell?", "Que hizo sonar la campana?")
+    else -> tr("Not yet. The village needs me.", "Todavia no. La aldea me necesita.")
+}
+
+fun drawDialogue() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Theme.dim, 18)
+    panel(240.0, 380.0, 800.0, 280.0)
+    label(290.0, 440.0, dialogueSpeaker, 24.0, Theme.accent)
+    label(290.0, 486.0, dialogueNodeLine(dialogueNode), 19.0, textColor())
+    for (index in 0 until 3) {
+        val y = 540.0 + index * 40.0
+        if (index == dialogueCursor) {
+            drawRect(280.0, y - 28.0, 720.0, 38.0, "#33ffd24d", 21)
+        }
+        val marker = if (index == dialogueCursor) { "> " } else { "  " }
+        label(300.0, y, marker + dialogueNodeChoice(dialogueNode, index), 19.0,
+            if (index == dialogueCursor) { Theme.accent } else { textColor() })
+    }
+}
+
+fun updateShop() {
+    if (keyPressed("down") || keyPressed("s")) {
+        shopCursor = (shopCursor + 1) % 6
+        announce(shopItemName(shopCursor) + ", " +
+            toString(shopItemPrice(shopCursor)) + tr(" gold", " de oro"))
+        playSound("menu-move", 0.5, 1.0)
+    }
+    if (keyPressed("up") || keyPressed("w")) {
+        shopCursor = (shopCursor + 5) % 6
+        announce(shopItemName(shopCursor) + ", " +
+            toString(shopItemPrice(shopCursor)) + tr(" gold", " de oro"))
+        playSound("menu-move", 0.5, 1.05)
+    }
+    if (keyPressed("enter") || keyPressed("space")) {
+        buyShopItem(shopCursor)
+    }
+    if (keyPressed("escape") || keyPressed("b")) {
+        emitEvent("back", 0)
+    }
+}
+
+fun updateDialogue() {
+    if (keyPressed("down") || keyPressed("s")) {
+        dialogueCursor = (dialogueCursor + 1) % 3
+        announce(dialogueNodeChoice(dialogueNode, dialogueCursor))
+        playSound("menu-move", 0.5, 1.0)
+    }
+    if (keyPressed("up") || keyPressed("w")) {
+        dialogueCursor = (dialogueCursor + 2) % 3
+        announce(dialogueNodeChoice(dialogueNode, dialogueCursor))
+        playSound("menu-move", 0.5, 1.05)
+    }
+    if (keyPressed("enter") || keyPressed("space")) {
+        playSound("menu-confirm", 0.7, 1.1)
+        chooseDialogue(dialogueCursor)
+    }
+    if (keyPressed("escape")) {
+        emitEvent("back", 0)
+    }
+}
+
+// Accessibility profiles (wave 7, second half): one key cycles
+// curated bundles instead of five separate toggles. P on the title
+// screen; each profile announces itself and emits the same events
+// the settings screen emits, so the shell cannot tell them apart.
+
+var accessProfile = 0
+
+fun profileName(): String = when (accessProfile) {
+    1 -> tr("High contrast + large text", "Contraste alto + texto grande")
+    2 -> tr("Reduced motion", "Movimiento reducido")
+    3 -> tr("Everything on", "Todo activado")
+    else -> tr("Standard", "Estandar")
+}
+
+fun applyProfile(profile: Int) {
+    accessProfile = profile % 4
+    when (accessProfile) {
+        0 -> {
+            highContrast = 0
+            reducedMotion = 0
+            textScale = 1.0
+        }
+        1 -> {
+            highContrast = 1
+            reducedMotion = 0
+            textScale = 1.5
+        }
+        2 -> {
+            highContrast = 0
+            reducedMotion = 1
+            textScale = 1.25
+        }
+        else -> {
+            highContrast = 1
+            reducedMotion = 1
+            textScale = 1.5
+        }
+    }
+    announce(tr("Profile: ", "Perfil: ") + profileName())
+    toast(profileName())
+    playSound("menu-confirm", 0.7, 1.05)
+    emitEvent("profile", accessProfile)
+    emitEvent("high-contrast", highContrast)
+    emitEvent("reduced-motion", reducedMotion)
+    emitEvent("text-scale", textScale)
+}
+
+fun cycleProfile() {
+    applyProfile(accessProfile + 1)
+}
+
+// Dialogue branching: picking a choice advances to a follow-up node
+// with its own line and choices; the final pick emits the full path
+// (node * 10 + choice) so the quest system sees the whole branch.
+
+var dialogueNode = 0
+var dialoguePath = 0
+
+fun dialogueNodeLine(node: Int): String = when (node) {
+    1 -> tr("Then take the shrine road. The Wardens will bow.",
+        "Entonces toma el camino del santuario. Los Guardianes se inclinaran.")
+    2 -> tr("Something old, wearing the first Warden like a coat.",
+        "Algo viejo, vistiendo al primer Guardian como un abrigo.")
+    3 -> tr("Then mend the lanterns. Dawn needs a village to return to.",
+        "Entonces repara los faroles. El alba necesita un pueblo.")
+    else -> dialogueLine
+}
+
+fun dialogueNodeChoice(node: Int, index: Int): String = when (node) {
+    1 -> when (index) {
+        0 -> tr("I will carry two flames.", "Llevare dos llamas.")
+        1 -> tr("What do the Wardens fear?", "Que temen los Guardianes?")
+        else -> tr("Bless my sword first.", "Bendice mi espada primero.")
+    }
+    2 -> when (index) {
+        0 -> tr("Then I will unmake the coat.", "Entonces deshare el abrigo.")
+        1 -> tr("Can it be reasoned with?", "Se puede razonar con eso?")
+        else -> tr("Tell me of the first Warden.", "Cuentame del primer Guardian.")
+    }
+    3 -> when (index) {
+        0 -> tr("Lanterns first, then the road.", "Faroles primero, luego el camino.")
+        1 -> tr("Who else can go?", "Quien mas puede ir?")
+        else -> tr("I will go at dusk instead.", "Ire al atardecer en su lugar.")
+    }
+    else -> dialogueChoice(index)
+}
+
+fun chooseDialogue(index: Int) {
+    if (dialogueNode == 0) {
+        dialoguePath = index
+        dialogueNode = index + 1
+        dialogueCursor = 0
+        announce(dialogueNodeLine(dialogueNode))
+        emitEvent("dialogue-node", dialogueNode)
+        return
+    }
+    dialoguePath = dialoguePath * 10 + index
+    emitEvent("dialogue-choice", dialoguePath)
+    announce(tr("Choice made.", "Eleccion hecha."))
+    dialogueNode = 0
+    dialoguePath = 0
+    dialogueCursor = 0
+}
+
 // Entry points the Kotlin shell calls.
 fun boot() {
     saveSetVersion(1)
@@ -438,7 +765,10 @@ fun onTick(dt: Float) {
         2 -> drawPause()
         3 -> drawSettings()
         4 -> drawInventory()
-        else -> drawQuests()
+        5 -> drawQuests()
+        6 -> drawShop()
+        7 -> drawAchievements()
+        else -> drawDialogue()
     }
     drawToast()
 }
@@ -449,5 +779,8 @@ fun summary(): String {
         " score=" + toString(score) +
         " language=" + toString(language) +
         " contrast=" + toString(highContrast) +
-        " textScale=" + toString(int(textScale * 100.0))
+        " textScale=" + toString(int(textScale * 100.0)) +
+        " purchases=" + toString(purchasesMade) +
+        " achievements=" + toString(achievementsUnlocked) +
+        " profile=" + toString(accessProfile)
 }

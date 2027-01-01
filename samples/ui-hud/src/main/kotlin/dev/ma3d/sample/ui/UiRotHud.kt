@@ -26,6 +26,7 @@ public data class UiHudState(
     public val questProgress: Int = 4,
     public val questTarget: Int = 6,
     public val combo: Int = 0,
+    public val achievementsUnlocked: Int = 0,
 )
 
 /**
@@ -78,6 +79,9 @@ public class UiRotHud(
         SETTINGS,
         INVENTORY,
         QUESTS,
+        SHOP,
+        ACHIEVEMENTS,
+        DIALOGUE,
     }
 
     /** Writes shell state into script globals. Call before [tick]. */
@@ -97,6 +101,7 @@ public class UiRotHud(
         setInt("questProgress", state.questProgress.toLong())
         setInt("questTarget", state.questTarget.toLong())
         setInt("combo", state.combo.toLong())
+        setInt("achievementsUnlocked", state.achievementsUnlocked.toLong())
     }
 
     /** Advances the UI one tick with [keys] held; returns emitted events. */
@@ -124,6 +129,14 @@ public class UiRotHud(
     public fun textScale(): Double = (module.global("textScale") as? RotValue.FloatValue)?.value ?: 1.0
 
     public fun potions(): Long = longGlobal("potions")
+
+    public fun gold(): Long = longGlobal("gold")
+
+    public fun purchasesMade(): Long = longGlobal("purchasesMade")
+
+    public fun shopCursor(): Long = longGlobal("shopCursor")
+
+    public fun dialogueCursor(): Long = longGlobal("dialogueCursor")
 
     /** Last screen-reader announcement the script made. */
     public fun announcement(): String = (module.global("announcement") as? RotValue.StringValue)?.value ?: ""
@@ -211,7 +224,8 @@ public data class UiRotHudReport(
 )
 
 /**
- * Drives the Rotlang HUD through title -> settings -> inventory -> HUD
+ * Drives the Rotlang HUD through title -> settings -> inventory ->
+ * shop -> achievements -> dialogue -> HUD
  * with scripted keys, the same flow the tests assert on. Deterministic.
  */
 public fun runUiRotHudDemo(): UiRotHudReport {
@@ -242,6 +256,24 @@ public fun runUiRotHudDemo(): UiRotHudReport {
     hud.feedState(UiRotHud.Screen.INVENTORY)
     press(emptySet())
     visited += "inventory"
+    press(setOf("enter"))
+    hud.feedState(
+        UiRotHud.Screen.SHOP,
+        UiHudState(gold = 200, potions = 2),
+    )
+    press(emptySet())
+    visited += "shop"
+    press(setOf("enter"))
+    hud.feedState(
+        UiRotHud.Screen.ACHIEVEMENTS,
+        UiHudState(achievementsUnlocked = 3),
+    )
+    press(emptySet())
+    visited += "achievements"
+    hud.feedState(UiRotHud.Screen.DIALOGUE)
+    press(emptySet())
+    visited += "dialogue"
+    press(setOf("down"))
     press(setOf("enter"))
     hud.feedState(UiRotHud.Screen.HUD, UiHudState(score = 250, combo = 5))
     press(emptySet())

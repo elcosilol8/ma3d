@@ -47,7 +47,7 @@ var bridgeActive = 0
 var totalStars = 0
 var starsAvailable = 54
 var unlockedLevels = 1
-var levelCount = 20
+var levelCount = 32
 var completed = 0
 var beatPar = 0
 var masterVolume = 0.8
@@ -57,7 +57,7 @@ var reducedShake = 0
 var showGhost = 1
 var language = 0
 var achievementsUnlocked = 0
-var achievementsTotal = 18
+var achievementsTotal = 24
 var dailyLevelIndex = 0
 var dailyModifier = 0
 var dailyStreak = 0
@@ -65,7 +65,7 @@ var dailyBestStreak = 0
 var medalGold = 0
 var medalSilver = 0
 var medalBronze = 0
-var worldCount = 5
+var worldCount = 8
 var selectedWorld = 1
 
 // Script-owned menu state.
@@ -126,8 +126,8 @@ fun drawTitle() {
     panel(320.0, 130.0, 640.0, 460.0)
     centeredText(640.0, 230.0, "PUZZLE PLATFORMS", 46.0, Palette.accent)
     centeredText(640.0, 272.0,
-        tr("The 2D flagship — twenty levels, five worlds",
-            "El insignia 2D — veinte niveles, cinco mundos"),
+        tr("The 2D flagship — thirty-two levels, eight worlds",
+            "El insignia 2D — treinta y dos niveles, ocho mundos"),
         19.0, Palette.muted)
     drawRect(360.0, 300.0, 560.0, 2.0, Palette.muted, 21)
     val summary = "Stars " + toString(totalStars) + "/" + toString(starsAvailable) +
@@ -229,7 +229,19 @@ fun levelDisplayName(index: Int): String = when (index) {
     16 -> "Cloud Steps"
     17 -> "Sky Bridge"
     18 -> "Star Vault"
-    else -> "Dawn Above"
+    19 -> "Dawn Above"
+    20 -> "Ashen Descent"
+    21 -> "Warden's Stair"
+    22 -> "Shard Vault"
+    23 -> "Dawn Below"
+    24 -> "Caravan Road"
+    25 -> "Tower Shadow"
+    26 -> "Vault of Cores"
+    27 -> "Last Lantern"
+    28 -> "First Light"
+    29 -> "Two Flames"
+    30 -> "Relic Stair"
+    else -> "Dawn Eternal"
 }
 
 fun worldDisplayName(world: Int): String = when (world) {
@@ -237,7 +249,10 @@ fun worldDisplayName(world: Int): String = when (world) {
     2 -> tr("Cavern", "Caverna")
     3 -> tr("Ember Deep", "Profundidad de brasas")
     4 -> tr("Frostveil", "Velo de escarcha")
-    else -> tr("Skyfall", "Caida del cielo")
+    5 -> tr("Skyfall", "Caida del cielo")
+    6 -> tr("Emberfall Depths", "Profundidades de Emberfall")
+    7 -> tr("Shardhold Road", "Camino de Shardhold")
+    else -> tr("Dawn Eternal", "Alba eterna")
 }
 
 fun worldAccent(world: Int): String = when (world) {
@@ -245,7 +260,10 @@ fun worldAccent(world: Int): String = when (world) {
     2 -> "#9d7bff"
     3 -> "#ff7a33"
     4 -> "#aee9ff"
-    else -> "#ffb37a"
+    5 -> "#ffb37a"
+    6 -> "#ff7a33"
+    7 -> "#ffd24d"
+    else -> "#fff3c4"
 }
 
 fun dailyModifierName(modifier: Int): String = when (modifier) {
@@ -262,12 +280,12 @@ fun drawLevelSelect() {
     centeredText(640.0, 108.0, tr("LEVEL SELECT", "ELEGIR NIVEL"), 34.0,
         Palette.accent)
     drawRect(190.0, 128.0, 900.0, 2.0, Palette.muted, 21)
-    // Twenty levels, two columns of ten; worlds tint their rows.
+    // Thirty-two levels, two columns of sixteen; worlds tint rows.
     for (index in 0 until levelCount) {
-        val col = int(index / 10)
-        val row = index % 10
+        val col = int(index / 16)
+        val row = index % 16
         val x = 230.0 + col * 470.0
-        val y = 176.0 + row * 44.0
+        val y = 162.0 + row * 29.0
         val unlocked = index < unlockedLevels
         val marker = if (index == selected) { ">" } else { " " }
         val state = if (unlocked) { "" } else { "  [LOCKED]" }
@@ -294,19 +312,19 @@ fun drawWorldMap() {
     panel(140.0, 60.0, 1000.0, 600.0)
     centeredText(640.0, 130.0, tr("WORLD MAP", "MAPA DE MUNDOS"), 36.0,
         Palette.accent)
-    // A winding path of five world nodes; cleared worlds glow, the
+    // A winding path of eight world nodes; cleared worlds glow, the
     // current frontier pulses, locked worlds stay dim.
     for (world in 0 until worldCount) {
         val w = world + 1
-        val x = 250.0 + world * 195.0
+        val x = 200.0 + world * 126.0
         val y = if (world % 2 == 0) { 330.0 } else { 250.0 }
         val firstLevel = world * 4
         val unlocked = firstLevel < unlockedLevels
         val cleared = unlockedLevels > firstLevel + 4
         val radius = if (w == selectedWorld) {
-            52.0 + sin(pulse * 4.0) * 4.0
+            44.0 + sin(pulse * 4.0) * 4.0
         } else {
-            46.0
+            38.0
         }
         val fill = if (unlocked) { worldAccent(w) } else { "#3a2f57" }
         drawCircle(x, y, radius, fill, 21)
@@ -323,7 +341,7 @@ fun drawWorldMap() {
         centeredText(x, y + 120.0, state, 15.0, Palette.muted)
         if (world < worldCount - 1) {
             val nextY = if ((world + 1) % 2 == 0) { 330.0 } else { 250.0 }
-            drawRect(x + 52.0, (y + nextY) / 2.0 - 3.0, 92.0, 6.0,
+            drawRect(x + 44.0, (y + nextY) / 2.0 - 3.0, 52.0, 6.0,
                 Palette.muted, 20)
         }
     }
@@ -357,7 +375,13 @@ fun achievementLine(index: Int): String = when (index) {
     14 -> tr("Star Hoard — hold 30 stars", "Tesoro — 30 estrellas")
     15 -> tr("Constellation — hold 45 stars", "Constelacion — 45 estrellas")
     16 -> tr("Ghostless — ten flawless", "Sin fantasmas — diez perfectos")
-    else -> tr("Paragon — twelve pars", "Paragon — doce pares")
+    17 -> tr("Paragon — twelve pars", "Paragon — doce pares")
+    18 -> tr("Depthwalker — unlock world 6", "Caminante profundo — mundo 6")
+    19 -> tr("Roadkeeper — unlock world 7", "Guardacamino — mundo 7")
+    20 -> tr("Dawn Eternal — complete all 32", "Alba eterna — completa los 32")
+    21 -> tr("Star Banker — hold 60 stars", "Banquero estelar — 60 estrellas")
+    22 -> tr("Relic Bearer — take a relic", "Portador de reliquias — toma una")
+    else -> tr("Curse Walker — clear a cursed room", "Caminante maldito — sala maldita")
 }
 
 fun drawAchievements() {
@@ -377,10 +401,10 @@ fun drawAchievements() {
             0.0
         }, Palette.good)
     for (index in 0 until achievementsTotal) {
-        val col = int(index / 9)
-        val row = index % 9
+        val col = int(index / 12)
+        val row = index % 12
         val x = 250.0 + col * 440.0
-        val y = 232.0 + row * 44.0
+        val y = 222.0 + row * 34.0
         drawText(x, y, achievementLine(index), 17.0, Palette.text, 22)
     }
     centeredText(640.0, 640.0, tr("ESC — back", "ESC — volver"), 17.0,

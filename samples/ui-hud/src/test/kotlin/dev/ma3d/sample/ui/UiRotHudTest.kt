@@ -105,7 +105,15 @@ public class UiRotHudTest {
     public fun demoWalkVisitsScreens() {
         val report = runUiRotHudDemo()
         assertEquals(
-            listOf("title", "settings", "inventory", "hud"),
+            listOf(
+                "title",
+                "settings",
+                "inventory",
+                "shop",
+                "achievements",
+                "dialogue",
+                "hud",
+            ),
             report.screensVisited,
         )
         assertTrue(report.drawCommandCount > 0)
