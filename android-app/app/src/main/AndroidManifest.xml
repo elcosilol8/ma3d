@@ -20,6 +20,8 @@
 
     <application
         android:label="Ma3d"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:appCategory="game"
         android:isGame="true"
         android:resizeableActivity="true"
