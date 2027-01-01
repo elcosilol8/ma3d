@@ -65,12 +65,27 @@ public object VulkanClipCorrection {
     ): Mat4 = matrix() * camera.viewProjection(aspect)
 }
 
+/** Cascade plan for one frame, packed into the scene uniform block. */
+public class ShadowFrameData(
+    public val plans: List<CascadeRenderPlan>,
+    public val splits: FloatArray,
+    public val enabled: Boolean,
+) {
+    public fun describe(): String = "shadows enabled=$enabled cascades=${plans.size} splits=${splits.toList()}"
+}
+
 /** CPU packing for the shader blocks; offsets come from [VulkanShaderLayout]. */
 public object VulkanUniformPacking {
+    /** Depth bias for PCF comparison, in [0,1] depth units. */
+    public const val SHADOW_BIAS: Float = 0.0015f
+
     public fun packScene(
         scene: PbrScene,
         aspect: Float,
         encodeSrgbInShader: Boolean,
+        viewportWidth: Int = 0,
+        viewportHeight: Int = 0,
+        shadows: ShadowFrameData? = null,
     ): ByteArray {
         val writer = Std140Writer(VulkanShaderLayout.UNIFORM_BLOCK_BYTES)
         writer.putMat4(
@@ -119,14 +134,52 @@ public object VulkanUniformPacking {
         writer.putVec4(
             VulkanShaderLayout.OFFSET_MISC,
             scene.lights.size.toFloat(),
-            0f,
+            if (shadows?.enabled == true) 1f else 0f,
             if (encodeSrgbInShader) 1f else 0f,
             0f,
         )
+        writer.putMat4(VulkanShaderLayout.OFFSET_VIEW_MATRIX, scene.camera.viewMatrix())
+        val clusterVec4s = ClusteredPbr.uniformVec4s(scene, viewportWidth, viewportHeight)
+        val clusterOffsets =
+            listOf(
+                VulkanShaderLayout.OFFSET_CLUSTER_GRID,
+                VulkanShaderLayout.OFFSET_CLUSTER_DEPTH,
+                VulkanShaderLayout.OFFSET_VIEWPORT,
+            )
+        for ((offset, vec4) in clusterOffsets.zip(clusterVec4s)) {
+            writer.putVec4(offset, vec4[0], vec4[1], vec4[2], vec4[3])
+        }
+        if (shadows != null) {
+            shadows.plans.forEachIndexed { index, plan ->
+                if (index < VulkanShaderLayout.SHADOW_CASCADES) {
+                    writer.putMat4(
+                        VulkanShaderLayout.OFFSET_SHADOW_MATRICES + index * 64,
+                        plan.cascade.viewProjection,
+                    )
+                }
+            }
+            writer.putVec4(
+                VulkanShaderLayout.OFFSET_SHADOW_SPLITS,
+                shadows.splits.getOrElse(0) { scene.camera.far },
+                shadows.splits.getOrElse(1) { scene.camera.far },
+                shadows.splits.getOrElse(2) { scene.camera.far },
+                shadows.splits.getOrElse(3) { scene.camera.far },
+            )
+            writer.putVec4(
+                VulkanShaderLayout.OFFSET_SHADOW_PARAMS,
+                VulkanShaderLayout.SHADOW_CASCADES.toFloat(),
+                VulkanShaderLayout.SHADOW_ATLAS_SIZE.toFloat(),
+                SHADOW_BIAS,
+                1f / VulkanShaderLayout.SHADOW_ATLAS_SIZE,
+            )
+        }
         return writer.bytes()
     }
 
-    public fun packPushConstants(instance: PbrInstance): ByteArray {
+    public fun packPushConstants(
+        instance: PbrInstance,
+        instanceId: Int = 0,
+    ): ByteArray {
         val writer = Std140Writer(VulkanShaderLayout.PUSH_CONSTANT_BYTES)
         writer.putMat4(VulkanShaderLayout.PUSH_OFFSET_MODEL, instance.modelMatrix)
         val material = instance.material
@@ -142,7 +195,9 @@ public object VulkanUniformPacking {
             material.metallic,
             material.roughness,
             if (instance.albedoMap != null) 1f else 0f,
-            0f,
+            // material.w carries the 1-based instance id for ID picking;
+            // the PBR fragment ignores it.
+            instanceId.toFloat(),
         )
         writer.putVec4(
             VulkanShaderLayout.PUSH_OFFSET_EMISSIVE,
@@ -176,13 +231,37 @@ public class VulkanSceneResources private constructor(
     private val sampler: VulkanSampler,
     private val descriptorPool: VulkanDescriptorPool,
     private val uniformBuffers: List<VulkanBuffer>,
+    private val clusterLightBuffers: List<VulkanBuffer>,
+    private val clusterIndexBuffers: List<VulkanBuffer>,
     private val descriptorSets: List<List<Long>>,
     private val instances: List<InstanceBuffers>,
+    public val shadowAtlas: VulkanImage,
+    private val shadowSampler: VulkanSampler,
+    private val shadowVertexShader: VulkanShaderModule,
+    private val depthOnlyShader: VulkanShaderModule,
 ) : AutoCloseable {
+    private var shadowPipelineDynamic: VulkanGraphicsPipeline? = null
+    private var shadowPipelineRenderPass: VulkanGraphicsPipeline? = null
+    private var shadowRenderPass: VulkanRenderPass? = null
+    private var shadowFramebuffer: VulkanFramebuffer? = null
     private var closed: Boolean = false
 
     public val instanceCount: Int
         get() = instances.size
+
+    /** Cluster SSBO handles for [frameSlot], for frame-graph bindings. */
+    public fun clusterBufferHandles(frameSlot: Int): Pair<Long, Long> {
+        require(frameSlot in clusterLightBuffers.indices) { "frameSlot $frameSlot out of range" }
+        return clusterLightBuffers[frameSlot].handle to clusterIndexBuffers[frameSlot].handle
+    }
+
+    /** Last clustered assignment uploaded, for diagnostics/tests. */
+    public var lastClusteredFrame: ClusteredFrameData? = null
+        private set
+
+    /** Last cascade plan packed into uniforms. */
+    public var lastShadowFrame: ShadowFrameData? = null
+        private set
 
     /** Pipeline for one target format set; caller owns and closes it. */
     public fun createPipeline(
@@ -201,6 +280,42 @@ public class VulkanSceneResources private constructor(
             renderPass = renderPass,
             cache = cache,
         )
+
+    /**
+     * ID-picking pipeline: same vertex stage and layout as the PBR
+     * pipeline, fragment writes instance ids. Caller owns the returned
+     * pipeline; the id shader module is owned by it via [idShaderModule]
+     * cleanup in the picking renderer.
+     */
+    public fun createIdPipeline(
+        colorFormat: Int,
+        depthFormat: Int?,
+        dynamicRendering: Boolean,
+        renderPass: VulkanRenderPass? = null,
+    ): Pair<VulkanGraphicsPipeline, VulkanShaderModule> {
+        val idShader =
+            VulkanShaderModule.create(
+                backend,
+                ShaderStage.FRAGMENT,
+                VulkanShaders.idFragment(backend.features.apiVersion),
+                label = "id-picking-fragment",
+            )
+        try {
+            val pipeline =
+                VulkanPipelines.createGraphics(
+                    backend = backend,
+                    vertexShader = vertexShader,
+                    fragmentShader = idShader,
+                    layout = pipelineLayout,
+                    config = pipelineConfig(colorFormat, depthFormat, dynamicRendering),
+                    renderPass = renderPass,
+                )
+            return pipeline to idShader
+        } catch (failure: Throwable) {
+            idShader.close()
+            throw failure
+        }
+    }
 
     public fun pipelineConfig(
         colorFormat: Int,
@@ -225,8 +340,19 @@ public class VulkanSceneResources private constructor(
         frameSlot: Int,
         aspect: Float,
         encodeSrgbInShader: Boolean,
+        viewportWidth: Int = 0,
+        viewportHeight: Int = 0,
+        shadowsEnabled: Boolean = false,
     ) {
-        updateUniforms(frameSlot, scene, aspect, encodeSrgbInShader)
+        updateUniforms(
+            frameSlot,
+            scene,
+            aspect,
+            encodeSrgbInShader,
+            viewportWidth,
+            viewportHeight,
+            shadowsEnabled,
+        )
     }
 
     /**
@@ -241,13 +367,262 @@ public class VulkanSceneResources private constructor(
         currentScene: PbrScene,
         aspect: Float,
         encodeSrgbInShader: Boolean,
+        viewportWidth: Int = 0,
+        viewportHeight: Int = 0,
+        shadowsEnabled: Boolean = false,
     ) {
         require(frameSlot in uniformBuffers.indices) { "frameSlot $frameSlot out of range" }
+        val shadowFrame = planShadows(currentScene, aspect, shadowsEnabled)
+        lastShadowFrame = shadowFrame
         backend.writeBuffer(
             uniformBuffers[frameSlot],
             0,
-            VulkanUniformPacking.packScene(currentScene, aspect, encodeSrgbInShader),
+            VulkanUniformPacking.packScene(
+                currentScene,
+                aspect,
+                encodeSrgbInShader,
+                viewportWidth,
+                viewportHeight,
+                shadowFrame,
+            ),
         )
+        // Clustered punctual lights: CPU assignment + SSBO upload for
+        // this frame slot. The slot's fence was waited by the caller, so
+        // rewriting its buffers cannot race the GPU.
+        val clustered = ClusteredPbr.prepareFrame(currentScene, aspect)
+        backend.writeBuffer(clusterLightBuffers[frameSlot], 0, clustered.lightBytes)
+        backend.writeBuffer(clusterIndexBuffers[frameSlot], 0, clustered.indexBytes)
+        lastClusteredFrame = clustered
+    }
+
+    /** Fits cascades for [currentScene]'s first directional light. */
+    public fun planShadows(
+        currentScene: PbrScene,
+        aspect: Float,
+        enabled: Boolean,
+    ): ShadowFrameData {
+        val camera = currentScene.camera
+        val planner =
+            ShadowCascadePlanner(
+                cascadeCount = VulkanShaderLayout.SHADOW_CASCADES,
+                atlasSize = VulkanShaderLayout.SHADOW_ATLAS_SIZE,
+            )
+        val forward = (camera.target - camera.position).normalized()
+        val right = forward.cross(camera.up).normalized()
+        val up = right.cross(forward)
+        val lightDirection =
+            currentScene.lights.firstOrNull()?.directionToLight
+                ?: dev.ma3d.math.Vec3(0.5f, 1f, 0.35f)
+        val casters =
+            currentScene.instances.map { instance ->
+                val center =
+                    dev.ma3d.math.Vec3(
+                        instance.modelMatrix[0, 3],
+                        instance.modelMatrix[1, 3],
+                        instance.modelMatrix[2, 3],
+                    )
+                val radius =
+                    instance.mesh.vertices.maxOfOrNull { it.position.length() } ?: 1f
+                CasterBounds(center, radius * 1.5f)
+            }
+        val plans =
+            planner.plan(
+                near = camera.near,
+                far = camera.far,
+                cameraPosition = camera.position,
+                cameraForward = forward,
+                cameraRight = right,
+                cameraUp = up,
+                tanHalfFovY = kotlin.math.tan(camera.fovYRadians * 0.5f),
+                aspect = aspect,
+                lightDirection = lightDirection,
+                casters = casters,
+            )
+        return ShadowFrameData(
+            plans = plans,
+            splits = planner.splits(camera.near, camera.far),
+            enabled = enabled && currentScene.lights.isNotEmpty(),
+        )
+    }
+
+    private fun shadowPipeline(dynamicRendering: Boolean): VulkanGraphicsPipeline {
+        if (dynamicRendering) {
+            shadowPipelineDynamic?.let { return it }
+            val pipeline =
+                VulkanPipelines.createGraphics(
+                    backend = backend,
+                    vertexShader = shadowVertexShader,
+                    fragmentShader = depthOnlyShader,
+                    layout = pipelineLayout,
+                    config =
+                        VulkanGraphicsPipelineConfig(
+                            vertexLayout = VertexPacking.STANDARD_LAYOUT,
+                            raster =
+                                RasterState(
+                                    cullMode = CullMode.BACK,
+                                    frontFace = FrontFace.CLOCKWISE,
+                                ),
+                            colorFormats = emptyList(),
+                            depthFormat = shadowAtlas.format,
+                            dynamicRendering = true,
+                        ),
+                )
+            shadowPipelineDynamic = pipeline
+            return pipeline
+        }
+        shadowPipelineRenderPass?.let { return it }
+        val pass =
+            VulkanRenderPass.create(
+                backend,
+                listOf(
+                    VulkanAttachmentDesc(
+                        format = shadowAtlas.format,
+                        finalLayout = VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        storeOp = dev.ma3d.renderpbr.StoreOp.STORE,
+                    ),
+                ),
+            )
+        shadowRenderPass = pass
+        shadowFramebuffer =
+            VulkanFramebuffer.create(
+                backend,
+                pass,
+                listOf(shadowAtlas.view),
+                shadowAtlas.width,
+                shadowAtlas.height,
+            )
+        val pipeline =
+            VulkanPipelines.createGraphics(
+                backend = backend,
+                vertexShader = shadowVertexShader,
+                fragmentShader = depthOnlyShader,
+                layout = pipelineLayout,
+                config =
+                    VulkanGraphicsPipelineConfig(
+                        vertexLayout = VertexPacking.STANDARD_LAYOUT,
+                        raster =
+                            RasterState(
+                                cullMode = CullMode.BACK,
+                                frontFace = FrontFace.CLOCKWISE,
+                            ),
+                        colorFormats = emptyList(),
+                        depthFormat = shadowAtlas.format,
+                        dynamicRendering = false,
+                    ),
+                renderPass = pass,
+            )
+        shadowPipelineRenderPass = pipeline
+        return pipeline
+    }
+
+    /**
+     * Records the cascaded shadow depth pass into the atlas. Call
+     * after [updateUniforms] with shadowsEnabled=true and before the
+     * opaque pass. [initialTransition]/[finalTransition] let the frame
+     * graph executor own those barriers instead (presenter path);
+     * standalone callers leave both true.
+     */
+    @Suppress("LongMethod")
+    public fun recordShadowPass(
+        commandBuffer: VkCommandBuffer,
+        frameSlot: Int,
+        dynamicRendering: Boolean,
+        initialTransition: Boolean = true,
+        finalTransition: Boolean = true,
+    ) {
+        require(frameSlot in descriptorSets.indices) { "frameSlot $frameSlot out of range" }
+        val shadowFrame = lastShadowFrame ?: return
+        if (!shadowFrame.enabled) return
+        val pipeline = shadowPipeline(dynamicRendering)
+        if (dynamicRendering) {
+            if (initialTransition) {
+                shadowAtlas.layout = VK10.VK_IMAGE_LAYOUT_UNDEFINED
+                shadowAtlas.transition(
+                    commandBuffer,
+                    VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                )
+            } else {
+                shadowAtlas.layout = VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            }
+            VulkanPipelines.beginDynamicRendering(
+                commandBuffer,
+                VK10.VK_NULL_HANDLE,
+                shadowAtlas.view,
+                shadowAtlas.width,
+                shadowAtlas.height,
+                floatArrayOf(0f, 0f, 0f, 1f),
+                clearDepth = 1f,
+                depthStoreOp = VK10.VK_ATTACHMENT_STORE_OP_STORE,
+            )
+        } else {
+            shadowAtlas.layout = VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            shadowRenderPass!!.begin(
+                commandBuffer,
+                shadowFramebuffer!!.handle,
+                shadowAtlas.width,
+                shadowAtlas.height,
+                floatArrayOf(0f, 0f, 0f, 1f),
+            )
+        }
+        pipeline.bind(commandBuffer)
+        for (plan in shadowFrame.plans) {
+            val rect = plan.atlasRect
+            VulkanPipelines.setViewportRect(
+                commandBuffer,
+                rect.x,
+                rect.y,
+                rect.size,
+                rect.size,
+            )
+            instances.forEachIndexed { index, instance ->
+                if (index !in plan.casterIndices) return@forEachIndexed
+                pipeline.bindDescriptorSet(commandBuffer, descriptorSets[frameSlot][index])
+                val push = instance.pushConstants.copyOf()
+                // emissive.w (offset 108) carries the cascade index.
+                java.nio.ByteBuffer
+                    .wrap(push)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    .putFloat(
+                        VulkanShaderLayout.PUSH_OFFSET_EMISSIVE + 12,
+                        plan.cascade.index.toFloat(),
+                    )
+                pipeline.pushConstants(
+                    commandBuffer,
+                    setOf(ShaderStage.VERTEX, ShaderStage.FRAGMENT),
+                    0,
+                    push,
+                )
+                MemoryStack.stackPush().use { stack ->
+                    val buffers = stack.mallocLong(1)
+                    buffers.put(0, instance.vertexBuffer.handle)
+                    val offsets = stack.mallocLong(1)
+                    offsets.put(0, 0L)
+                    VK10.vkCmdBindVertexBuffers(commandBuffer, 0, buffers, offsets)
+                }
+                VK10.vkCmdBindIndexBuffer(
+                    commandBuffer,
+                    instance.indexBuffer.handle,
+                    0,
+                    if (instance.indexType == IndexType.UINT16) {
+                        VK10.VK_INDEX_TYPE_UINT16
+                    } else {
+                        VK10.VK_INDEX_TYPE_UINT32
+                    },
+                )
+                VK10.vkCmdDrawIndexed(commandBuffer, instance.indexCount, 1, 0, 0, 0)
+            }
+        }
+        if (dynamicRendering) {
+            VulkanPipelines.endDynamicRendering(commandBuffer)
+            if (finalTransition) {
+                shadowAtlas.transition(
+                    commandBuffer,
+                    VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                )
+            }
+        } else {
+            shadowRenderPass!!.end(commandBuffer)
+        }
     }
 
     /** Records all instance draws; pipeline/viewport must already be set. */
@@ -290,6 +665,10 @@ public class VulkanSceneResources private constructor(
         if (closed) return
         closed = true
         runCatching { backend.waitIdle() }
+        shadowPipelineDynamic?.close()
+        shadowPipelineRenderPass?.close()
+        shadowFramebuffer?.close()
+        shadowRenderPass?.close()
         descriptorPool.close()
         for (instance in instances) {
             backend.destroyBuffer(instance.vertexBuffer)
@@ -297,11 +676,17 @@ public class VulkanSceneResources private constructor(
             instance.texture.close()
         }
         uniformBuffers.forEach { backend.destroyBuffer(it) }
+        clusterLightBuffers.forEach { backend.destroyBuffer(it) }
+        clusterIndexBuffers.forEach { backend.destroyBuffer(it) }
         sampler.close()
         pipelineLayout.close()
         setLayout.close()
         vertexShader.close()
         fragmentShader.close()
+        shadowVertexShader.close()
+        depthOnlyShader.close()
+        shadowSampler.close()
+        shadowAtlas.close()
     }
 
     public companion object {
@@ -315,6 +700,21 @@ public class VulkanSceneResources private constructor(
                     ),
                     DescriptorBinding(
                         binding = VulkanShaderLayout.SAMPLER_BINDING,
+                        kind = DescriptorKind.COMBINED_TEXTURE_SAMPLER,
+                        stages = setOf(ShaderStage.FRAGMENT),
+                    ),
+                    DescriptorBinding(
+                        binding = VulkanShaderLayout.CLUSTER_LIGHTS_BINDING,
+                        kind = DescriptorKind.STORAGE_BUFFER,
+                        stages = setOf(ShaderStage.FRAGMENT),
+                    ),
+                    DescriptorBinding(
+                        binding = VulkanShaderLayout.CLUSTER_INDICES_BINDING,
+                        kind = DescriptorKind.STORAGE_BUFFER,
+                        stages = setOf(ShaderStage.FRAGMENT),
+                    ),
+                    DescriptorBinding(
+                        binding = VulkanShaderLayout.SHADOW_BINDING,
                         kind = DescriptorKind.COMBINED_TEXTURE_SAMPLER,
                         stages = setOf(ShaderStage.FRAGMENT),
                     ),
@@ -374,9 +774,52 @@ public class VulkanSceneResources private constructor(
                     SamplerDesc(maxAnisotropy = 8f),
                     label = "scene-sampler",
                 )
+            val shadowAtlas =
+                VulkanImages.createShadowAtlas(
+                    backend,
+                    VulkanShaderLayout.SHADOW_ATLAS_SIZE,
+                    label = "shadow-atlas",
+                )
+            val shadowSampler =
+                VulkanImages.createSampler(
+                    backend,
+                    SamplerDesc(
+                        minFilter = dev.ma3d.renderpbr.FilterMode.NEAREST,
+                        magFilter = dev.ma3d.renderpbr.FilterMode.NEAREST,
+                        addressU = dev.ma3d.renderpbr.AddressMode.CLAMP_TO_EDGE,
+                        addressV = dev.ma3d.renderpbr.AddressMode.CLAMP_TO_EDGE,
+                        addressW = dev.ma3d.renderpbr.AddressMode.CLAMP_TO_EDGE,
+                    ),
+                    label = "shadow-sampler",
+                )
+            val shadowVertexShader =
+                VulkanShaderModule.create(
+                    backend,
+                    ShaderStage.VERTEX,
+                    VulkanShaders.shadowVertex(apiVersion),
+                    label = "shadow-vertex",
+                )
+            val depthOnlyShader =
+                VulkanShaderModule.create(
+                    backend,
+                    ShaderStage.FRAGMENT,
+                    VulkanShaders.depthOnlyFragment(apiVersion),
+                    label = "depth-only-fragment",
+                )
+            // Atlas starts in SHADER_READ_ONLY so descriptor sampling is
+            // legal even on frames without a shadow pass (factor is
+            // disabled by uniform then, contents never read).
+            backend.submitAndWait { commandBuffer ->
+                shadowAtlas.transition(
+                    commandBuffer,
+                    VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                )
+            }
             val whiteTexture = RgbaImage(1, 1).apply { fill(dev.ma3d.render.Color.WHITE) }
             val instances = mutableListOf<InstanceBuffers>()
             val uniformBuffers = mutableListOf<VulkanBuffer>()
+            val clusterLightBuffers = mutableListOf<VulkanBuffer>()
+            val clusterIndexBuffers = mutableListOf<VulkanBuffer>()
             try {
                 for (instance in scene.instances) {
                     val vertexBytes = VertexPacking.packVerticesToBytes(instance.mesh.vertices)
@@ -399,7 +842,7 @@ public class VulkanSceneResources private constructor(
                             indexCount = instance.mesh.indices.size,
                             indexType = indexType,
                             texture = texture,
-                            pushConstants = VulkanUniformPacking.packPushConstants(instance),
+                            pushConstants = VulkanUniformPacking.packPushConstants(instance, instances.size + 1),
                         ),
                     )
                 }
@@ -410,6 +853,22 @@ public class VulkanSceneResources private constructor(
                             setOf(BufferUsage.UNIFORM),
                             MemoryKind.HOST_COHERENT,
                             "scene-uniforms-$slot",
+                        ),
+                    )
+                    clusterLightBuffers.add(
+                        backend.createBuffer(
+                            ClusteredPbrConfig.lightBufferBytes,
+                            setOf(BufferUsage.STORAGE),
+                            MemoryKind.HOST_COHERENT,
+                            "cluster-lights-$slot",
+                        ),
+                    )
+                    clusterIndexBuffers.add(
+                        backend.createBuffer(
+                            ClusteredPbrConfig.indexBufferBytes,
+                            setOf(BufferUsage.STORAGE),
+                            MemoryKind.HOST_COHERENT,
+                            "cluster-indices-$slot",
                         ),
                     )
                 }
@@ -437,6 +896,28 @@ public class VulkanSceneResources private constructor(
                                 instance.texture.view,
                                 sampler.handle,
                             )
+                            descriptorPool.writeBuffer(
+                                set,
+                                VulkanShaderLayout.CLUSTER_LIGHTS_BINDING,
+                                DescriptorKind.STORAGE_BUFFER,
+                                clusterLightBuffers[slot].handle,
+                                offset = 0,
+                                range = ClusteredPbrConfig.lightBufferBytes,
+                            )
+                            descriptorPool.writeCombinedImageSampler(
+                                set,
+                                VulkanShaderLayout.SHADOW_BINDING,
+                                shadowAtlas.view,
+                                shadowSampler.handle,
+                            )
+                            descriptorPool.writeBuffer(
+                                set,
+                                VulkanShaderLayout.CLUSTER_INDICES_BINDING,
+                                DescriptorKind.STORAGE_BUFFER,
+                                clusterIndexBuffers[slot].handle,
+                                offset = 0,
+                                range = ClusteredPbrConfig.indexBufferBytes,
+                            )
                             set
                         }
                     }
@@ -451,8 +932,14 @@ public class VulkanSceneResources private constructor(
                     sampler = sampler,
                     descriptorPool = descriptorPool,
                     uniformBuffers = uniformBuffers,
+                    clusterLightBuffers = clusterLightBuffers,
+                    clusterIndexBuffers = clusterIndexBuffers,
                     descriptorSets = descriptorSets,
                     instances = instances,
+                    shadowAtlas = shadowAtlas,
+                    shadowSampler = shadowSampler,
+                    shadowVertexShader = shadowVertexShader,
+                    depthOnlyShader = depthOnlyShader,
                 )
             } catch (failure: Throwable) {
                 for (instance in instances) {
@@ -461,11 +948,17 @@ public class VulkanSceneResources private constructor(
                     runCatching { instance.texture.close() }
                 }
                 uniformBuffers.forEach { runCatching { backend.destroyBuffer(it) } }
+                clusterLightBuffers.forEach { runCatching { backend.destroyBuffer(it) } }
+                clusterIndexBuffers.forEach { runCatching { backend.destroyBuffer(it) } }
                 runCatching { sampler.close() }
                 runCatching { pipelineLayout.close() }
                 runCatching { setLayout.close() }
                 runCatching { vertexShader.close() }
                 runCatching { fragmentShader.close() }
+                runCatching { shadowVertexShader.close() }
+                runCatching { depthOnlyShader.close() }
+                runCatching { shadowSampler.close() }
+                runCatching { shadowAtlas.close() }
                 throw failure
             }
         }
@@ -621,10 +1114,14 @@ public object VulkanOffscreenRenderer {
                 frameSlot = 0,
                 aspect = width.toFloat() / height.toFloat(),
                 encodeSrgbInShader = !ImageBarrierPlanner.isSrgbFormat(colorFormat),
+                viewportWidth = width,
+                viewportHeight = height,
+                shadowsEnabled = true,
             )
             val clear = scene.clearColor
             val clearColor = floatArrayOf(clear.r, clear.g, clear.b, clear.a)
             backend.submitAndWait { commandBuffer ->
+                resources.recordShadowPass(commandBuffer, frameSlot = 0, dynamicRendering)
                 if (dynamicRendering) {
                     colorTarget.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
                     depthTarget.transition(

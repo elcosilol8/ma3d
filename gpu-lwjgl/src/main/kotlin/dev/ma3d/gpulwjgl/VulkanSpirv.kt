@@ -40,9 +40,37 @@ public object VulkanShaderLayout {
     public const val OFFSET_AMBIENT_SKY: Int = 208
     public const val OFFSET_AMBIENT_GROUND: Int = 224
     public const val OFFSET_MISC: Int = 240
-    public const val UNIFORM_BLOCK_BYTES: Int = 256
+
+    // Wave 6 clustered punctual lights: view matrix (for view depth),
+    // grid shape, depth distribution and viewport, appended after the
+    // original block so every earlier offset is unchanged.
+    public const val OFFSET_VIEW_MATRIX: Int = 256
+    public const val OFFSET_CLUSTER_GRID: Int = 320
+    public const val OFFSET_CLUSTER_DEPTH: Int = 336
+    public const val OFFSET_VIEWPORT: Int = 352
+
+    // Cascaded shadow maps: 4 cascade view-projections, split depths,
+    // params (cascadeCount, atlasSize, bias, texelSize).
+    public const val OFFSET_SHADOW_MATRICES: Int = 368
+    public const val OFFSET_SHADOW_SPLITS: Int = 624
+    public const val OFFSET_SHADOW_PARAMS: Int = 640
+    public const val UNIFORM_BLOCK_BYTES: Int = 656
+    public const val SHADOW_BINDING: Int = 4
+    public const val SHADOW_CASCADES: Int = 4
+    public const val SHADOW_ATLAS_SIZE: Int = 2048
     public const val MAX_LIGHTS: Int = 4
     public const val LIGHT_ARRAY_STRIDE: Int = 16
+
+    // Clustered-light SSBOs (set 0): flattened vec4 / uint runtime
+    // arrays, never nested Block structs (see VulkanShaders.validate).
+    public const val CLUSTER_LIGHTS_BINDING: Int = 2
+    public const val CLUSTER_INDICES_BINDING: Int = 3
+    public const val CLUSTER_TILES_X: Int = 16
+    public const val CLUSTER_TILES_Y: Int = 9
+    public const val CLUSTER_DEPTH_SLICES: Int = 24
+    public const val CLUSTER_MAX_PER_CLUSTER: Int = 16
+    public const val MAX_PUNCTUAL_LIGHTS: Int = 256
+    public const val CLUSTER_COUNT: Int = CLUSTER_TILES_X * CLUSTER_TILES_Y * CLUSTER_DEPTH_SLICES
 
     // Push constants: model matrix + material. 112 bytes fits the 128-byte
     // minimum every Vulkan implementation guarantees.
@@ -620,7 +648,9 @@ public class SpirvFunction internal constructor(
 
 /** GLSL.std.450 enumerants the built-in shaders use. */
 internal object GlslStd450 {
+    const val FLOOR: Int = 8
     const val POW: Int = 26
+    const val LOG: Int = 28
     const val SQRT: Int = 31
     const val F_MIN: Int = 37
     const val F_MAX: Int = 40
@@ -664,9 +694,11 @@ public object VulkanShaders {
                 .validate(words)
                 .filterNot { error ->
                     error.startsWith("unknown opcode ${SpirvAssembler.OP_IMAGE_WRITE} ") ||
-                        error.startsWith("unknown opcode ${SpirvAssembler.OP_TYPE_RUNTIME_ARRAY} ")
+                        error.startsWith("unknown opcode ${SpirvAssembler.OP_TYPE_RUNTIME_ARRAY} ") ||
+                        error.startsWith("unknown opcode ${ParticleCountShader.OP_ATOMIC_I_ADD} ")
                 }.toMutableList()
         errors.addAll(imageOpcodeErrors(words))
+        errors.addAll(nestedBlockErrors(words))
         if (errors.isNotEmpty()) return errors
         if (ENTRY_POINT !in SpirvParser.entryPointNames(words)) {
             errors.add("entry point '$ENTRY_POINT' not declared")
@@ -713,6 +745,63 @@ public object VulkanShaders {
                                 "(result id, element type)",
                         )
                     }
+            }
+        }
+        return errors
+    }
+
+    /**
+     * Block may only decorate the outermost struct of a buffer/uniform
+     * variable. A Block struct nested (directly or through an array)
+     * inside another Block struct is rejected by Mesa/lavapipe at
+     * pipeline creation with VK_ERROR_UNKNOWN (-13) — the wave-6
+     * particle-compute failure — while other drivers accept it, so it
+     * is caught here deterministically instead of per-driver.
+     */
+    private fun nestedBlockErrors(words: IntArray): List<String> {
+        val instructions =
+            runCatching { SpirvParser.parse(words) }.getOrElse { return emptyList() }
+        val blockStructs = mutableSetOf<Int>()
+        val structMembers = mutableMapOf<Int, List<Int>>()
+        val arrayElement = mutableMapOf<Int, Int>()
+        for (instruction in instructions) {
+            when (instruction.opcode) {
+                SpirvOp.DECORATE ->
+                    if (instruction.operands.size >= 2 &&
+                        instruction.operands[1] == SpirvEnum.DECORATION_BLOCK
+                    ) {
+                        blockStructs += instruction.operands[0]
+                    }
+                SpirvOp.TYPE_STRUCT ->
+                    if (instruction.operands.isNotEmpty()) {
+                        structMembers[instruction.operands[0]] = instruction.operands.drop(1)
+                    }
+                SpirvOp.TYPE_ARRAY, SpirvAssembler.OP_TYPE_RUNTIME_ARRAY ->
+                    if (instruction.operands.size >= 2) {
+                        arrayElement[instruction.operands[0]] = instruction.operands[1]
+                    }
+            }
+        }
+
+        fun containsBlock(
+            typeId: Int,
+            seen: MutableSet<Int>,
+        ): Boolean {
+            if (!seen.add(typeId)) return false
+            if (typeId in blockStructs) return true
+            arrayElement[typeId]?.let { return containsBlock(it, seen) }
+            return structMembers[typeId]?.any { containsBlock(it, seen) } == true
+        }
+        val errors = mutableListOf<String>()
+        for (structId in blockStructs) {
+            for (member in structMembers[structId].orEmpty()) {
+                if (containsBlock(member, mutableSetOf())) {
+                    errors.add(
+                        "Block struct $structId contains nested Block struct through " +
+                            "member type $member; flatten the buffer layout " +
+                            "(lavapipe rejects nested Block with VK_ERROR_UNKNOWN)",
+                    )
+                }
             }
         }
         return errors
@@ -799,9 +888,27 @@ public object VulkanShaders {
         if (includeUniform) {
             val lightArrayType = module.typeArray(vec4Type, module.constantInt(VulkanShaderLayout.MAX_LIGHTS))
             module.decorate(lightArrayType, SpirvDecoration.ARRAY_STRIDE, VulkanShaderLayout.LIGHT_ARRAY_STRIDE)
+            val shadowMatrixArrayType =
+                module.typeArray(mat4Type, module.constantInt(VulkanShaderLayout.SHADOW_CASCADES))
+            module.decorate(shadowMatrixArrayType, SpirvDecoration.ARRAY_STRIDE, 64)
             uniformStruct =
                 module.typeStruct(
-                    listOf(mat4Type, vec4Type, lightArrayType, lightArrayType, vec4Type, vec4Type, vec4Type),
+                    listOf(
+                        mat4Type,
+                        vec4Type,
+                        lightArrayType,
+                        lightArrayType,
+                        vec4Type,
+                        vec4Type,
+                        vec4Type,
+                        mat4Type,
+                        vec4Type,
+                        vec4Type,
+                        vec4Type,
+                        shadowMatrixArrayType,
+                        vec4Type,
+                        vec4Type,
+                    ),
                 )
             module.name(uniformStruct, "SceneUniforms")
             module.decorate(uniformStruct, SpirvEnum.DECORATION_BLOCK)
@@ -814,6 +921,13 @@ public object VulkanShaders {
                     "ambientSky" to VulkanShaderLayout.OFFSET_AMBIENT_SKY,
                     "ambientGround" to VulkanShaderLayout.OFFSET_AMBIENT_GROUND,
                     "misc" to VulkanShaderLayout.OFFSET_MISC,
+                    "viewMatrix" to VulkanShaderLayout.OFFSET_VIEW_MATRIX,
+                    "clusterGrid" to VulkanShaderLayout.OFFSET_CLUSTER_GRID,
+                    "clusterDepth" to VulkanShaderLayout.OFFSET_CLUSTER_DEPTH,
+                    "viewport" to VulkanShaderLayout.OFFSET_VIEWPORT,
+                    "shadowMatrices" to VulkanShaderLayout.OFFSET_SHADOW_MATRICES,
+                    "shadowSplits" to VulkanShaderLayout.OFFSET_SHADOW_SPLITS,
+                    "shadowParams" to VulkanShaderLayout.OFFSET_SHADOW_PARAMS,
                 )
             uniformMembers.forEachIndexed { index, (memberName, offset) ->
                 module.memberName(uniformStruct, index, memberName)
@@ -821,6 +935,10 @@ public object VulkanShaders {
             }
             module.memberDecorate(uniformStruct, 0, SpirvDecoration.MATRIX_STRIDE, 16)
             module.memberDecorate(uniformStruct, 0, SpirvDecoration.COL_MAJOR)
+            module.memberDecorate(uniformStruct, 7, SpirvDecoration.MATRIX_STRIDE, 16)
+            module.memberDecorate(uniformStruct, 7, SpirvDecoration.COL_MAJOR)
+            module.memberDecorate(uniformStruct, 11, SpirvDecoration.MATRIX_STRIDE, 16)
+            module.memberDecorate(uniformStruct, 11, SpirvDecoration.COL_MAJOR)
         }
 
         val pushStruct = module.typeStruct(listOf(mat4Type, vec4Type, vec4Type, vec4Type))
@@ -984,7 +1102,7 @@ public object VulkanShaders {
         return module.build()
     }
 
-    @Suppress("LongMethod")
+    @Suppress("LongMethod", "CyclomaticComplexMethod") // shader builder: one branch per lighting feature
     public fun pbrFragment(apiVersion: VulkanVersion = VulkanVersion(1, 0, 0)): IntArray {
         val module = SpirvAssembler(VulkanShaderLayout.spirvVersionWord(apiVersion))
         module.capability(SpirvEnum.CAPABILITY_SHADER)
@@ -1019,6 +1137,47 @@ public object VulkanShaders {
         module.decorate(samplerVariable, SpirvEnum.DECORATION_DESCRIPTOR_SET, VulkanShaderLayout.UNIFORM_SET)
         module.decorate(samplerVariable, SpirvEnum.DECORATION_BINDING, VulkanShaderLayout.SAMPLER_BINDING)
 
+        // Clustered punctual lights: flattened runtime arrays (vec4 data[]
+        // for lights, uint data[] for cluster indices). No nested Block
+        // structs — the shape lavapipe accepts. Light i occupies vec4s
+        // 4i..4i+3: positionRadius, colorIntensity, spotDirCosOuter,
+        // spotCosInnerPad, positions/directions in world space.
+        val uintType = module.typeInt(signed = false)
+        val lightDataArray = module.typeRuntimeArray(vec4Type)
+        module.decorate(lightDataArray, SpirvDecoration.ARRAY_STRIDE, 16)
+        val lightBufferStruct = module.typeStruct(listOf(lightDataArray))
+        module.name(lightBufferStruct, "ClusterLights")
+        module.decorate(lightBufferStruct, SpirvEnum.DECORATION_BLOCK)
+        module.memberDecorate(lightBufferStruct, 0, SpirvEnum.DECORATION_OFFSET, 0)
+        val clusterLightsVariable =
+            module.globalVariable(SpirvEnum.STORAGE_BUFFER, lightBufferStruct, "clusterLights")
+        module.decorate(clusterLightsVariable, SpirvEnum.DECORATION_DESCRIPTOR_SET, VulkanShaderLayout.UNIFORM_SET)
+        module.decorate(
+            clusterLightsVariable,
+            SpirvEnum.DECORATION_BINDING,
+            VulkanShaderLayout.CLUSTER_LIGHTS_BINDING,
+        )
+        val indexDataArray = module.typeRuntimeArray(uintType)
+        module.decorate(indexDataArray, SpirvDecoration.ARRAY_STRIDE, 4)
+        val indexBufferStruct = module.typeStruct(listOf(indexDataArray))
+        module.name(indexBufferStruct, "ClusterIndices")
+        module.decorate(indexBufferStruct, SpirvEnum.DECORATION_BLOCK)
+        module.memberDecorate(indexBufferStruct, 0, SpirvEnum.DECORATION_OFFSET, 0)
+        val clusterIndicesVariable =
+            module.globalVariable(SpirvEnum.STORAGE_BUFFER, indexBufferStruct, "clusterIndices")
+        module.decorate(clusterIndicesVariable, SpirvEnum.DECORATION_DESCRIPTOR_SET, VulkanShaderLayout.UNIFORM_SET)
+        module.decorate(
+            clusterIndicesVariable,
+            SpirvEnum.DECORATION_BINDING,
+            VulkanShaderLayout.CLUSTER_INDICES_BINDING,
+        )
+        val fragCoord = module.globalVariable(SpirvEnum.STORAGE_INPUT, vec4Type, "gl_FragCoord")
+        module.decorate(fragCoord, SpirvEnum.DECORATION_BUILT_IN, 15)
+        val shadowSamplerVariable =
+            module.globalVariable(SpirvEnum.STORAGE_UNIFORM_CONSTANT, module.typeSampledImage2D(), "shadowAtlas")
+        module.decorate(shadowSamplerVariable, SpirvEnum.DECORATION_DESCRIPTOR_SET, VulkanShaderLayout.UNIFORM_SET)
+        module.decorate(shadowSamplerVariable, SpirvEnum.DECORATION_BINDING, VulkanShaderLayout.SHADOW_BINDING)
+
         val function = module.function(ENTRY_POINT)
         module.entryPoint(
             SpirvEnum.EXEC_FRAGMENT,
@@ -1033,6 +1192,10 @@ public object VulkanShaders {
                 inColor,
                 outColor,
                 samplerVariable,
+                clusterLightsVariable,
+                clusterIndicesVariable,
+                fragCoord,
+                shadowSamplerVariable,
             ),
         )
         module.executionMode(function.functionId, SpirvEnum.MODE_ORIGIN_UPPER_LEFT)
@@ -1134,21 +1297,17 @@ public object VulkanShaders {
             return function.fDiv(floatType, numerator, denominator)
         }
 
-        var outgoing = constVec3(0f)
-        for (light in 0 until VulkanShaderLayout.MAX_LIGHTS) {
-            val direction4 =
-                loadArrayElement(module, function, vec4Type, blocks.uniformVariable, 2, light)
-            val radiance4 =
-                loadArrayElement(module, function, vec4Type, blocks.uniformVariable, 3, light)
-            val activeCondition = function.fOrdLessThan(boolType, const(light.toFloat()), lightCount)
-            val active = function.select(floatType, activeCondition, const(1f), const(0f))
-            val lightDir = normalize3(xyz(direction4))
-            val radiance = xyz(radiance4)
+        // One GGX/Smith/Schlick contribution; directional and clustered
+        // punctual lights share it so the two paths cannot drift.
+        fun brdfContribution(
+            lightDir: Int,
+            radiance: Int,
+            active: Int,
+        ): Int {
             val halfDir = normalize3(function.fAdd(vec3Type, viewDir, lightDir))
             val ndl = maxScalar(function.dot(floatType, normal, lightDir), 0f)
             val ndh = maxScalar(function.dot(floatType, normal, halfDir), 0f)
             val hdv = maxScalar(function.dot(floatType, halfDir, viewDir), 0f)
-
             val distributionDenominatorBase =
                 function.fAdd(
                     floatType,
@@ -1203,13 +1362,394 @@ public object VulkanShaders {
                 )
             val brdf = function.fAdd(vec3Type, diffuse, specular)
             val contributionScale = function.fMul(floatType, ndl, active)
-            val contribution =
+            return function.vectorTimesScalar(
+                vec3Type,
+                function.fMul(vec3Type, brdf, radiance),
+                contributionScale,
+            )
+        }
+
+        // Cascaded shadow factor for directional light 0. Cascade chosen
+        // by view depth against split depths; 3x3 PCF over the atlas
+        // quadrant. misc.y == 0 disables (factor 1) for frames where no
+        // shadow pass was recorded.
+        val shadowEnabled = component(misc, 1)
+        val shadowMat4Type = module.typeMatrix(vec4Type, 4)
+        val shadowViewMatrix =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, shadowMat4Type, blocks.uniformVariable, 7)
+        val shadowWorldPos4 =
+            function.construct(
+                vec4Type,
+                listOf(
+                    component(worldPos, 0),
+                    component(worldPos, 1),
+                    component(worldPos, 2),
+                    const(1f),
+                ),
+            )
+        val shadowViewPos =
+            function.matrixTimesVector(vec4Type, shadowViewMatrix, shadowWorldPos4)
+        val shadowViewDepth =
+            maxScalar(function.fNegate(floatType, component(shadowViewPos, 2)), 0.0001f)
+        val shadowSplits =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, vec4Type, blocks.uniformVariable, 12)
+        val shadowParams =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, vec4Type, blocks.uniformVariable, 13)
+        var cascadeIndexFloat = const(0f)
+        for (split in 0 until VulkanShaderLayout.SHADOW_CASCADES - 1) {
+            val pastSplit =
+                function.fOrdGreaterThan(
+                    boolType,
+                    shadowViewDepth,
+                    component(shadowSplits, split),
+                )
+            cascadeIndexFloat =
+                function.fAdd(
+                    floatType,
+                    cascadeIndexFloat,
+                    function.select(floatType, pastSplit, const(1f), const(0f)),
+                )
+        }
+        val shadowSampledImage = function.load(module.typeSampledImage2D(), shadowSamplerVariable)
+        var shadowFactor = const(1f)
+        for (cascade in 0 until VulkanShaderLayout.SHADOW_CASCADES) {
+            val cascadeMatrix =
+                loadArrayElement(
+                    module,
+                    function,
+                    shadowMat4Type,
+                    blocks.uniformVariable,
+                    11,
+                    cascade,
+                )
+            val shadowClip =
+                function.matrixTimesVector(vec4Type, cascadeMatrix, shadowWorldPos4)
+            val invW =
+                function.fDiv(
+                    floatType,
+                    const(1f),
+                    maxScalar(component(shadowClip, 3), 0.0001f),
+                )
+            val ndcX = function.fMul(floatType, component(shadowClip, 0), invW)
+            val ndcY = function.fMul(floatType, component(shadowClip, 1), invW)
+            val ndcZ = function.fMul(floatType, component(shadowClip, 2), invW)
+            // GL clip -> atlas UV: u = .5+.5x, v = .5-.5y (the depth pass
+            // renders through the Vulkan y-flip correction), quadrant
+            // offset for this cascade in the 2x2 atlas.
+            val quadrantX = (cascade % 2) * 0.5f
+            val quadrantY = (cascade / 2) * 0.5f
+            val baseU =
+                function.fAdd(
+                    floatType,
+                    const(quadrantX),
+                    function.fMul(
+                        floatType,
+                        function.fAdd(floatType, const(0.5f), function.fMul(floatType, ndcX, const(0.5f))),
+                        const(0.5f),
+                    ),
+                )
+            val baseV =
+                function.fAdd(
+                    floatType,
+                    const(quadrantY),
+                    function.fMul(
+                        floatType,
+                        function.fSub(floatType, const(0.5f), function.fMul(floatType, ndcY, const(0.5f))),
+                        const(0.5f),
+                    ),
+                )
+            val shadowDepth =
+                function.fAdd(
+                    floatType,
+                    const(0.5f),
+                    function.fMul(floatType, ndcZ, const(0.5f)),
+                )
+            val bias = component(shadowParams, 2)
+            val texel = component(shadowParams, 3)
+            var pcfSum = const(0f)
+            for (tapY in -1..1) {
+                for (tapX in -1..1) {
+                    val tapUv =
+                        function.construct(
+                            vec2Type,
+                            listOf(
+                                function.fAdd(
+                                    floatType,
+                                    baseU,
+                                    function.fMul(floatType, texel, const(tapX.toFloat())),
+                                ),
+                                function.fAdd(
+                                    floatType,
+                                    baseV,
+                                    function.fMul(floatType, texel, const(tapY.toFloat())),
+                                ),
+                            ),
+                        )
+                    val sampled =
+                        function.sampleImplicitLod(vec4Type, shadowSampledImage, tapUv)
+                    val lit =
+                        function.fOrdGreaterThan(
+                            boolType,
+                            function.fAdd(floatType, component(sampled, 0), bias),
+                            shadowDepth,
+                        )
+                    pcfSum =
+                        function.fAdd(
+                            floatType,
+                            pcfSum,
+                            function.select(floatType, lit, const(1f), const(0f)),
+                        )
+                }
+            }
+            var cascadeFactor = function.fDiv(floatType, pcfSum, const(9f))
+            // Outside the cascade frustum: no shadow.
+            val insideX =
+                function.binary(
+                    SpirvOp.LOGICAL_AND,
+                    boolType,
+                    function.fOrdGreaterThan(boolType, ndcX, const(-1f)),
+                    function.fOrdLessThan(boolType, ndcX, const(1f)),
+                )
+            val insideY =
+                function.binary(
+                    SpirvOp.LOGICAL_AND,
+                    boolType,
+                    function.fOrdGreaterThan(boolType, ndcY, const(-1f)),
+                    function.fOrdLessThan(boolType, ndcY, const(1f)),
+                )
+            val inside =
+                function.binary(SpirvOp.LOGICAL_AND, boolType, insideX, insideY)
+            cascadeFactor =
+                function.select(floatType, inside, cascadeFactor, const(1f))
+            val isSelected =
+                function.binary(
+                    SpirvOp.F_ORD_EQUAL,
+                    boolType,
+                    cascadeIndexFloat,
+                    const(cascade.toFloat()),
+                )
+            shadowFactor =
+                function.select(floatType, isSelected, cascadeFactor, shadowFactor)
+        }
+        val shadowsOn = function.fOrdGreaterThan(boolType, shadowEnabled, const(0.5f))
+        shadowFactor = function.select(floatType, shadowsOn, shadowFactor, const(1f))
+
+        var outgoing = constVec3(0f)
+        for (light in 0 until VulkanShaderLayout.MAX_LIGHTS) {
+            val direction4 =
+                loadArrayElement(module, function, vec4Type, blocks.uniformVariable, 2, light)
+            val radiance4 =
+                loadArrayElement(module, function, vec4Type, blocks.uniformVariable, 3, light)
+            val activeCondition = function.fOrdLessThan(boolType, const(light.toFloat()), lightCount)
+            var active = function.select(floatType, activeCondition, const(1f), const(0f))
+            if (light == 0) {
+                active = function.fMul(floatType, active, shadowFactor)
+            }
+            outgoing =
+                function.fAdd(
+                    vec3Type,
+                    outgoing,
+                    brdfContribution(normalize3(xyz(direction4)), xyz(radiance4), active),
+                )
+        }
+
+        // Clustered punctual lights. Cluster index from gl_FragCoord tile
+        // and exponential depth slice of the view-space position, exactly
+        // ClusterGridConfig.clusterForFragment on the CPU. Slots past the
+        // cluster count contribute zero through `active`; their index
+        // loads read zeroed slots and light 0 of a max-sized buffer, so
+        // every load is in bounds even with no punctual lights.
+        val mat4Type = module.typeMatrix(vec4Type, 4)
+        val viewMatrix =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, mat4Type, blocks.uniformVariable, 7)
+        val clusterGrid =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, vec4Type, blocks.uniformVariable, 8)
+        val clusterDepth =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, vec4Type, blocks.uniformVariable, 9)
+        val viewport =
+            loadMember(module, function, SpirvEnum.STORAGE_UNIFORM, vec4Type, blocks.uniformVariable, 10)
+        val worldPos4 =
+            function.construct(
+                vec4Type,
+                listOf(
+                    component(worldPos, 0),
+                    component(worldPos, 1),
+                    component(worldPos, 2),
+                    const(1f),
+                ),
+            )
+        val viewPos = function.matrixTimesVector(vec4Type, viewMatrix, worldPos4)
+        val viewDepth = maxScalar(function.fNegate(floatType, component(viewPos, 2)), 0.0001f)
+        val fragCoordValue = function.load(vec4Type, fragCoord)
+
+        fun tileIndex(
+            coord: Int,
+            invSize: Int,
+            tiles: Int,
+        ): Int {
+            val scaled =
+                function.fMul(
+                    floatType,
+                    function.fMul(floatType, coord, invSize),
+                    const(tiles.toFloat()),
+                )
+            val floored =
+                function.extInst(floatType, extInst, GlslStd450.FLOOR, scaled)
+            val clamped = clampScalar(floored, 0f, (tiles - 1).toFloat())
+            return function.result(SpirvOp.CONVERT_F_TO_U, uintType, clamped)
+        }
+        val tileX = tileIndex(component(fragCoordValue, 0), component(viewport, 2), VulkanShaderLayout.CLUSTER_TILES_X)
+        val tileY = tileIndex(component(fragCoordValue, 1), component(viewport, 3), VulkanShaderLayout.CLUSTER_TILES_Y)
+        val nearPlane = component(clusterDepth, 0)
+        val logRatio = component(clusterDepth, 2)
+        val sliceFloat =
+            function.fMul(
+                floatType,
+                function.fDiv(
+                    floatType,
+                    function.extInst(
+                        floatType,
+                        extInst,
+                        GlslStd450.LOG,
+                        function.fDiv(floatType, viewDepth, nearPlane),
+                    ),
+                    logRatio,
+                ),
+                component(clusterGrid, 2),
+            )
+        val sliceClamped =
+            clampScalar(
+                function.extInst(floatType, extInst, GlslStd450.FLOOR, sliceFloat),
+                0f,
+                (VulkanShaderLayout.CLUSTER_DEPTH_SLICES - 1).toFloat(),
+            )
+        val slice = function.result(SpirvOp.CONVERT_F_TO_U, uintType, sliceClamped)
+
+        fun uintMul(
+            a: Int,
+            b: Int,
+        ): Int = function.binary(SpirvOp.I_MUL, uintType, a, module.constantUint(b))
+
+        fun uintAdd(
+            a: Int,
+            b: Int,
+        ): Int = function.binary(SpirvOp.I_ADD, uintType, a, b)
+        val clusterIndex =
+            uintAdd(
+                uintMul(
+                    uintAdd(uintMul(slice, VulkanShaderLayout.CLUSTER_TILES_Y), tileY),
+                    VulkanShaderLayout.CLUSTER_TILES_X,
+                ),
+                tileX,
+            )
+        val clusterStride = VulkanShaderLayout.CLUSTER_MAX_PER_CLUSTER + 1
+        val clusterBase = uintMul(clusterIndex, clusterStride)
+        val uintPtrType = module.typePointer(SpirvEnum.STORAGE_BUFFER, uintType)
+        val vec4PtrType = module.typePointer(SpirvEnum.STORAGE_BUFFER, vec4Type)
+
+        fun loadClusterUint(offset: Int): Int {
+            val index = uintAdd(clusterBase, module.constantUint(offset))
+            val chain =
+                function.accessChain(uintPtrType, clusterIndicesVariable, listOf(module.constantInt(0), index))
+            return function.load(uintType, chain)
+        }
+
+        fun loadLightVec4(
+            lightIndex: Int,
+            field: Int,
+        ): Int {
+            val index = uintAdd(uintMul(lightIndex, 4), module.constantUint(field))
+            val chain =
+                function.accessChain(vec4PtrType, clusterLightsVariable, listOf(module.constantInt(0), index))
+            return function.load(vec4Type, chain)
+        }
+        val clusterLightCount = loadClusterUint(0)
+        val punctualCount = component(clusterDepth, 3)
+        for (slot in 0 until VulkanShaderLayout.CLUSTER_MAX_PER_CLUSTER) {
+            val lightIndex = loadClusterUint(1 + slot)
+            val positionRadius = loadLightVec4(lightIndex, 0)
+            val colorIntensity = loadLightVec4(lightIndex, 1)
+            val spotDirCosOuter = loadLightVec4(lightIndex, 2)
+            val spotCosInnerPad = loadLightVec4(lightIndex, 3)
+            val toLight = function.fSub(vec3Type, xyz(positionRadius), worldPos)
+            val distance =
+                maxScalar(
+                    function.extInst(floatType, extInst, GlslStd450.LENGTH, toLight),
+                    0.01f,
+                )
+            val lightDir =
                 function.vectorTimesScalar(
                     vec3Type,
-                    function.fMul(vec3Type, brdf, radiance),
-                    contributionScale,
+                    toLight,
+                    function.fDiv(floatType, const(1f), distance),
                 )
-            outgoing = function.fAdd(vec3Type, outgoing, contribution)
+            val radius = maxScalar(component(positionRadius, 3), 0.01f)
+            val ratio = clampScalar(function.fDiv(floatType, distance, radius), 0f, 1f)
+            val ratio2 = function.fMul(floatType, ratio, ratio)
+            val windowBase = function.fSub(floatType, const(1f), function.fMul(floatType, ratio2, ratio2))
+            var attenuation =
+                function.fDiv(
+                    floatType,
+                    function.fMul(floatType, windowBase, windowBase),
+                    function.fMul(floatType, distance, distance),
+                )
+            // Spot cone: spotDir == 0 marks a point light (cosOuter = -1
+            // makes the cone factor 1 everywhere via the select below).
+            val spotDir = xyz(spotDirCosOuter)
+            val spotLength = function.extInst(floatType, extInst, GlslStd450.LENGTH, spotDir)
+            val cosAngle =
+                function.dot(
+                    floatType,
+                    spotDir,
+                    function.vectorTimesScalar(
+                        vec3Type,
+                        toLight,
+                        function.fDiv(floatType, const(-1f), distance),
+                    ),
+                )
+            val cosOuter = component(spotDirCosOuter, 3)
+            val cosInner = component(spotCosInnerPad, 0)
+            val coneT =
+                clampScalar(
+                    function.fDiv(
+                        floatType,
+                        function.fSub(floatType, cosAngle, cosOuter),
+                        maxScalar(function.fSub(floatType, cosInner, cosOuter), 0.0001f),
+                    ),
+                    0f,
+                    1f,
+                )
+            val coneSmooth =
+                function.fMul(
+                    floatType,
+                    function.fMul(floatType, coneT, coneT),
+                    function.fSub(floatType, const(3f), function.fMul(floatType, const(2f), coneT)),
+                )
+            val isSpot = function.fOrdGreaterThan(boolType, spotLength, const(0.5f))
+            val cone = function.select(floatType, isSpot, coneSmooth, const(1f))
+            attenuation = function.fMul(floatType, attenuation, cone)
+            val slotActive =
+                function.binary(
+                    SpirvOp.U_LESS_THAN,
+                    boolType,
+                    module.constantUint(slot),
+                    clusterLightCount,
+                )
+            val anyPunctual = function.fOrdGreaterThan(boolType, punctualCount, const(0.5f))
+            val active =
+                function.select(
+                    floatType,
+                    function.binary(SpirvOp.LOGICAL_AND, boolType, slotActive, anyPunctual),
+                    const(1f),
+                    const(0f),
+                )
+            val radiance =
+                function.vectorTimesScalar(
+                    vec3Type,
+                    xyz(colorIntensity),
+                    function.fMul(floatType, component(colorIntensity, 3), attenuation),
+                )
+            outgoing = function.fAdd(vec3Type, outgoing, brdfContribution(lightDir, radiance, active))
         }
 
         val ambientSky =
@@ -1310,6 +1850,197 @@ public object VulkanShaders {
                 listOf(component(color, 0), component(color, 1), component(color, 2), alpha),
             )
         function.store(outColor, finalColor)
+        function.returnVoid()
+        function.finish()
+        return module.build()
+    }
+
+    /**
+     * Shadow-cascade vertex: world position from the push model matrix,
+     * projected by cascadeViewProjection[cascade] where cascade comes
+     * from push emissive.w, through the Vulkan clip correction. Only
+     * gl_Position is written; the depth attachment does the rest.
+     */
+    public fun shadowVertex(apiVersion: VulkanVersion = VulkanVersion(1, 0, 0)): IntArray {
+        val module = SpirvAssembler(VulkanShaderLayout.spirvVersionWord(apiVersion))
+        module.capability(SpirvEnum.CAPABILITY_SHADER)
+        module.capability(SpirvEnum.CAPABILITY_MATRIX)
+        val floatType = module.typeFloat()
+        val boolType = module.typeBool()
+        val vec3Type = module.typeVector(floatType, 3)
+        val vec4Type = module.typeVector(floatType, 4)
+        val mat4Type = module.typeMatrix(vec4Type, 4)
+        val blocks = declareBlocks(module)
+        val inPosition = module.globalVariable(SpirvEnum.STORAGE_INPUT, vec3Type, "aPosition")
+        module.decorate(inPosition, SpirvEnum.DECORATION_LOCATION, 0)
+        val inNormal = module.globalVariable(SpirvEnum.STORAGE_INPUT, vec3Type, "aNormal")
+        module.decorate(inNormal, SpirvEnum.DECORATION_LOCATION, 1)
+        val inUv = module.globalVariable(SpirvEnum.STORAGE_INPUT, module.typeVector(floatType, 2), "aUv")
+        module.decorate(inUv, SpirvEnum.DECORATION_LOCATION, 2)
+        val inTangent = module.globalVariable(SpirvEnum.STORAGE_INPUT, vec3Type, "aTangent")
+        module.decorate(inTangent, SpirvEnum.DECORATION_LOCATION, 3)
+        val inColor = module.globalVariable(SpirvEnum.STORAGE_INPUT, vec4Type, "aColor")
+        module.decorate(inColor, SpirvEnum.DECORATION_LOCATION, 4)
+        val glPosition = module.globalVariable(SpirvEnum.STORAGE_OUTPUT, vec4Type, "gl_Position")
+        module.decorate(glPosition, SpirvEnum.DECORATION_BUILT_IN, SpirvEnum.BUILT_IN_POSITION)
+        val function = module.function(ENTRY_POINT)
+        module.entryPoint(
+            SpirvEnum.EXEC_VERTEX,
+            function.functionId,
+            ENTRY_POINT,
+            listOf(
+                blocks.uniformVariable,
+                blocks.pushVariable,
+                inPosition,
+                inNormal,
+                inUv,
+                inTangent,
+                inColor,
+                glPosition,
+            ),
+        )
+        function.label()
+        val position = function.load(vec3Type, inPosition)
+        val model =
+            loadMember(module, function, SpirvEnum.STORAGE_PUSH_CONSTANT, mat4Type, blocks.pushVariable, 0)
+        val emissive =
+            loadMember(module, function, SpirvEnum.STORAGE_PUSH_CONSTANT, vec4Type, blocks.pushVariable, 3)
+        val cascadeFloat = function.extract(floatType, emissive, 3)
+        val localPosition =
+            function.construct(
+                vec4Type,
+                listOf(
+                    function.extract(floatType, position, 0),
+                    function.extract(floatType, position, 1),
+                    function.extract(floatType, position, 2),
+                    module.constantFloat(1f),
+                ),
+            )
+        val worldPosition = function.matrixTimesVector(vec4Type, model, localPosition)
+        // Select the cascade matrix by index (unrolled select chain).
+        var clip: Int? = null
+        for (cascade in 0 until VulkanShaderLayout.SHADOW_CASCADES) {
+            val cascadeMatrix =
+                loadArrayElement(module, function, mat4Type, blocks.uniformVariable, 11, cascade)
+            val cascadeClip = function.matrixTimesVector(vec4Type, cascadeMatrix, worldPosition)
+            val isSelected =
+                function.binary(
+                    SpirvOp.F_ORD_EQUAL,
+                    boolType,
+                    cascadeFloat,
+                    module.constantFloat(cascade.toFloat()),
+                )
+            clip =
+                if (clip == null) {
+                    cascadeClip
+                } else {
+                    function.select(vec4Type, isSelected, cascadeClip, clip)
+                }
+        }
+        // Vulkan clip correction: y -> -y, z -> 0.5z + 0.5.
+        val corrected =
+            function.construct(
+                vec4Type,
+                listOf(
+                    function.extract(floatType, clip!!, 0),
+                    function.fNegate(floatType, function.extract(floatType, clip, 1)),
+                    function.fAdd(
+                        floatType,
+                        function.fMul(
+                            floatType,
+                            function.extract(floatType, clip, 2),
+                            module.constantFloat(0.5f),
+                        ),
+                        function.fMul(
+                            floatType,
+                            function.extract(floatType, clip, 3),
+                            module.constantFloat(0.5f),
+                        ),
+                    ),
+                    function.extract(floatType, clip, 3),
+                ),
+            )
+        function.store(glPosition, corrected)
+        function.returnVoid()
+        function.finish()
+        return module.build()
+    }
+
+    /** Empty fragment for depth-only passes (shadow cascades). */
+    public fun depthOnlyFragment(apiVersion: VulkanVersion = VulkanVersion(1, 0, 0)): IntArray {
+        val module = SpirvAssembler(VulkanShaderLayout.spirvVersionWord(apiVersion))
+        module.capability(SpirvEnum.CAPABILITY_SHADER)
+        val function = module.function(ENTRY_POINT)
+        module.entryPoint(
+            SpirvEnum.EXEC_FRAGMENT,
+            function.functionId,
+            ENTRY_POINT,
+            emptyList(),
+        )
+        module.executionMode(function.functionId, SpirvEnum.MODE_ORIGIN_UPPER_LEFT)
+        function.label()
+        function.returnVoid()
+        function.finish()
+        return module.build()
+    }
+
+    /**
+     * ID-picking fragment: writes the 24-bit instance id from push
+     * constants (material.w, 1-based; 0 = nothing) as an RGB colour.
+     * No lighting, no texture — depth testing alone decides the winner,
+     * which is what makes ID picking occlusion-exact. The target must
+     * be an UNORM format so the encoding survives readback byte-exact.
+     */
+    public fun idFragment(apiVersion: VulkanVersion = VulkanVersion(1, 0, 0)): IntArray {
+        val module = SpirvAssembler(VulkanShaderLayout.spirvVersionWord(apiVersion))
+        module.capability(SpirvEnum.CAPABILITY_SHADER)
+        module.capability(SpirvEnum.CAPABILITY_MATRIX)
+        val floatType = module.typeFloat()
+        val vec4Type = module.typeVector(floatType, 4)
+        val blocks = declareBlocks(module, includeUniform = false)
+        val outColor = module.globalVariable(SpirvEnum.STORAGE_OUTPUT, vec4Type, "fragColor")
+        module.decorate(outColor, SpirvEnum.DECORATION_LOCATION, 0)
+        val function = module.function(ENTRY_POINT)
+        module.entryPoint(
+            SpirvEnum.EXEC_FRAGMENT,
+            function.functionId,
+            ENTRY_POINT,
+            listOf(blocks.pushVariable, outColor),
+        )
+        module.executionMode(function.functionId, SpirvEnum.MODE_ORIGIN_UPPER_LEFT)
+        function.label()
+        val material =
+            loadMember(module, function, SpirvEnum.STORAGE_PUSH_CONSTANT, vec4Type, blocks.pushVariable, 2)
+        val id = function.extract(floatType, material, 3)
+        // r = floor(id / 65536), g = floor(mod(id, 65536) / 256),
+        // b = mod(id, 256); each scaled to [0, 1] for UNORM storage.
+        val extInst = module.importGlslStd450()
+
+        fun channel(divisor: Float): Int {
+            val divided =
+                function.fDiv(floatType, id, module.constantFloat(divisor))
+            val floored =
+                function.extInst(floatType, extInst, GlslStd450.FLOOR, divided)
+            val wrapped =
+                function.binary(
+                    SpirvOp.F_MOD,
+                    floatType,
+                    floored,
+                    module.constantFloat(256f),
+                )
+            return function.fDiv(floatType, wrapped, module.constantFloat(255f))
+        }
+        val color =
+            function.construct(
+                vec4Type,
+                listOf(
+                    channel(65536f),
+                    channel(256f),
+                    channel(1f),
+                    module.constantFloat(1f),
+                ),
+            )
+        function.store(outColor, color)
         function.returnVoid()
         function.finish()
         return module.build()
