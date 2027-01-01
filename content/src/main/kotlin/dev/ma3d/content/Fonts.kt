@@ -181,65 +181,77 @@ public class TrueTypeFont private constructor(
         val reader = BinaryReader(bytes, offset)
         val contourCount = reader.readSignedShortBE()
         reader.skip(8)
-        if (contourCount >= 0) {
-            val endPoints = IntArray(contourCount) { reader.readShortBE() }
-            val instructionLength = reader.readShortBE()
-            reader.skip(instructionLength)
-            val pointCount = if (contourCount == 0) 0 else endPoints[contourCount - 1] + 1
-            val flags = IntArray(pointCount)
-            var flagIndex = 0
-            while (flagIndex < pointCount) {
-                val flag = reader.readByte()
-                flags[flagIndex++] = flag
-                if (flag and 0x08 != 0) {
-                    val repeat = reader.readByte()
-                    repeat(repeat) {
-                        if (flagIndex < pointCount) flags[flagIndex++] = flag
-                    }
+        if (contourCount >= 0) return readSimpleGlyph(reader, contourCount)
+        return readCompositeGlyph(reader, depth)
+    }
+
+    private fun readSimpleGlyph(
+        reader: BinaryReader,
+        contourCount: Int,
+    ): List<List<GlyphPoint>> {
+        val endPoints = IntArray(contourCount) { reader.readShortBE() }
+        val instructionLength = reader.readShortBE()
+        reader.skip(instructionLength)
+        val pointCount = if (contourCount == 0) 0 else endPoints[contourCount - 1] + 1
+        val flags = IntArray(pointCount)
+        var flagIndex = 0
+        while (flagIndex < pointCount) {
+            val flag = reader.readByte()
+            flags[flagIndex++] = flag
+            if (flag and 0x08 != 0) {
+                val repeat = reader.readByte()
+                repeat(repeat) {
+                    if (flagIndex < pointCount) flags[flagIndex++] = flag
                 }
             }
-            val xs = IntArray(pointCount)
-            var x = 0
-            for (i in 0 until pointCount) {
-                val flag = flags[i]
-                when {
-                    flag and 0x02 != 0 -> {
-                        val delta = reader.readByte()
-                        x += if (flag and 0x10 != 0) delta else -delta
-                    }
-                    flag and 0x10 == 0 -> x += reader.readSignedShortBE()
-                }
-                xs[i] = x
-            }
-            val ys = IntArray(pointCount)
-            var y = 0
-            for (i in 0 until pointCount) {
-                val flag = flags[i]
-                when {
-                    flag and 0x04 != 0 -> {
-                        val delta = reader.readByte()
-                        y += if (flag and 0x20 != 0) delta else -delta
-                    }
-                    flag and 0x20 == 0 -> y += reader.readSignedShortBE()
-                }
-                ys[i] = y
-            }
-            val contours = mutableListOf<List<GlyphPoint>>()
-            var start = 0
-            for (contour in 0 until contourCount) {
-                val end = endPoints[contour]
-                val points =
-                    (start..end).map { index ->
-                        GlyphPoint(
-                            Vec2(xs[index].toFloat(), ys[index].toFloat()),
-                            flags[index] and 0x01 != 0,
-                        )
-                    }
-                contours.add(points)
-                start = end + 1
-            }
-            return contours
         }
+        val xs = IntArray(pointCount)
+        var x = 0
+        for (i in 0 until pointCount) {
+            val flag = flags[i]
+            when {
+                flag and 0x02 != 0 -> {
+                    val delta = reader.readByte()
+                    x += if (flag and 0x10 != 0) delta else -delta
+                }
+                flag and 0x10 == 0 -> x += reader.readSignedShortBE()
+            }
+            xs[i] = x
+        }
+        val ys = IntArray(pointCount)
+        var y = 0
+        for (i in 0 until pointCount) {
+            val flag = flags[i]
+            when {
+                flag and 0x04 != 0 -> {
+                    val delta = reader.readByte()
+                    y += if (flag and 0x20 != 0) delta else -delta
+                }
+                flag and 0x20 == 0 -> y += reader.readSignedShortBE()
+            }
+            ys[i] = y
+        }
+        val contours = mutableListOf<List<GlyphPoint>>()
+        var start = 0
+        for (contour in 0 until contourCount) {
+            val end = endPoints[contour]
+            val points =
+                (start..end).map { index ->
+                    GlyphPoint(
+                        Vec2(xs[index].toFloat(), ys[index].toFloat()),
+                        flags[index] and 0x01 != 0,
+                    )
+                }
+            contours.add(points)
+            start = end + 1
+        }
+        return contours
+    }
+
+    private fun readCompositeGlyph(
+        reader: BinaryReader,
+        depth: Int,
+    ): List<List<GlyphPoint>> {
         val contours = mutableListOf<List<GlyphPoint>>()
         var flags: Int
         do {
