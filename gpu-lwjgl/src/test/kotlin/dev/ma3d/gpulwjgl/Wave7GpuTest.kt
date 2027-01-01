@@ -93,6 +93,7 @@ public class Wave7GpuTest {
         // top-left (0,0), top-right (1,0), bottom-left (0,1),
         // bottom-right (1,1) — the last is the centroid-weighted
         // midpoint of the overshoot edge, inside the triangle.
+
         fun uvAt(
             clipX: Float,
             clipY: Float,
