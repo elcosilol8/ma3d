@@ -40,3 +40,16 @@ tools/test.sh :samples:puzzle-game:test
 Covers campaign completion + determinism, validation of every level,
 renderer/camera/lighting, HUD screens, save migration, achievements,
 replay/ghost verification, star gates, and the Rotlang menus.
+
+## Wave 6 — five worlds, daily, generator, endless
+
+The campaign is now twenty levels in five worlds (adding Frostveil
+and Skyfall). `PuzzleDaily` derives a daily challenge + modifier from
+the date, grades medals, and tracks streaks. `PuzzleGenerator`
+composes seeded levels from proven segments and only returns ones the
+validator and autopilot both prove solvable. `puzzle/endless.rot` is a
+complete endless arena-platformer in Rotlang (rooms, power-ups, combo
+scoring, the Star Warden boss every fifth room, achievements, save
+migration) with `PuzzleEndlessHost` + autopilot as its shell. The
+Rotlang menus gained world map, achievements, daily and help screens
+with EN/ES localization.

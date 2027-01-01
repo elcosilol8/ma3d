@@ -1,8 +1,10 @@
 package dev.ma3d.sample.puzzle
 
 /*
- * The 2D flagship campaign: the three original levels plus nine hand-built
- * ones, grouped into three worlds with themes, hints and par times.
+ * The 2D flagship campaign: twenty hand-built levels in five worlds
+ * (Meadow, Cavern, Ember Deep, Frostveil, Skyfall) with themes, hints,
+ * par times and star gates. Wave 6 added Frostveil and Skyfall; the
+ * endless Rotlang mode and the seeded generator live beside this file.
  *
  * Design rules every level obeys (enforced by [PuzzleLevelValidator] and
  * the autopilot campaign test):
@@ -32,6 +34,8 @@ public enum class PuzzleTheme(
     MEADOW("Meadow", "#7ec8e3", "#dff5e1", "#5da85f", "#ffd24d", 0.92f),
     CAVERN("Cavern", "#14101d", "#2a2340", "#4b3d70", "#9d7bff", 0.38f),
     EMBER("Ember Deep", "#1a0f14", "#3a1620", "#6e2f2f", "#ff7a33", 0.52f),
+    FROST("Frostveil", "#0d1b2e", "#bfe6ff", "#7fb6d9", "#e8fbff", 0.78f),
+    SKY("Skyfall", "#2a1a4a", "#ffb37a", "#8a6fd9", "#ffd24d", 0.88f),
 }
 
 /** One campaign level: definition plus presentation metadata. */
@@ -58,7 +62,7 @@ public data class CampaignReport(
 )
 
 public object PuzzleCampaign {
-    /** All twelve levels in play order (worlds of four). */
+    /** All twenty levels in play order (five worlds of four). */
     public val LEVELS: List<CampaignLevel> =
         listOf(
             CampaignLevel(
@@ -282,11 +286,210 @@ public object PuzzleCampaign {
                 hint = "Everything you learned, one last door.",
                 starGate = 10,
             ),
+            // --- World 4: Frostveil -------------------------------------
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "First Frost",
+                        parTicks = 60 * 50,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*..............*..............",
+                                ".........###............###.............",
+                                "........................................",
+                                "..P.....K...........C.............D.....",
+                                "###############..################D...G..",
+                                "###############^^################D######",
+                                "##################################D#####",
+                            ),
+                    ),
+                world = 4,
+                theme = PuzzleTheme.FROST,
+                hint = "Ice remembers every footstep. The checkpoint does too.",
+                starGate = 12,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Frozen Bridge",
+                        parTicks = 60 * 55,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                ".....**.....................**..........",
+                                "....####...................####.........",
+                                "........................................",
+                                "..P....S.................B........G.....",
+                                "#########================###############",
+                                "#########^^^^^^^^^^^^^^^^###############",
+                            ),
+                    ),
+                world = 4,
+                theme = PuzzleTheme.FROST,
+                hint = "The switch thaws what the cold sealed.",
+                starGate = 14,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Crate Glacier",
+                        parTicks = 60 * 55,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                ".........................*..............",
+                                "........................###.............",
+                                "........................................",
+                                "..P......B..........K.............D.....",
+                                "#################..##############D...G..",
+                                "#################..#####################",
+                            ),
+                    ),
+                world = 4,
+                theme = PuzzleTheme.FROST,
+                hint = "Crates slide less than pride. Push, then climb.",
+                starGate = 16,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Aurora Gate",
+                        parTicks = 60 * 70,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                ".....**...........*...........**........",
+                                "....####.........###.........####.......",
+                                "........................................",
+                                "..P..K.S.............C....B.......D....",
+                                "#########=====###################D...G..",
+                                "#########^^^^^###################D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 4,
+                theme = PuzzleTheme.FROST,
+                hint = "Everything, colder. The aurora is watching.",
+                starGate = 18,
+            ),
+            // --- World 5: Skyfall ---------------------------------------
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Cloud Steps",
+                        parTicks = 60 * 55,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "..P.....................................",
+                                "######..................................",
+                                "............*...........................",
+                                "...........###..........*...............",
+                                "........................###.............",
+                                "............K...........................",
+                                "##################..###########D...G....",
+                                "##################^^###########D########",
+                                "################################D#######",
+                            ),
+                    ),
+                world = 5,
+                theme = PuzzleTheme.SKY,
+                hint = "Fall with purpose; the sky catches no one.",
+                starGate = 20,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Sky Bridge",
+                        parTicks = 60 * 60,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "...............*...........*............",
+                                "..............###.........###...........",
+                                "........................................",
+                                "..P......S..........B.............G.....",
+                                "##########================##############",
+                                "##########^^^^^^^^^^^^^^^^##############",
+                            ),
+                    ),
+                world = 5,
+                theme = PuzzleTheme.SKY,
+                hint = "One bridge between you and the long way down.",
+                starGate = 22,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Star Vault",
+                        parTicks = 60 * 65,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....B.......K......C..........D.....",
+                                "#################..##############D...G..",
+                                "#################^^##############D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 5,
+                theme = PuzzleTheme.SKY,
+                hint = "Crate, key, checkpoint, door — among the stars.",
+                starGate = 24,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Dawn Above",
+                        parTicks = 60 * 80,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                ".....**...........*...........**........",
+                                "....####.........###.........####.......",
+                                "........................................",
+                                "..P..K.S.............C....B.......D....",
+                                "#########=====###################D...G..",
+                                "#########^^^^^###################D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 5,
+                theme = PuzzleTheme.SKY,
+                hint = "The last door opens over the whole world.",
+                starGate = 26,
+            ),
         )
 
     public fun levelCount(): Int = LEVELS.size
 
     public fun levelsInWorld(world: Int): List<CampaignLevel> = LEVELS.filter { it.world == world }
+
+    /** Number of worlds in the campaign (levels are grouped by four). */
+    public fun worldCount(): Int = LEVELS.maxOf { it.world }
+
+    /** Theme of a 1-based world, for the world-map screen and renderer. */
+    public fun themeOfWorld(world: Int): PuzzleTheme = LEVELS.firstOrNull { it.world == world }?.theme ?: PuzzleTheme.MEADOW
+
+    /** Stars available inside one world (world-map completion rings). */
+    public fun starsAvailableInWorld(world: Int): Int =
+        levelsInWorld(world).sumOf { level ->
+            level.definition.rows.sumOf { row -> row.count { it == '*' } }
+        }
+
+    /** First level index of a 1-based world, or -1 when unknown. */
+    public fun firstLevelOfWorld(world: Int): Int = LEVELS.indexOfFirst { it.world == world }
 
     public fun totalStarsAvailable(): Int =
         LEVELS.sumOf { level ->
