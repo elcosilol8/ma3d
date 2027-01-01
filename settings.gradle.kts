@@ -2,6 +2,8 @@ pluginManagement {
     repositories {
         gradlePluginPortal()
         mavenCentral()
+        // Android Gradle Plugin (kmp-core androidTarget gate).
+        google()
     }
 }
 
