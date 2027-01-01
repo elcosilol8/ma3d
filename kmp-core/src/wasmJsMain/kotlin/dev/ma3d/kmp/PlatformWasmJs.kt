@@ -12,3 +12,5 @@ public actual fun platformEndianness(): PlatformEndianness = PlatformEndianness.
 
 /** performance.now(): monotonic, sub-millisecond, scaled to nanoseconds. */
 public actual fun monotonicNanos(): Long = (performanceNowMillis() * 1_000_000.0).toLong()
+
+public actual fun platformKind(): PlatformKind = PlatformKind.WEB_WASM

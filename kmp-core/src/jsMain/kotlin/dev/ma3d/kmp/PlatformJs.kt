@@ -19,3 +19,5 @@ public actual fun platformEndianness(): PlatformEndianness = PlatformEndianness.
  * Values are scaled to nanoseconds to match the other targets.
  */
 public actual fun monotonicNanos(): Long = (Date.now() * 1_000_000.0).toLong()
+
+public actual fun platformKind(): PlatformKind = PlatformKind.WEB_JS

@@ -16,3 +16,5 @@ public actual fun platformEndianness(): PlatformEndianness =
     }
 
 public actual fun monotonicNanos(): Long = System.nanoTime()
+
+public actual fun platformKind(): PlatformKind = PlatformKind.DESKTOP_JVM
