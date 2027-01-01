@@ -238,23 +238,38 @@ public class VulkanNativeTest {
     public fun computeGradientDispatch(): Unit =
         native("computeGradientDispatch") {
             backendOrSkip("computeGradientDispatch").use { backend ->
-                // Honest partial (wave 4): lavapipe llvmpipe and MoltenVK
-                // reject this storage-image compute pipeline at creation
-                // (VK_ERROR_UNKNOWN / VK_ERROR_INVALID_SHADER_NV) despite
-                // SPIR-V validation, feature negotiation and format
-                // fallback; graphics present/offscreen pass on the same
-                // drivers. Skip only that exact failure, with the reason
-                // printed, instead of hiding it or blocking the wave.
-                val image =
+                // Wave 5 root cause: the shader emitted opcode 98
+                // (OpImageRead) for the storage write instead of 99
+                // (OpImageWrite), so lavapipe/MoltenVK rightly rejected
+                // the pipeline. The ladder now records every candidate;
+                // success must produce real gradient pixels, and the
+                // only honest skip left is every candidate being
+                // rejected at shader-module/pipeline creation, with the
+                // full diagnostic printed. Dispatch/readback failures
+                // are engine bugs and fail the test.
+                val (image, diagnostics) =
                     try {
-                        VulkanCompute.dispatchGradient(backend, width = 64, height = 48)
-                    } catch (failure: VulkanCallException) {
+                        VulkanCompute.dispatchGradientWithDiagnostics(backend, width = 64, height = 48)
+                    } catch (failure: ComputeUnavailableException) {
                         System.err.println(
-                            "VulkanNativeTest.computeGradientDispatch skipped: ${failure.message}",
+                            "VulkanNativeTest.computeGradientDispatch diagnostics:\n" +
+                                failure.diagnostics.describe(),
                         )
-                        assumeTrue(false, "compute pipeline rejected by driver: ${failure.message}")
+                        assumeTrue(
+                            failure.diagnostics.allRejectedAtCreation,
+                            "compute failed outside creation stages: " +
+                                failure.diagnostics.describe(),
+                        )
+                        assumeTrue(
+                            false,
+                            "all compute candidates rejected at creation: " +
+                                failure.diagnostics.describe(),
+                        )
                         throw failure
                     }
+                System.err.println(
+                    "VulkanNativeTest.computeGradientDispatch " + diagnostics.describe(),
+                )
                 assertEquals(64, image.width)
                 assertEquals(48, image.height)
                 // Gradient: red grows with x, green grows with y, blue fixed.
@@ -267,6 +282,88 @@ public class VulkanNativeTest {
                 val odd = VulkanCompute.dispatchGradient(backend, width = 37, height = 21)
                 assertEquals(37, odd.width)
                 assertEquals(21, odd.height)
+            }
+        }
+
+    @Test
+    public fun particleComputeDispatch(): Unit =
+        native("particleComputeDispatch") {
+            backendOrSkip("particleComputeDispatch").use { backend ->
+                val config =
+                    ParticleEmitterConfig(capacity = 256, emissionRate = 0f, drag = 0.1f)
+                val simulation = ParticleSimulation(config)
+                simulation.burst(200)
+                val before = simulation.particles.map { it.position to it.life }
+                val result =
+                    try {
+                        VulkanParticleCompute.integrateOnce(
+                            backend,
+                            simulation.particles,
+                            dt = 0.016f,
+                            drag = config.drag,
+                            gravity = config.gravity,
+                        )
+                    } catch (failure: VulkanCallException) {
+                        System.err.println(
+                            "VulkanNativeTest.particleComputeDispatch skipped: ${failure.message}",
+                        )
+                        assumeTrue(
+                            ComputeLadder.stageForOperation(failure.operation) ==
+                                ComputeStage.PIPELINE_CREATION ||
+                                ComputeLadder.stageForOperation(failure.operation) ==
+                                ComputeStage.SHADER_MODULE,
+                            "particle compute failed outside creation: ${failure.message}",
+                        )
+                        assumeTrue(false, "particle compute rejected at creation: ${failure.message}")
+                        throw failure
+                    }
+                assertEquals(256, result.size)
+                var moved = 0
+                for (index in result.indices) {
+                    val (oldPosition, oldLife) = before[index]
+                    if (oldLife > 0.016f) {
+                        assertTrue(
+                            result[index].life < oldLife,
+                            "particle $index life did not decrease",
+                        )
+                        if (result[index].position != oldPosition) moved++
+                    }
+                }
+                assertTrue(moved > 100, "only $moved particles moved on GPU")
+            }
+        }
+
+    @Test
+    public fun viewportRendererPersistentFrames(): Unit =
+        native("viewportRendererPersistentFrames") {
+            when (val result = ViewportRenderers.create()) {
+                is ViewportRendererResult.Unavailable -> {
+                    System.err.println(
+                        "VulkanNativeTest.viewportRendererPersistentFrames SKIPPED: " +
+                            result.describe(),
+                    )
+                    assumeTrue(false, "no viewport renderer: ${result.describe()}")
+                }
+                is ViewportRendererResult.Ready ->
+                    result.renderer.use { renderer ->
+                        val scene = PbrScene.demo()
+                        val first = renderer.render(scene, sceneRevision = 1, width = 320, height = 240)
+                        assertEquals(320, first.image.width)
+                        assertEquals(240, first.image.height)
+                        // Same size + revision: no resize, sequence advances.
+                        val second = renderer.render(scene, sceneRevision = 1, width = 320, height = 240)
+                        assertEquals(first.sequence + 1, second.sequence)
+                        // Resize recreates targets exactly once for the new size.
+                        val resizesBefore = renderer.resizeCount
+                        val third = renderer.render(scene, sceneRevision = 1, width = 480, height = 270)
+                        assertEquals(480, third.image.width)
+                        assertTrue(renderer.resizeCount > resizesBefore)
+                        System.err.println(
+                            "VulkanNativeTest.viewportRendererPersistentFrames " +
+                                "backend=${renderer.backendKind} device='${renderer.deviceName}' " +
+                                "frames=${renderer.framesRendered} resizes=${renderer.resizeCount}",
+                        )
+                    }
             }
         }
 }

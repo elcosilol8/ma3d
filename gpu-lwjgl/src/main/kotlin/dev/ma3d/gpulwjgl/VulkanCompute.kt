@@ -53,6 +53,7 @@ public object VulkanComputeShaders {
         imageFormat: Int = IMAGE_FORMAT_RGBA8,
         extentWidth: Float = 64f,
         extentHeight: Float = 48f,
+        writeOnly: Boolean = true,
     ): IntArray {
         require(imageFormat == IMAGE_FORMAT_RGBA8 || imageFormat == IMAGE_FORMAT_RGBA16F) {
             "gradient storage image format must be Rgba8 or Rgba16f, got $imageFormat"
@@ -88,9 +89,18 @@ public object VulkanComputeShaders {
             module.globalVariable(SpirvEnum.STORAGE_UNIFORM_CONSTANT, imageType, "gradientImage")
         module.decorate(imageVariable, SpirvEnum.DECORATION_DESCRIPTOR_SET, 0)
         module.decorate(imageVariable, SpirvEnum.DECORATION_BINDING, IMAGE_BINDING)
-        // No NonReadable/NonWritable decoration: NonWritable (24) means
-        // read-only in SPIR-V and made OpImageWrite invalid (lavapipe
-        // rejected the module at vkCreateComputePipelines, VK_ERROR_UNKNOWN).
+        if (writeOnly) {
+            // The shader only writes, so declare NonReadable (25): the
+            // write-only access decoration. NonWritable (24) would mean
+            // read-only and make OpImageWrite invalid (that was a wave-4
+            // rejection), while no decoration at all forces drivers to
+            // assume read+write — SPIRV-Cross/MoltenVK then requests a
+            // Metal read-write texture and Mesa takes its read-write
+            // image path, both stricter than this shader needs. The
+            // ladder in VulkanComputeDiagnostics still tries the
+            // undecorated variant last, in case a driver mishandles it.
+            module.decorate(imageVariable, DECORATION_NON_READABLE)
+        }
 
         val globalId = module.globalVariable(SpirvEnum.STORAGE_INPUT, uvec3Type, "gl_GlobalInvocationID")
         module.decorate(globalId, SpirvEnum.DECORATION_BUILT_IN, 28)
@@ -141,7 +151,7 @@ public object VulkanComputeShaders {
                 listOf(red, green, module.constantFloat(0.25f), module.constantFloat(1f)),
             )
         val image = function.load(imageType, imageVariable)
-        function.emit(SpirvOp.IMAGE_WRITE, image, coordinate, color)
+        function.emit(SpirvAssembler.OP_IMAGE_WRITE, image, coordinate, color)
         function.returnVoid()
         function.finish()
         return module.build()
@@ -152,6 +162,12 @@ public object VulkanComputeShaders {
 
     /** SPIR-V Capability StorageImageExtendedFormats. */
     public const val CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS: Int = 49
+
+    /** SPIR-V Decoration NonReadable: the shader never reads the image. */
+    public const val DECORATION_NON_READABLE: Int = 25
+
+    /** SPIR-V Decoration NonWritable: the shader never writes the image. */
+    public const val DECORATION_NON_WRITABLE: Int = 24
 
     public const val PUSH_CONSTANT_BYTES: Int = 16
 }
@@ -262,86 +278,162 @@ public object VulkanCompute {
 
     /**
      * Dispatches the gradient compute shader into a storage image and
-     * reads it back. The image is rounded up to workgroup multiples and
-     * cropped to [width]x[height] in the returned pixels.
+     * reads it back, walking the [ComputeLadder] until a candidate
+     * produces pixels. The image is rounded up to workgroup multiples
+     * and cropped to [width]x[height] in the returned pixels.
+     *
+     * Throws [ComputeUnavailableException] with the full attempt record
+     * when every candidate is rejected — never a silent fallback image.
      */
-    @Suppress("LongMethod")
     public fun dispatchGradient(
         backend: VulkanBackend,
         width: Int,
         height: Int,
-    ): RgbaImage {
+    ): RgbaImage = dispatchGradientWithDiagnostics(backend, width, height).first
+
+    /** Ladder run with its diagnostics, for tests and the editor stats. */
+    public fun dispatchGradientWithDiagnostics(
+        backend: VulkanBackend,
+        width: Int,
+        height: Int,
+    ): Pair<RgbaImage, ComputeDiagnostics> {
         require(width > 0 && height > 0) { "extent must be positive" }
 
         fun storageAndTransfer(format: Int): Boolean =
             VulkanImages.formatSupportsStorageImage(backend, format) &&
                 VulkanImages.formatSupportsTransferSource(backend, format)
-        val storageFormat =
-            chooseStorageFormat(
-                rgba8StorageAndTransfer = storageAndTransfer(VK10.VK_FORMAT_R8G8B8A8_UNORM),
-                extendedFormatsEnabled = backend.features.shaderStorageImageExtendedFormats,
-                rgba16fStorageAndTransfer = storageAndTransfer(VK10.VK_FORMAT_R16G16B16A16_SFLOAT),
-            ) ?: throw VulkanCallException(
-                "no storage-image format (R8G8B8A8_UNORM extended=" +
-                    "${backend.features.shaderStorageImageExtendedFormats}, " +
-                    "R16G16B16A16_SFLOAT fallback) on device '${backend.deviceInfo.name}'",
-                VK10.VK_ERROR_FORMAT_NOT_SUPPORTED,
+        val rgba16f = storageAndTransfer(VK10.VK_FORMAT_R16G16B16A16_SFLOAT)
+        val rgba8 = storageAndTransfer(VK10.VK_FORMAT_R8G8B8A8_UNORM)
+        val extended = backend.features.shaderStorageImageExtendedFormats
+        val candidates =
+            ComputeLadder.candidates(
+                deviceApiVersion = backend.features.apiVersion,
+                extendedFormatsEnabled = extended,
+                rgba16fStorageAndTransfer = rgba16f,
+                rgba8StorageAndTransfer = rgba8,
             )
-        val spirvImageFormat =
-            if (storageFormat == VK10.VK_FORMAT_R8G8B8A8_UNORM) {
-                VulkanComputeShaders.IMAGE_FORMAT_RGBA8
-            } else {
-                VulkanComputeShaders.IMAGE_FORMAT_RGBA16F
+        val attempts = mutableListOf<ComputeAttempt>()
+        if (candidates.isEmpty()) {
+            attempts +=
+                ComputeAttempt(
+                    candidate =
+                        ComputeCandidate(
+                            VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
+                            VulkanComputeShaders.IMAGE_FORMAT_RGBA16F,
+                            backend.features.apiVersion,
+                            writeOnly = true,
+                        ),
+                    stage = ComputeStage.FORMAT_NEGOTIATION,
+                    result = VK10.VK_ERROR_FORMAT_NOT_SUPPORTED,
+                    detail =
+                        "no storage+transfer format: rgba16f=$rgba16f rgba8=$rgba8 " +
+                            "extendedFormats=$extended on '${backend.deviceInfo.name}'",
+                )
+        }
+        for (candidate in candidates) {
+            try {
+                val image = dispatchGradientCandidate(backend, candidate, width, height)
+                attempts +=
+                    ComputeAttempt(candidate, ComputeStage.SUCCEEDED, VK10.VK_SUCCESS, "readback verified")
+                return image to diagnostics(backend, extended, rgba16f, rgba8, attempts)
+            } catch (failure: VulkanCallException) {
+                attempts +=
+                    ComputeAttempt(
+                        candidate = candidate,
+                        stage = ComputeLadder.stageForOperation(failure.operation),
+                        result = failure.result,
+                        detail = failure.message ?: failure.operation,
+                    )
+                System.err.println(
+                    "VulkanCompute candidate rejected: ${attempts.last().describe()}",
+                )
             }
-        val bytesPerPixel = if (storageFormat == VK10.VK_FORMAT_R8G8B8A8_UNORM) 4 else 8
+        }
+        throw ComputeUnavailableException(diagnostics(backend, extended, rgba16f, rgba8, attempts))
+    }
+
+    private fun diagnostics(
+        backend: VulkanBackend,
+        extended: Boolean,
+        rgba16f: Boolean,
+        rgba8: Boolean,
+        attempts: List<ComputeAttempt>,
+    ): ComputeDiagnostics =
+        ComputeDiagnostics(
+            deviceName = backend.deviceInfo.name,
+            deviceApiVersion = backend.features.apiVersion,
+            extendedFormatsEnabled = extended,
+            rgba16fStorageAndTransfer = rgba16f,
+            rgba8StorageAndTransfer = rgba8,
+            attempts = attempts.toList(),
+        )
+
+    /**
+     * One ladder candidate end to end: image, module, pipeline, dispatch
+     * with precise compute barriers, copy to host buffer, crop. Every
+     * native object is released on every path, including the rejection
+     * paths the ladder exists for.
+     */
+    @Suppress("LongMethod")
+    private fun dispatchGradientCandidate(
+        backend: VulkanBackend,
+        candidate: ComputeCandidate,
+        width: Int,
+        height: Int,
+    ): RgbaImage {
         val (groupsX, groupsY) = VulkanComputeShaders.groupsFor(width, height)
         val paddedWidth = groupsX * VulkanComputeShaders.WORKGROUP_X
         val paddedHeight = groupsY * VulkanComputeShaders.WORKGROUP_Y
+        val bytesPerPixel = candidate.bytesPerPixel
         val image =
             VulkanImages.create(
                 backend,
                 paddedWidth,
                 paddedHeight,
-                storageFormat,
+                candidate.vkFormat,
                 VK10.VK_IMAGE_USAGE_STORAGE_BIT or VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                 "compute-gradient",
             )
-        val shader =
-            VulkanShaderModule.create(
-                backend,
-                ShaderStage.COMPUTE,
-                // SPIR-V 1.0 module: compute needs no 1.3 features, and lavapipe
-                // rejected the 1.6 compute module at pipeline creation in CI.
-                VulkanComputeShaders.gradient(VulkanVersion(1, 0, 0), spirvImageFormat, paddedWidth.toFloat(), paddedHeight.toFloat()),
-                label = "compute-gradient",
-            )
-        val setLayoutDesc = gradientDescriptorLayout()
-        val setLayout = VulkanDescriptorSetLayout.create(backend, setLayoutDesc)
-        val layout =
-            VulkanPipelineLayout.create(
-                backend,
-                listOf(setLayout),
-                emptyList(),
-            )
-        val pool = VulkanDescriptorPool.create(backend, listOf(setLayoutDesc), setsPerLayout = 1)
-        val readback =
-            backend.createBuffer(
-                paddedWidth.toLong() * paddedHeight.toLong() * bytesPerPixel.toLong(),
-                setOf(BufferUsage.TRANSFER_DST),
-                MemoryKind.HOST_COHERENT,
-                "compute-readback",
-            )
+        var shader: VulkanShaderModule? = null
+        var setLayout: VulkanDescriptorSetLayout? = null
+        var layout: VulkanPipelineLayout? = null
+        var pool: VulkanDescriptorPool? = null
+        var readback: VulkanBuffer? = null
         try {
+            shader =
+                VulkanShaderModule.create(
+                    backend,
+                    ShaderStage.COMPUTE,
+                    VulkanComputeShaders.gradient(
+                        candidate.apiVersion,
+                        candidate.spirvImageFormat,
+                        paddedWidth.toFloat(),
+                        paddedHeight.toFloat(),
+                        writeOnly = candidate.writeOnly,
+                    ),
+                    label = "compute-gradient",
+                )
+            val setLayoutDesc = gradientDescriptorLayout()
+            setLayout = VulkanDescriptorSetLayout.create(backend, setLayoutDesc)
+            layout = VulkanPipelineLayout.create(backend, listOf(setLayout), emptyList())
+            pool = VulkanDescriptorPool.create(backend, listOf(setLayoutDesc), setsPerLayout = 1)
+            readback =
+                backend.createBuffer(
+                    paddedWidth.toLong() * paddedHeight.toLong() * bytesPerPixel.toLong(),
+                    setOf(BufferUsage.TRANSFER_DST),
+                    MemoryKind.HOST_COHERENT,
+                    "compute-readback",
+                )
             val pipeline = VulkanComputePipeline.create(backend, shader, layout)
             try {
                 val set = pool.allocate(setLayout)
                 writeStorageImage(backend, set, image.view)
                 backend.submitAndWait { commandBuffer ->
-                    image.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+                    image.transitionPlanned(commandBuffer, ComputeBarriers.beforeDispatch())
                     pipeline.bind(commandBuffer)
                     pipeline.bindDescriptorSet(commandBuffer, set)
                     VK10.vkCmdDispatch(commandBuffer, groupsX, groupsY, 1)
-                    image.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                    image.transitionPlanned(commandBuffer, ComputeBarriers.beforeReadback())
                     MemoryStack.stackPush().use { stack ->
                         val region = VkBufferImageCopy.calloc(1, stack)
                         region.bufferOffset(0).bufferRowLength(0).bufferImageHeight(0)
@@ -398,11 +490,11 @@ public object VulkanCompute {
             }
             return cropped
         } finally {
-            backend.destroyBuffer(readback)
-            pool.close()
-            layout.close()
-            setLayout.close()
-            shader.close()
+            readback?.let { backend.destroyBuffer(it) }
+            pool?.close()
+            layout?.close()
+            setLayout?.close()
+            shader?.close()
             image.close()
         }
     }

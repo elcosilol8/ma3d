@@ -265,6 +265,23 @@ public class VulkanImage internal constructor(
         layout = newLayout
     }
 
+    /**
+     * Records a caller-planned barrier (precise stage/access masks, e.g.
+     * [ComputeBarriers]) and tracks the resulting layout. The plan's old
+     * layout must match the tracked layout, so a stale plan fails here
+     * instead of corrupting synchronization on the device.
+     */
+    public fun transitionPlanned(
+        commandBuffer: VkCommandBuffer,
+        plan: ImageBarrierPlan,
+    ) {
+        require(plan.oldLayout == layout) {
+            "barrier plan oldLayout=${plan.oldLayout} but image '$label' is in layout $layout"
+        }
+        recordBarrier(backend, commandBuffer, handle, aspectMask, plan)
+        layout = plan.newLayout
+    }
+
     override fun close() {
         if (closed) return
         closed = true
@@ -282,7 +299,16 @@ public class VulkanImage internal constructor(
             oldLayout: Int,
             newLayout: Int,
         ) {
-            val plan = ImageBarrierPlanner.plan(oldLayout, newLayout)
+            recordBarrier(backend, commandBuffer, image, aspectMask, ImageBarrierPlanner.plan(oldLayout, newLayout))
+        }
+
+        internal fun recordBarrier(
+            backend: VulkanBackend,
+            commandBuffer: VkCommandBuffer,
+            image: Long,
+            aspectMask: Int,
+            plan: ImageBarrierPlan,
+        ) {
             MemoryStack.stackPush().use { stack ->
                 val barrier =
                     VkImageMemoryBarrier

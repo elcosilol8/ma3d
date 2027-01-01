@@ -216,6 +216,13 @@ public class SpirvAssembler(
     public fun typeStruct(memberTypes: List<Int>): Int =
         type("struct<${memberTypes.joinToString(",")}>", SpirvOp.TYPE_STRUCT, memberTypes.toIntArray())
 
+    /**
+     * Runtime-sized array (SSBO tail member). OpTypeRuntimeArray is 29;
+     * the element type must already exist and the array type needs an
+     * ArrayStride decoration before a driver accepts the block.
+     */
+    public fun typeRuntimeArray(elementType: Int): Int = type("runtimeArray<$elementType>", OP_TYPE_RUNTIME_ARRAY, intArrayOf(elementType))
+
     public fun typePointer(
         storageClass: Int,
         pointeeType: Int,
@@ -259,6 +266,16 @@ public class SpirvAssembler(
         constantCache.getOrPut("i$value") {
             val id = newId()
             typesAndConstants.add(instruction(SpirvOp.CONSTANT, intArrayOf(typeInt(), id, value)))
+            id
+        }
+
+    /** Unsigned 32-bit constant (access-chain indices, comparisons). */
+    public fun constantUint(value: Int): Int =
+        constantCache.getOrPut("u$value") {
+            val id = newId()
+            typesAndConstants.add(
+                instruction(SpirvOp.CONSTANT, intArrayOf(typeInt(signed = false), id, value)),
+            )
             id
         }
 
@@ -371,6 +388,25 @@ public class SpirvAssembler(
     public companion object {
         /** First SPIR-V version whose entry-point interface lists all globals. */
         public const val SPIRV_1_4: Int = 0x00010400
+
+        /** OpTypeRuntimeArray opcode. */
+        public const val OP_TYPE_RUNTIME_ARRAY: Int = 29
+
+        /**
+         * OpImageRead opcode. render-pbr's SpirvOp table labels 98 as
+         * IMAGE_WRITE; the SPIR-V specification assigns 98 to
+         * OpImageRead and 99 to OpImageWrite (OpImage is 100, which the
+         * table has right). Emitting 98 for a write produced a module
+         * whose "write" was a malformed read — no result id where
+         * OpImageRead requires one — which is exactly what lavapipe and
+         * MoltenVK rejected at compute-pipeline creation in wave 4
+         * while every graphics path passed. The correct opcodes live
+         * here until the render-pbr table is fixed in its own lane.
+         */
+        public const val OP_IMAGE_READ: Int = 98
+
+        /** OpImageWrite opcode (see [OP_IMAGE_READ]). */
+        public const val OP_IMAGE_WRITE: Int = 99
 
         internal fun encodeWords(text: String): IntArray {
             val bytes = text.encodeToByteArray() + byteArrayOf(0)
@@ -552,6 +588,25 @@ public class SpirvFunction internal constructor(
         coordinate: Int,
     ): Int = binary(SpirvOp.IMAGE_SAMPLE_IMPLICIT_LOD, vec4Type, sampledImage, coordinate)
 
+    /** OpSelectionMerge: declares [mergeLabel] as the structured merge. */
+    public fun selectionMerge(mergeLabel: Int): SpirvFunction = emit(SpirvOp.SELECTION_MERGE, mergeLabel, 0)
+
+    /** OpBranchConditional on [condition] to [trueLabel] / [falseLabel]. */
+    public fun branchConditional(
+        condition: Int,
+        trueLabel: Int,
+        falseLabel: Int,
+    ): SpirvFunction = emit(SpirvOp.BRANCH_CONDITIONAL, condition, trueLabel, falseLabel)
+
+    /** OpBranch to [label]. */
+    public fun branch(label: Int): SpirvFunction = emit(SpirvOp.BRANCH, label)
+
+    /** Allocates a label id without emitting it (forward branches). */
+    public fun newLabel(): Int = module.newId()
+
+    /** Emits OpLabel for a previously allocated [label] id. */
+    public fun emitLabel(label: Int): SpirvFunction = emit(SpirvOp.LABEL, label)
+
     public fun returnVoid(): SpirvFunction = emit(SpirvOp.RETURN)
 
     public fun finish(): Int {
@@ -600,12 +655,66 @@ public object VulkanShaders {
      * before any module reaches a driver.
      */
     public fun validate(words: IntArray): List<String> {
-        val errors = SpirvValidator.validate(words).toMutableList()
+        // render-pbr's validator does not know OpImageWrite (99) or
+        // OpTypeRuntimeArray (29) — its table mislabels 98 — so its
+        // "unknown opcode" errors for those two are replaced by the
+        // operand checks below. Every other error stands.
+        val errors =
+            SpirvValidator
+                .validate(words)
+                .filterNot { error ->
+                    error.startsWith("unknown opcode ${SpirvAssembler.OP_IMAGE_WRITE} ") ||
+                        error.startsWith("unknown opcode ${SpirvAssembler.OP_TYPE_RUNTIME_ARRAY} ")
+                }.toMutableList()
+        errors.addAll(imageOpcodeErrors(words))
         if (errors.isNotEmpty()) return errors
         if (ENTRY_POINT !in SpirvParser.entryPointNames(words)) {
             errors.add("entry point '$ENTRY_POINT' not declared")
         }
         errors.addAll(entryInterfaceErrors(words))
+        return errors
+    }
+
+    /**
+     * Operand-shape checks for the image opcodes render-pbr's table gets
+     * wrong: OpImageWrite (99) takes image/coordinate/texel and defines
+     * no result; OpImageRead (98) takes result type/id, image,
+     * coordinate. An opcode-98 instruction with three operands is the
+     * wave-4 bug (a write encoded as a read) and is rejected here, in
+     * unit tests, instead of at vkCreateComputePipelines on a driver.
+     */
+    private fun imageOpcodeErrors(words: IntArray): List<String> {
+        val errors = mutableListOf<String>()
+        val instructions =
+            runCatching { SpirvParser.parse(words) }.getOrElse { return errors }
+        for (instruction in instructions) {
+            when (instruction.opcode) {
+                SpirvAssembler.OP_IMAGE_WRITE ->
+                    if (instruction.operands.size != 3) {
+                        errors.add(
+                            "OpImageWrite at word ${instruction.wordOffset} has " +
+                                "${instruction.operands.size} operands, expected 3 " +
+                                "(image, coordinate, texel)",
+                        )
+                    }
+                SpirvAssembler.OP_IMAGE_READ ->
+                    if (instruction.operands.size < 4) {
+                        errors.add(
+                            "opcode 98 (OpImageRead) at word ${instruction.wordOffset} has " +
+                                "${instruction.operands.size} operands; a storage-image " +
+                                "write must use OpImageWrite (99), not 98",
+                        )
+                    }
+                SpirvAssembler.OP_TYPE_RUNTIME_ARRAY ->
+                    if (instruction.operands.size != 2) {
+                        errors.add(
+                            "OpTypeRuntimeArray at word ${instruction.wordOffset} has " +
+                                "${instruction.operands.size} operands, expected 2 " +
+                                "(result id, element type)",
+                        )
+                    }
+            }
+        }
         return errors
     }
 

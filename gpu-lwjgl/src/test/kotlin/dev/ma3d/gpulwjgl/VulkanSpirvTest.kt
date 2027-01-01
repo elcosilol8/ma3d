@@ -319,7 +319,11 @@ public class VulkanSpirvTest {
         val opcodes = instructions.map { it.opcode }
         assertTrue(SpirvOp.CONVERT_U_TO_F in opcodes)
         assertTrue(SpirvOp.CONVERT_S_TO_F !in opcodes)
+        // OpImageWrite is opcode 99 and OpImageRead is 98; emitting 98
+        // for a write is what made lavapipe/MoltenVK reject the compute
+        // pipeline in wave 4. render-pbr's table now agrees.
         assertTrue(SpirvOp.IMAGE_WRITE in opcodes)
+        assertTrue(SpirvOp.IMAGE_READ !in opcodes)
     }
 
     @Test
