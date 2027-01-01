@@ -479,6 +479,18 @@ public class VulkanParticleSystem private constructor(
                     MemoryKind.HOST_COHERENT,
                     "particle-indirect",
                 )
+            // Defined initial state: every particle dead (life = 0),
+            // indirect args zero. Device memory is uninitialized;
+            // emission claims slots with life <= 0 and compaction /
+            // count-alive treat life > 0 as alive, so heap garbage
+            // would spawn immortal particles at garbage positions
+            // and inflate the indirect instance count.
+            backend.writeBuffer(
+                particleBuffer,
+                0,
+                ByteArray(ParticleBufferLayout.bufferBytes(config.capacity).toInt()),
+            )
+            backend.writeBuffer(indirectBuffer, 0, ByteArray(IndirectDrawLayout.BYTES))
             var integrateShader: VulkanShaderModule? = null
             var countShader: VulkanShaderModule? = null
             val setLayouts = mutableListOf<VulkanDescriptorSetLayout>()

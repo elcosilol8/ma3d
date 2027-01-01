@@ -1757,7 +1757,27 @@ public object VulkanShaders {
         val clusterLightCount = loadClusterUint(0)
         val punctualCount = component(clusterDepth, 3)
         for (slot in 0 until VulkanShaderLayout.CLUSTER_MAX_PER_CLUSTER) {
-            val lightIndex = loadClusterUint(1 + slot)
+            // The index load below is unconditional (inactive slots
+            // are masked by `active`, not branched around), so the
+            // dereference must be in bounds for ANY buffer contents:
+            // clamp a corrupt/stale index to light 0 instead of
+            // reading outside the light SSBO. robustBufferAccess is
+            // not enabled, and an out-of-bounds SSBO read is a wild
+            // pointer dereference on lavapipe/llvmpipe (the wave-7
+            // presenter SIGSEGV), not a benign zero.
+            val rawLightIndex = loadClusterUint(1 + slot)
+            val lightIndex =
+                function.select(
+                    uintType,
+                    function.binary(
+                        SpirvOp.U_LESS_THAN,
+                        boolType,
+                        rawLightIndex,
+                        module.constantUint(VulkanShaderLayout.MAX_PUNCTUAL_LIGHTS),
+                    ),
+                    rawLightIndex,
+                    module.constantUint(0),
+                )
             val positionRadius = loadLightVec4(lightIndex, 0)
             val colorIntensity = loadLightVec4(lightIndex, 1)
             val spotDirCosOuter = loadLightVec4(lightIndex, 2)

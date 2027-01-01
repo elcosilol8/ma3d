@@ -277,7 +277,7 @@ public class CompleteInputInstrumentedTest {
         assertNotNull(deviceIds)
         for (id in deviceIds) {
             val device = InputDevice.getDevice(id) ?: continue
-            assertTrue(device.sources >= 0)
+            assertTrue(device.sources != 0)
             device.getMotionRange(MotionEvent.AXIS_X)?.let { range ->
                 assertTrue(range.max >= range.min)
             }

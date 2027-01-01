@@ -107,11 +107,10 @@ public class GlCallExecutor(
             is GlCall.BufferSubData -> bufferSubData(call)
             is GlCall.CopyBufferSubData -> copyBufferSubData(call)
             is GlCall.ClearBufferData -> clearBufferData(call)
-            is GlCall.GenerateMipmaps -> {
-                GL11.glBindTexture(call.target, call.texture)
-                GL30.glGenerateMipmap(call.target)
-                GL11.glBindTexture(call.target, 0)
-            }
+            is GlCall.GenerateMipmaps ->
+                withTextureBound(call.target, call.texture) {
+                    GL30.glGenerateMipmap(call.target)
+                }
             is GlCall.BlitFramebuffer -> blitFramebuffer(call)
             is GlCall.UniformPushConstants -> uniformPushConstants(call)
             is GlCall.TexSubImageFromBuffer -> texSubImageFromBuffer(call)
@@ -306,28 +305,53 @@ public class GlCallExecutor(
 
     private fun texSubImageFromBuffer(call: GlCall.TexSubImageFromBuffer) {
         GL15.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, call.buffer)
-        GL11.glBindTexture(call.target, call.texture)
-        GL11.glTexSubImage2D(
-            call.target,
-            call.mip,
-            0,
-            0,
-            call.width,
-            call.height,
-            call.format,
-            call.type,
-            call.bufferOffset,
-        )
-        GL11.glBindTexture(call.target, 0)
+        withTextureBound(call.target, call.texture) {
+            GL11.glTexSubImage2D(
+                call.target,
+                call.mip,
+                0,
+                0,
+                call.width,
+                call.height,
+                call.format,
+                call.type,
+                call.bufferOffset,
+            )
+        }
         GL15.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0)
     }
 
     private fun getTexImageToBuffer(call: GlCall.GetTexImageToBuffer) {
         GL15.glBindBuffer(GL_PIXEL_PACK_BUFFER, call.buffer)
-        GL11.glBindTexture(call.target, call.texture)
-        GL11.glGetTexImage(call.target, call.mip, call.format, call.type, call.bufferOffset)
-        GL11.glBindTexture(call.target, 0)
+        withTextureBound(call.target, call.texture) {
+            GL11.glGetTexImage(call.target, call.mip, call.format, call.type, call.bufferOffset)
+        }
         GL15.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
+    }
+
+    /**
+     * Binds [name] on the active unit for [block], restoring the unit's
+     * previous texture afterwards: an upload/mipmap command recorded
+     * between draws must not unbind a texture a later draw samples
+     * (e.g. the shadow atlas on unit 1).
+     */
+    private inline fun withTextureBound(
+        target: Int,
+        name: Int,
+        block: () -> Unit,
+    ) {
+        val previous =
+            when (target) {
+                GL11.GL_TEXTURE_2D -> GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D)
+                GL13.GL_TEXTURE_CUBE_MAP -> GL11.glGetInteger(GL13.GL_TEXTURE_BINDING_CUBE_MAP)
+                else -> 0
+            }
+        GL11.glBindTexture(target, name)
+        try {
+            block()
+        } finally {
+            GL11.glBindTexture(target, previous)
+        }
     }
 
     private fun blitTexture(call: GlCall.BlitTextureCall) {
