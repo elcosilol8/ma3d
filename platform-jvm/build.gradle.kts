@@ -4,6 +4,7 @@ plugins {
 
 dependencies {
     api(project(":math"))
+    api(project(":kmp-core"))
     api(project(":render-pbr"))
     testImplementation(libs.kotlin.test)
     testImplementation(libs.junit.jupiter)

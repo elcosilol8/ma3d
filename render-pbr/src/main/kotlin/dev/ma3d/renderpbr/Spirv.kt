@@ -36,6 +36,7 @@ public object SpirvOp {
     public const val TYPE_SAMPLER: Int = 26
     public const val TYPE_SAMPLED_IMAGE: Int = 27
     public const val TYPE_ARRAY: Int = 28
+    public const val TYPE_RUNTIME_ARRAY: Int = 29
     public const val TYPE_STRUCT: Int = 30
     public const val TYPE_POINTER: Int = 32
     public const val TYPE_FUNCTION: Int = 33
@@ -65,7 +66,8 @@ public object SpirvOp {
     public const val IMAGE_SAMPLE_IMPLICIT_LOD: Int = 87
     public const val IMAGE_SAMPLE_EXPLICIT_LOD: Int = 88
     public const val IMAGE_FETCH: Int = 95
-    public const val IMAGE_WRITE: Int = 98
+    public const val IMAGE_READ: Int = 98
+    public const val IMAGE_WRITE: Int = 99
     public const val IMAGE: Int = 100
     public const val CONVERT_F_TO_U: Int = 109
     public const val CONVERT_F_TO_S: Int = 110
@@ -161,6 +163,7 @@ public object SpirvOp {
             TYPE_SAMPLER to "OpTypeSampler",
             TYPE_SAMPLED_IMAGE to "OpTypeSampledImage",
             TYPE_ARRAY to "OpTypeArray",
+            TYPE_RUNTIME_ARRAY to "OpTypeRuntimeArray",
             TYPE_STRUCT to "OpTypeStruct",
             TYPE_POINTER to "OpTypePointer",
             TYPE_FUNCTION to "OpTypeFunction",
@@ -190,6 +193,7 @@ public object SpirvOp {
             IMAGE_SAMPLE_IMPLICIT_LOD to "OpImageSampleImplicitLod",
             IMAGE_SAMPLE_EXPLICIT_LOD to "OpImageSampleExplicitLod",
             IMAGE_FETCH to "OpImageFetch",
+            IMAGE_READ to "OpImageRead",
             IMAGE_WRITE to "OpImageWrite",
             IMAGE to "OpImage",
             CONVERT_F_TO_U to "OpConvertFToU",
