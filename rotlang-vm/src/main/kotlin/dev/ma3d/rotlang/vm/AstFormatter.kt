@@ -307,6 +307,7 @@ public object AstFormatter {
             if (function.exported) out.append("export ")
             if (function.infix) out.append("infix ")
             if (function.operator) out.append("operator ")
+            if (function.suspend) out.append("suspend ")
             out.append("fun ")
             function.receiverType?.let { out.append(it).append(".") }
             out.append(name(function.name))
@@ -706,12 +707,13 @@ public object AstFormatter {
                     printParameters(expr.parameters) + " -> "
                 }
             val singleReturn = body.singleOrNull() as? Stmt.Return
+            val prefix = if (expr.suspend) "suspend " else ""
             return when {
-                body.isEmpty() -> "{ }"
+                body.isEmpty() -> "$prefix{ }"
                 singleReturn?.value != null ->
-                    "{ $header${expr(singleReturn.value, 0, level)} }"
+                    "$prefix{ $header${expr(singleReturn.value, 0, level)} }"
                 body.size == 1 && body[0] is Stmt.Expression ->
-                    "{ $header${expr((body[0] as Stmt.Expression).expr, 0, level)} }"
+                    "$prefix{ $header${expr((body[0] as Stmt.Expression).expr, 0, level)} }"
                 else -> {
                     val statements =
                         body.map { statement ->
@@ -723,9 +725,9 @@ public object AstFormatter {
                         }
                     val inner =
                         if (header.isEmpty()) {
-                            printBlock(statements, level)
+                            prefix + printBlock(statements, level)
                         } else {
-                            "{ $header\n" + printStatements(statements, level + 1) +
+                            "$prefix{ $header\n" + printStatements(statements, level + 1) +
                                 "\n" + indent(level) + "}"
                         }
                     inner

@@ -22,6 +22,7 @@ public data class FunctionSignature(
     public val defaults: List<Expr?> = emptyList(),
     public val typeParameters: List<String> = emptyList(),
     public val isGenerator: Boolean = false,
+    public val isSuspend: Boolean = false,
 ) {
     public val requiredArgs: Int
         get() =
@@ -42,7 +43,8 @@ public data class FunctionSignature(
                 val default = if (defaults.getOrNull(index) != null) " = ..." else ""
                 "${parameterNames[index]}: $type$default"
             }
-        return "fn $name$typeParams($params) -> ${richReturnType.render()}"
+        val prefix = if (isSuspend) "suspend fn" else "fn"
+        return "$prefix $name$typeParams($params) -> ${richReturnType.render()}"
     }
 }
 
@@ -123,7 +125,10 @@ internal fun guaranteesExit(statements: List<Stmt>): Boolean {
  * call arity (including defaults and named arguments) and argument types for
  * user functions (with generic inference), host functions and builtins,
  * return-type compatibility and inference, guaranteed return for annotated
- * non-Unit functions, `break`/`continue`/`return`/`yield` placement, unknown
+ * non-Unit functions, `break`/`continue`/`return`/`yield` placement,
+ * suspend-context rules (suspend calls and suspension intrinsics only
+ * inside suspend functions/lambdas; suspend lambdas never enter
+ * higher-order builtins), unknown
  * type names, constant default values, match pattern compatibility, and
  * index/field assignment targets. `Any` defers the corresponding check to
  * the VM. Warnings (unused locals/parameters, shadowing, unreachable code,
@@ -156,6 +161,7 @@ internal class Checker(
     private var currentFunctionName: String = ""
     private var currentTypeParameters: Set<String> = emptySet()
     private var inGenerator: Boolean = false
+    private var inSuspendContext: Boolean = false
     private var returnTypesSeen: MutableList<TypeExpr> = mutableListOf()
     private var yieldTypesSeen: MutableList<TypeExpr> = mutableListOf()
     private val declareTypes: MutableMap<Stmt.Declare, TypeExpr> =
@@ -275,7 +281,12 @@ internal class Checker(
                     type.name !in declaredTypes
                 ) {
                     error(
-                        "Unknown type '${type.name}' (known: Int, Float, Bool, String, Unit, " +
+                        "Unknown type '${type.name}'" +
+                            didYouMean(
+                                type.name,
+                                KNOWN_TYPE_NAMES + declaredTypes.keys + typeParameters,
+                            ) +
+                            " (known: Int, Float, Bool, String, Unit, " +
                             "List, Map, Null, Function, Any" +
                             if (typeParameters.isEmpty()) {
                                 ")"
@@ -327,24 +338,6 @@ internal class Checker(
         }
     }
 
-    private fun isConstantExpr(expr: Expr): Boolean =
-        when (expr) {
-            is Expr.Literal -> true
-            is Expr.ListLiteral -> expr.elements.all { isConstantExpr(it) }
-            is Expr.MapLiteral ->
-                expr.entries.all {
-                    (it.keyExpr == null || isConstantExpr(it.keyExpr)) && isConstantExpr(it.value)
-                }
-            is Expr.Unary -> isConstantExpr(expr.operand)
-            is Expr.Binary ->
-                expr.op != BinaryOp.AND &&
-                    expr.op != BinaryOp.OR &&
-                    isConstantExpr(expr.left) &&
-                    isConstantExpr(expr.right)
-            is Expr.Range -> isConstantExpr(expr.start) && isConstantExpr(expr.end)
-            else -> false
-        }
-
     private fun collectFunctions() {
         for (function in program.functions) {
             if (function.name in functionSignatures) {
@@ -375,6 +368,13 @@ internal class Checker(
             }
             function.richReturnType?.let { validateType(it, function.span, typeParameters) }
             val generator = containsYield(function.body)
+            if (generator && function.suspend) {
+                error(
+                    "Function '${function.name}' cannot be both a generator ('yield') " +
+                        "and 'suspend'; use a channel with async/launch for streamed values",
+                    function.span,
+                )
+            }
             if (generator && function.richReturnType != null) {
                 val declared = function.richReturnType
                 val ok =
@@ -413,6 +413,7 @@ internal class Checker(
                     defaults = function.parameters.map { it.defaultValue },
                     typeParameters = function.typeParameters,
                     isGenerator = generator,
+                    isSuspend = function.suspend,
                 )
         }
     }
@@ -488,7 +489,7 @@ internal class Checker(
         scopes: List<Scope>,
     ) {
         val inner = Scope()
-        val all = scopes + inner
+        var all = scopes + inner
         var unreachableWarned = false
         var exited = false
         for (statement in statements) {
@@ -504,8 +505,31 @@ internal class Checker(
             ) {
                 exited = true
             }
+            // Early-exit narrowing: after `if (x == null) { return }` (or
+            // throw/break/continue, or the mirrored else-exit), x is known
+            // non-null for the rest of the block. Same for `x is T` guards
+            // whose negative branch exits.
+            guardExitNarrowing(statement)?.let { (condition, positive) ->
+                all = narrowedScopes(all, condition, positive)
+            }
         }
         closeScope(inner)
+    }
+
+    /**
+     * When [statement] is an if whose one branch always exits and the other
+     * is empty, returns the condition and the polarity that holds after it.
+     */
+    private fun guardExitNarrowing(statement: Stmt): Pair<Expr, Boolean>? {
+        if (statement !is Stmt.If) return null
+        val thenExits = guaranteesExit(statement.thenBody)
+        val elseExits =
+            statement.elseBody.isNotEmpty() && guaranteesExit(statement.elseBody)
+        return when {
+            thenExits && statement.elseBody.isEmpty() -> statement.condition to false
+            elseExits && !thenExits -> statement.condition to true
+            else -> null
+        }
     }
 
     // -- initializer and functions ---------------------------------------------
@@ -515,9 +539,10 @@ internal class Checker(
         currentReturnType = null
         currentFunctionName = "<init>"
         inGenerator = false
+        inSuspendContext = false
         for (statement in program.body) {
             if (statement is Stmt.Declare) {
-                val initType = checkExpr(statement.initializer, listOf(scope))
+                val initType = checkExprExpected(statement.initializer, listOf(scope), statement.richType)
                 val declared = statement.richType ?: initType
                 if (!assignable(initType, declared)) {
                     error(
@@ -563,6 +588,7 @@ internal class Checker(
         val savedName = currentFunctionName
         val savedTypeParams = currentTypeParameters
         val savedGenerator = inGenerator
+        val savedSuspend = inSuspendContext
         val savedReturns = returnTypesSeen
         val savedYields = yieldTypesSeen
         val savedLoop = loopDepth
@@ -570,6 +596,7 @@ internal class Checker(
         currentFunctionName = function.name
         currentTypeParameters = function.typeParameters.toSet()
         inGenerator = signature.isGenerator
+        inSuspendContext = function.suspend
         returnTypesSeen = mutableListOf()
         yieldTypesSeen = mutableListOf()
         loopDepth = 0
@@ -618,6 +645,7 @@ internal class Checker(
         currentFunctionName = savedName
         currentTypeParameters = savedTypeParams
         inGenerator = savedGenerator
+        inSuspendContext = savedSuspend
         returnTypesSeen = savedReturns
         yieldTypesSeen = savedYields
         loopDepth = savedLoop
@@ -721,7 +749,8 @@ internal class Checker(
     ) {
         when (statement) {
             is Stmt.Declare -> {
-                val initType = checkExpr(statement.initializer, scopes)
+                val initType =
+                    checkExprExpected(statement.initializer, scopes, statement.richType)
                 val declared = statement.richType ?: initType
                 statement.richType?.let { validateType(it, statement.span, currentTypeParameters) }
                 if (!assignable(initType, declared)) {
@@ -750,7 +779,7 @@ internal class Checker(
             }
             is Stmt.Assign -> {
                 val symbol = lookup(statement.name, scopes)
-                val valueType = checkExpr(statement.value, scopes)
+                val valueType = checkExprExpected(statement.value, scopes, symbol?.type)
                 when {
                     symbol == null ->
                         error("Assignment to undeclared variable '${statement.name}'", statement.span)
@@ -926,7 +955,7 @@ internal class Checker(
                     }
                     returnTypesSeen += TypeExpr.UNIT
                 } else {
-                    val actual = checkExpr(statement.value, scopes)
+                    val actual = checkExprExpected(statement.value, scopes, expected)
                     returnTypesSeen += actual
                     if (inGenerator) {
                         error(
@@ -971,16 +1000,6 @@ internal class Checker(
         }
     }
 
-    private fun patternBinding(
-        pattern: Pattern,
-        subjectType: TypeExpr,
-        span: SourceSpan,
-    ): Pair<String, TypeExpr>? =
-        when (pattern) {
-            is Pattern.Binding -> pattern.name to (pattern.type ?: subjectType)
-            else -> null
-        }
-
     private fun checkPattern(
         pattern: Pattern,
         subjectType: TypeExpr,
@@ -1017,8 +1036,6 @@ internal class Checker(
             is Pattern.Wildcard -> Unit
         }
     }
-
-    private fun isCatchAll(pattern: Pattern): Boolean = pattern is Pattern.Wildcard || (pattern is Pattern.Binding && pattern.type == null)
 
     /**
      * True when branches cover every variant of a sealed type (`is Circle`,
@@ -1065,6 +1082,7 @@ internal class Checker(
         }
     }
 
+    @Suppress("CyclomaticComplexMethod") // exhaustive match-branch dispatch
     private fun checkMatch(
         subject: Expr,
         branches: List<Expr.MatchBranch>,
@@ -1074,7 +1092,23 @@ internal class Checker(
         val subjectType = checkExpr(subject, scopes)
         var result: TypeExpr? = null
         var exhaustive = false
+        val seenLiterals = mutableSetOf<String>()
+        var catchAllSeen = false
         for (branch in branches) {
+            if (catchAllSeen) {
+                warn("Unreachable when branch after a catch-all branch", branch.span)
+            }
+            val literalKey =
+                (branch.pattern as? Pattern.Literal)?.let {
+                    dev.ma3d.rotlang.RotValues
+                        .debug(it.value)
+                }
+            if (literalKey != null && branch.guard == null) {
+                if (!seenLiterals.add(literalKey)) {
+                    warn("Duplicate when branch for $literalKey", branch.span)
+                }
+            }
+            if (isCatchAll(branch.pattern) && branch.guard == null) catchAllSeen = true
             checkPattern(branch.pattern, subjectType)
             if (isCatchAll(branch.pattern) && branch.guard == null) exhaustive = true
             val branchScope = Scope()
@@ -1107,30 +1141,229 @@ internal class Checker(
             val boolExhaustive =
                 subjectType == TypeExpr.BOOL && literals == setOf(true, false)
             if (!boolExhaustive && !sealedOrEnumExhaustive(branches)) {
-                warn(
-                    "when may not be exhaustive; add an 'else' branch " +
-                        "(a non-matching subject throws)",
-                    span,
-                )
+                val isValueWhen = branches.any { it.value != null }
+                val closedSubject =
+                    subjectType == TypeExpr.BOOL ||
+                        (
+                            subjectType is TypeExpr.Named &&
+                                declaredTypes[subjectType.name]?.kind in
+                                setOf(
+                                    TypeDeclKind.SEALED_CLASS,
+                                    TypeDeclKind.SEALED_INTERFACE,
+                                    TypeDeclKind.ENUM_CLASS,
+                                )
+                        )
+                if (isValueWhen && closedSubject) {
+                    // A value-producing when over a closed type must cover
+                    // every case: there is no value to fall back to.
+                    error(
+                        "when over ${subjectType.render()} is not exhaustive; " +
+                            "cover every case or add an 'else' branch",
+                        span,
+                    )
+                } else {
+                    warn(
+                        "when may not be exhaustive; add an 'else' branch " +
+                            "(a non-matching subject throws)",
+                        span,
+                    )
+                }
             }
         }
         return result ?: TypeExpr.UNIT
     }
 
-    private fun literalType(value: RotValue): TypeExpr =
-        when (value) {
-            is RotValue.IntValue -> TypeExpr.INT
-            is RotValue.FloatValue -> TypeExpr.FLOAT
-            is RotValue.BoolValue -> TypeExpr.BOOL
-            is RotValue.StringValue -> TypeExpr.STRING
-            is RotValue.ListValue -> TypeExpr.listOf(TypeExpr.ANY)
-            is RotValue.MapValue -> TypeExpr.mapOf(TypeExpr.ANY)
-            RotValue.NullValue -> TypeExpr.NULL
-            RotValue.UnitValue -> TypeExpr.UNIT
-            is RotValue.FunctionValue -> TypeExpr.Named("Function")
+    // -- expressions -------------------------------------------------------------
+
+    /**
+     * Checks [expr] with an expected type: a plain brace lambda in a
+     * suspend function-type slot is checked as a suspend lambda, so
+     * `val job: suspend () -> Unit = { delayTicks(1) }` works without
+     * writing `suspend { }` explicitly.
+     */
+    private fun checkExprExpected(
+        expr: Expr,
+        scopes: List<Scope>,
+        expected: TypeExpr?,
+    ): TypeExpr =
+        if (expr is Expr.Lambda &&
+            expected is TypeExpr.FunctionType &&
+            expected.suspend
+        ) {
+            checkLambda(expr, scopes, forceSuspend = true)
+        } else {
+            checkExpr(expr, scopes)
         }
 
-    // -- expressions -------------------------------------------------------------
+    private fun requireSuspendContext(
+        what: String,
+        span: SourceSpan,
+    ) {
+        if (!inSuspendContext) {
+            error(
+                "$what is only allowed inside a suspend function or suspend lambda " +
+                    "(mark the function 'suspend fun', or start it with launch { ... })",
+                span,
+            )
+        }
+    }
+
+    /**
+     * Checks a structured-concurrency intrinsic call (`launch`,
+     * `delayTicks`, `await`, channels, ...). Only reached when no local,
+     * user function, host function or builtin provides the name.
+     */
+    @Suppress("CyclomaticComplexMethod") // exhaustive intrinsic dispatch
+    private fun checkIntrinsicCall(
+        expr: Expr.Call,
+        scopes: List<Scope>,
+    ): TypeExpr {
+        val intrinsic = SuspendIntrinsics.named(expr.name)!!
+        if (expr.argumentNames.any { it != null }) {
+            error("Intrinsic '${expr.name}' does not take named arguments", expr.span)
+        }
+        if (expr.arguments.size < intrinsic.minArgs ||
+            expr.arguments.size > intrinsic.maxArgs
+        ) {
+            val expected =
+                if (intrinsic.minArgs == intrinsic.maxArgs) {
+                    "${intrinsic.maxArgs}"
+                } else {
+                    "${intrinsic.minArgs}..${intrinsic.maxArgs}"
+                }
+            error(
+                "Intrinsic '${expr.name}' expects $expected argument(s), " +
+                    "got ${expr.arguments.size} (${intrinsic.signature})",
+                expr.span,
+            )
+            expr.arguments.forEach { checkExpr(it, scopes) }
+            return TypeExpr.ANY
+        }
+        if (intrinsic.suspendOnly) {
+            requireSuspendContext("'${expr.name}'", expr.span)
+        }
+
+        fun intArg(index: Int) {
+            val type = checkExpr(expr.arguments[index], scopes)
+            if (type != TypeExpr.INT && type != TypeExpr.ANY) {
+                error(
+                    "Argument ${index + 1} of '${expr.name}' expects Int, got ${type.render()}",
+                    expr.arguments[index].span,
+                )
+            }
+        }
+
+        fun suspendBlock(index: Int): TypeExpr {
+            val argument = expr.arguments[index]
+            if (argument is Expr.Lambda) {
+                val explicit = argument.parameters.filter { it.name != "it" }
+                if (explicit.isNotEmpty()) {
+                    error(
+                        "The block passed to '${expr.name}' takes no parameters",
+                        argument.span,
+                    )
+                }
+                val type = checkLambda(argument, scopes, forceSuspend = true)
+                return (type as? TypeExpr.FunctionType)?.returnType ?: TypeExpr.ANY
+            }
+            val type = checkExpr(argument, scopes)
+            return when (type) {
+                is TypeExpr.FunctionType -> {
+                    if (type.parameters.isNotEmpty()) {
+                        error(
+                            "'${expr.name}' needs a zero-argument suspend block, " +
+                                "got ${type.render()}",
+                            argument.span,
+                        )
+                    }
+                    type.returnType
+                }
+                TypeExpr.ANY, TypeExpr.Named("Function") -> TypeExpr.ANY
+                else -> {
+                    error(
+                        "'${expr.name}' needs a suspend block, got ${type.render()}",
+                        argument.span,
+                    )
+                    TypeExpr.ANY
+                }
+            }
+        }
+
+        return when (expr.name) {
+            "launch", "async", "supervisorLaunch" -> {
+                suspendBlock(0)
+                TypeExpr.INT
+            }
+            "coroutineScope" -> suspendBlock(0)
+            "withTimeout" -> {
+                intArg(0)
+                TypeExpr.nullable(suspendBlock(1))
+            }
+            "delayTicks" -> {
+                intArg(0)
+                TypeExpr.UNIT
+            }
+            "yieldNow" -> TypeExpr.UNIT
+            "await" -> {
+                intArg(0)
+                TypeExpr.ANY
+            }
+            "awaitResult" -> {
+                intArg(0)
+                TypeExpr.mapOf(TypeExpr.ANY)
+            }
+            "joinAll" -> {
+                val type = checkExpr(expr.arguments[0], scopes)
+                val ok =
+                    type == TypeExpr.ANY ||
+                        type == TypeExpr.Named("List") ||
+                        (type is TypeExpr.Generic && type.name == "List")
+                if (!ok) {
+                    error(
+                        "joinAll expects a List<Int> of task ids, got ${type.render()}",
+                        expr.arguments[0].span,
+                    )
+                }
+                TypeExpr.listOf(TypeExpr.ANY)
+            }
+            "cancelTask" -> {
+                intArg(0)
+                TypeExpr.BOOL
+            }
+            "currentTask" -> TypeExpr.INT
+            "taskState" -> {
+                intArg(0)
+                TypeExpr.STRING
+            }
+            "channel" -> {
+                intArg(0)
+                TypeExpr.INT
+            }
+            "send" -> {
+                intArg(0)
+                checkExpr(expr.arguments[1], scopes)
+                TypeExpr.UNIT
+            }
+            "receive" -> {
+                intArg(0)
+                TypeExpr.ANY
+            }
+            "trySend" -> {
+                intArg(0)
+                checkExpr(expr.arguments[1], scopes)
+                TypeExpr.BOOL
+            }
+            "tryReceive" -> {
+                intArg(0)
+                TypeExpr.mapOf(TypeExpr.ANY)
+            }
+            "closeChannel" -> {
+                intArg(0)
+                TypeExpr.BOOL
+            }
+            else -> TypeExpr.ANY
+        }
+    }
 
     private fun checkExpr(
         expr: Expr,
@@ -1249,9 +1482,19 @@ internal class Checker(
             is Expr.Call -> checkCall(expr, scopes)
             is Expr.CallValue -> {
                 val calleeType = checkExpr(expr.callee, scopes)
-                val argumentTypes = expr.arguments.map { checkExpr(it, scopes) }
+                val argumentTypes =
+                    expr.arguments.mapIndexed { index, argument ->
+                        val expected =
+                            (calleeType as? TypeExpr.FunctionType)
+                                ?.parameters
+                                ?.getOrNull(index)
+                        checkExprExpected(argument, scopes, expected)
+                    }
                 when (calleeType) {
                     is TypeExpr.FunctionType -> {
+                        if (calleeType.suspend) {
+                            requireSuspendContext("Calling a suspend function value", expr.span)
+                        }
                         if (argumentTypes.size != calleeType.parameters.size) {
                             error(
                                 "Function value expects ${calleeType.parameters.size} argument(s), " +
@@ -1403,9 +1646,23 @@ internal class Checker(
                                 TypeExpr.Named(decl.name)
                             name == "type" || name == "name" -> TypeExpr.STRING
                             name == "ordinal" -> TypeExpr.INT
-                            else ->
-                                decl.fields.firstOrNull { it.name == name }?.richType
-                                    ?: TypeExpr.ANY
+                            else -> {
+                                val field = decl.fields.firstOrNull { it.name == name }
+                                if (field == null) {
+                                    val candidates =
+                                        decl.fields.map { it.name } +
+                                            decl.enumEntries +
+                                            listOf("type", "name", "ordinal")
+                                    val hint = didYouMean(name, candidates)
+                                    if (hint.isNotEmpty()) {
+                                        error(
+                                            "Unknown field '$name' on ${decl.name}$hint",
+                                            span,
+                                        )
+                                    }
+                                }
+                                field?.richType ?: TypeExpr.ANY
+                            }
                         }
                     }
                     target is TypeExpr.Generic && target.name in declaredTypes -> TypeExpr.ANY
@@ -1434,7 +1691,11 @@ internal class Checker(
             return symbol.type
         }
         functionSignatures[expr.name]?.let { signature ->
-            return TypeExpr.FunctionType(signature.richParameterTypes, signature.richReturnType)
+            return TypeExpr.FunctionType(
+                signature.richParameterTypes,
+                signature.richReturnType,
+                suspend = signature.isSuspend,
+            )
         }
         host.signature(expr.name)?.let { signature ->
             return TypeExpr.FunctionType(
@@ -1445,18 +1706,46 @@ internal class Checker(
         Builtins.signature(expr.name)?.let { signature ->
             return TypeExpr.FunctionType(signature.parameterTypes, signature.returnType)
         }
-        error("Undeclared variable '${expr.name}'", expr.span)
+        if (SuspendIntrinsics.isIntrinsic(expr.name)) {
+            error(
+                "Intrinsic '${expr.name}' cannot be used as a value; call it directly",
+                expr.span,
+            )
+            return TypeExpr.ANY
+        }
+        val candidates =
+            scopes.flatMap { it.symbols.keys } +
+                functionSignatures.keys +
+                host.signatures().map { it.name } +
+                Builtins.signatures.map { it.name }
+        error(
+            "Undeclared variable '${expr.name}'" + didYouMean(expr.name, candidates),
+            expr.span,
+        )
         return TypeExpr.ANY
     }
 
-    private fun hostType(typeName: String): TypeExpr = TypeExpr.parse(typeName) ?: TypeExpr.ANY
-
+    @Suppress("LongMethod", "CyclomaticComplexMethod") // exhaustive operator dispatch
     private fun checkBinary(
         expr: Expr.Binary,
         scopes: List<Scope>,
     ): TypeExpr {
         val left = checkExpr(expr.left, scopes)
         val right = checkExpr(expr.right, scopes)
+        if ((expr.op == BinaryOp.DIV || expr.op == BinaryOp.MOD) &&
+            expr.right is Expr.Literal
+        ) {
+            val divisor = expr.right.value
+            val isZero =
+                (divisor is RotValue.IntValue && divisor.value == 0L) ||
+                    (divisor is RotValue.FloatValue && divisor.value == 0.0)
+            if (isZero) {
+                warn(
+                    "Division by constant zero always fails at runtime",
+                    expr.span,
+                )
+            }
+        }
 
         fun numeric(): TypeExpr? =
             when {
@@ -1590,8 +1879,6 @@ internal class Checker(
         }
     }
 
-    private fun isNumeric(type: TypeExpr): Boolean = type == TypeExpr.INT || type == TypeExpr.FLOAT
-
     // -- calls -------------------------------------------------------------------
 
     /**
@@ -1656,6 +1943,117 @@ internal class Checker(
         return if (ok) resolved.toList() else null
     }
 
+    /**
+     * Parameter type hints for a lambda passed to a higher-order builtin,
+     * inferred from the list (and accumulator) argument types:
+     * `map(players) { it.hp }` knows `it: Player`.
+     */
+    private fun builtinLambdaHints(
+        builtinName: String,
+        argumentIndex: Int,
+        arguments: List<Expr>,
+        scopes: List<Scope>,
+    ): Map<String, TypeExpr> {
+        val lambda = arguments.getOrNull(argumentIndex) as? Expr.Lambda ?: return emptyMap()
+        if (lambda.parameters.any { it.richType != null }) return emptyMap()
+
+        fun elementType(listIndex: Int): TypeExpr {
+            val listType = peekExprType(arguments.getOrNull(listIndex), scopes)
+            return when {
+                listType is TypeExpr.Generic && listType.name == "List" ->
+                    listType.arguments.firstOrNull() ?: TypeExpr.ANY
+                else -> TypeExpr.ANY
+            }
+        }
+
+        val elementBuiltins =
+            setOf(
+                "map",
+                "filter",
+                "any",
+                "all",
+                "find",
+                "findIndex",
+                "countWhere",
+                "forEach",
+                "sortBy",
+            )
+        return when {
+            builtinName in elementBuiltins && argumentIndex == 1 -> {
+                val element = elementType(0)
+                if (element == TypeExpr.ANY) {
+                    emptyMap()
+                } else {
+                    lambda.parameters.associate { it.name to element }
+                }
+            }
+            builtinName == "reduce" && argumentIndex == 2 -> {
+                val accumulator =
+                    peekExprType(arguments.getOrNull(1), scopes) ?: TypeExpr.ANY
+                val element = elementType(0)
+                val hints = mutableMapOf<String, TypeExpr>()
+                lambda.parameters.getOrNull(0)?.let {
+                    if (accumulator != TypeExpr.ANY) hints[it.name] = accumulator
+                }
+                lambda.parameters.getOrNull(1)?.let {
+                    if (element != TypeExpr.ANY) hints[it.name] = element
+                }
+                hints
+            }
+            else -> emptyMap()
+        }
+    }
+
+    /**
+     * Best-effort static type of [expr] without checking it (no diagnostics,
+     * no lambda registration): variables, literals and list literals only.
+     * Used for builtin lambda parameter inference.
+     */
+    private fun peekExprType(
+        expr: Expr?,
+        scopes: List<Scope>,
+    ): TypeExpr? =
+        when (expr) {
+            null -> null
+            is Expr.Variable -> lookup(expr.name, scopes)?.type
+            is Expr.Literal -> literalType(expr.value)
+            is Expr.ListLiteral -> {
+                var element: TypeExpr? = null
+                for (item in expr.elements) {
+                    if (item is Expr.Spread) continue
+                    val itemType = peekExprType(item, scopes) ?: TypeExpr.ANY
+                    element =
+                        if (element == null) itemType else TypeExpr.join(element, itemType)
+                }
+                TypeExpr.listOf(element ?: TypeExpr.ANY)
+            }
+            is Expr.Range -> TypeExpr.listOf(TypeExpr.INT)
+            is Expr.Field -> {
+                val target = peekExprType(expr.target, scopes)
+                if (target != null) {
+                    runCatching { fieldResultTypeQuiet(target, expr.name) }.getOrNull()
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
+
+    /** Field type without diagnostics; null when unknown. */
+    private fun fieldResultTypeQuiet(
+        target: TypeExpr,
+        name: String,
+    ): TypeExpr? =
+        when {
+            target is TypeExpr.Named && target.name in declaredTypes -> {
+                val decl = declaredTypes.getValue(target.name)
+                decl.fields.firstOrNull { it.name == name }?.richType
+            }
+            target is TypeExpr.Generic && target.name == "Map" ->
+                target.arguments.getOrNull(1)
+            else -> null
+        }
+
     private fun checkCall(
         expr: Expr.Call,
         scopes: List<Scope>,
@@ -1663,9 +2061,22 @@ internal class Checker(
         val symbol = lookup(expr.name, scopes)
         if (symbol != null) {
             symbol.used = true
-            val argumentTypes = expr.arguments.map { checkExpr(it, scopes) }
+            val argumentTypes =
+                expr.arguments.mapIndexed { index, argument ->
+                    val expected =
+                        (symbol.type as? TypeExpr.FunctionType)
+                            ?.parameters
+                            ?.getOrNull(index)
+                    checkExprExpected(argument, scopes, expected)
+                }
             return when (val type = symbol.type) {
                 is TypeExpr.FunctionType -> {
+                    if (type.suspend) {
+                        requireSuspendContext(
+                            "Calling suspend function '${expr.name}'",
+                            expr.span,
+                        )
+                    }
                     if (argumentTypes.size != type.parameters.size) {
                         error(
                             "'${expr.name}' expects ${type.parameters.size} argument(s), " +
@@ -1705,7 +2116,22 @@ internal class Checker(
                     expr.argumentNames,
                     expr.span,
                 )
-            val argumentTypes = expr.arguments.map { checkExpr(it, scopes) }
+            if (signature.isSuspend) {
+                requireSuspendContext(
+                    "Calling suspend function '${expr.name}'",
+                    expr.span,
+                )
+            }
+            val argumentTypes =
+                expr.arguments.mapIndexed { index, argument ->
+                    val paramIndex =
+                        expr.argumentNames
+                            .getOrNull(index)
+                            ?.let { signature.parameterNames.indexOf(it) }
+                            ?: index
+                    val expected = signature.richParameterTypes.getOrNull(paramIndex)
+                    checkExprExpected(argument, scopes, expected)
+                }
             if (resolved == null) return signature.richReturnType
             // Type-check in parameter order; defaults are constant and were
             // validated at declaration time against the parameter type here.
@@ -1795,7 +2221,24 @@ internal class Checker(
                     expr.span,
                 )
             }
-            val argumentTypes = expr.arguments.map { checkExpr(it, scopes) }
+            for (argument in expr.arguments) {
+                if (argument is Expr.Lambda && argument.suspend) {
+                    error(
+                        "Builtin '${expr.name}' cannot take a suspend lambda; " +
+                            "launch it as a coroutine and await the task instead",
+                        argument.span,
+                    )
+                }
+            }
+            val argumentTypes =
+                expr.arguments.mapIndexed { index, argument ->
+                    val hints = builtinLambdaHints(expr.name, index, expr.arguments, scopes)
+                    if (argument is Expr.Lambda && hints.isNotEmpty()) {
+                        checkLambda(argument, scopes, parameterHints = hints)
+                    } else {
+                        checkExpr(argument, scopes)
+                    }
+                }
             val bindings = mutableMapOf<String, TypeExpr>()
             signature.parameterTypes.zip(argumentTypes).forEach { (param, actual) ->
                 unifyType(param, actual, bindings)
@@ -1816,9 +2259,19 @@ internal class Checker(
             }
             return Builtins.resultType(signature, argumentTypes)
         }
+        if (SuspendIntrinsics.isIntrinsic(expr.name)) {
+            return checkIntrinsicCall(expr, scopes)
+        }
         expr.arguments.forEach { checkExpr(it, scopes) }
+        val candidates =
+            functionSignatures.keys +
+                host.signatures().map { it.name } +
+                Builtins.signatures.map { it.name } +
+                SuspendIntrinsics.ALL.map { it.name } +
+                scopes.flatMap { it.symbols.keys }
         error(
-            "Unknown function '${expr.name}' (not a user function, host function or builtin)",
+            "Unknown function '${expr.name}' (not a user function, host function or builtin)" +
+                didYouMean(expr.name, candidates),
             expr.span,
         )
         return TypeExpr.ANY
@@ -1976,10 +2429,14 @@ internal class Checker(
         return free
     }
 
+    @Suppress("LongMethod", "CyclomaticComplexMethod") // lambda checking: params, captures, suspend, returns
     private fun checkLambda(
         expr: Expr.Lambda,
         scopes: List<Scope>,
+        forceSuspend: Boolean = false,
+        parameterHints: Map<String, TypeExpr> = emptyMap(),
     ): TypeExpr {
+        val suspendLambda = expr.suspend || forceSuspend
         val paramNames = expr.parameters.map { it.name }
         val seen = mutableSetOf<String>()
         for (parameter in expr.parameters) {
@@ -2012,17 +2469,34 @@ internal class Checker(
                 symbol?.used = true
                 Parameter(capture, symbol?.type?.erased(), expr.span, richType = symbol?.type)
             }
+        val hintedParameters =
+            expr.parameters.map { parameter ->
+                val hint = parameterHints[parameter.name]
+                if (parameter.richType == null && hint != null) {
+                    parameter.copy(richType = hint)
+                } else {
+                    parameter
+                }
+            }
         val hidden =
             FunctionDecl(
                 name = name,
-                parameters = captureParams + expr.parameters,
+                parameters = captureParams + hintedParameters,
                 returnTypeAnnotation = expr.returnTypeAnnotation,
                 body = expr.body,
                 span = expr.span,
                 richReturnType = expr.richReturnType,
+                suspend = suspendLambda,
             )
         lambdaFunctions += hidden
         val generator = containsYield(expr.body)
+        if (generator && suspendLambda) {
+            error(
+                "A suspend lambda cannot 'yield'; use a channel with async/launch " +
+                    "for streamed values",
+                expr.span,
+            )
+        }
         functionSignatures[name] =
             FunctionSignature(
                 name = name,
@@ -2043,6 +2517,7 @@ internal class Checker(
                     },
                 defaults = hidden.parameters.map { null },
                 isGenerator = generator,
+                isSuspend = suspendLambda,
             )
         // Check the body with captures as immutable parameters.
         val paramScope = Scope()
@@ -2060,12 +2535,14 @@ internal class Checker(
         val savedReturn = currentReturnType
         val savedName = currentFunctionName
         val savedGenerator = inGenerator
+        val savedSuspend = inSuspendContext
         val savedReturns = returnTypesSeen
         val savedYields = yieldTypesSeen
         val savedLoop = loopDepth
         currentReturnType = expr.richReturnType
         currentFunctionName = name
         inGenerator = generator
+        inSuspendContext = suspendLambda
         returnTypesSeen = mutableListOf()
         yieldTypesSeen = mutableListOf()
         loopDepth = 0
@@ -2098,12 +2575,14 @@ internal class Checker(
         currentReturnType = savedReturn
         currentFunctionName = savedName
         inGenerator = savedGenerator
+        inSuspendContext = savedSuspend
         returnTypesSeen = savedReturns
         yieldTypesSeen = savedYields
         loopDepth = savedLoop
         return TypeExpr.FunctionType(
-            expr.parameters.map { it.richType ?: TypeExpr.ANY },
+            hintedParameters.map { it.richType ?: TypeExpr.ANY },
             inferredReturn,
+            suspend = suspendLambda,
         )
     }
 
