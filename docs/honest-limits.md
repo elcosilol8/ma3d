@@ -2,9 +2,9 @@
 
 This page states plainly what Ma3d does not do yet. It is updated every wave
 and is part of every release report. A declared limit is acceptable; a hidden
-one is not. Last updated: wave 6 (346k Kotlin lines, ~49% of the 700k
-envelope; the envelope is a scope plan, not a quota, and no padding is added
-to approach it).
+one is not. Last updated: wave 7 (~403k Kotlin + ~12.5k Rust lines; the 700k envelope
+counts Kotlin+Rust real lines reported separately and is not a ceiling —
+Emanuel, 2027-01-01. No padding is added to approach it).
 
 ## Platforms
 
@@ -26,13 +26,16 @@ to approach it).
   shadow cascades, frame graph execution and ID picking run on lavapipe in
   CI. That is a software Vulkan driver: real-GPU performance and driver
   quirks are unverified.
-- Clustered light assignment is CPU-side (no compute assignment yet); Hi-Z
-  culling, GPU profiler timestamps and the persistent particle system exist
-  but are not wired into the presenter's draw path yet.
-- TAA/temporal upscaling, volumetrics, decals, virtual texturing and SSR are
-  deterministic CPU reference models with GPU-mirrored layouts, not GPU
-  passes yet. Shadows cover directional light 0 with constant bias; the
-  OpenGL path caps point lights at 16 (Vulkan: 256 clustered).
+- Wave 7 wired clustered light assignment by compute, TAA, froxel
+  volumetrics, projected decals, virtual-texturing feedback/resolve and
+  Hi-Z SSR as GPU passes in the Vulkan presenter, plus GPU profiler
+  timestamps and persistent particle billboards. First real execution is
+  CI lavapipe; each pass degrades with a declared reason on driver
+  rejection. Known simplifications: TAA velocity is camera-only (no
+  object motion), SSR normals are reconstructed (no G-buffer), decals
+  blend forward over lit color, VT has no material streaming wired yet,
+  clustered GPU assignment is a shading-correct superset of the CPU one.
+  OpenGL gained shadow cascades; the GL path still caps point lights.
 - The particle compute pipeline's lavapipe rejection (VK -13) was root-caused
   (nested SPIR-V Block) and fixed in wave 6; CI is the proof, not local runs.
 
@@ -41,9 +44,14 @@ to approach it).
 - Rotlang is a full lexer/parser/checker/bytecode-VM with Kotlin-style syntax
   and its own identity, structured `suspend` coroutines with a deterministic
   scheduler, typed results (no exceptions), hot reload, LSP over stdio, and a
-  Rotlang-to-Rust AOT backend. AOT does not lower `suspend` yet (clear
-  diagnostic), and native AOT execution is verified in CI (rustc), not in
-  the offline VM.
+  Rotlang-to-Rust AOT backend. Wave 7: AOT lowers `suspend` coroutines to
+  state machines with a Rust scheduler conformance-tested against the VM,
+  links modules (`generateLinked`), supports named arguments everywhere
+  and passes function values across the host bridge by handle. Remaining:
+  break/continue across a match *expression* inside suspend is a
+  diagnostic, handles/scheduler are single-threaded, and a lambda that
+  only calls a captured suspend closure without spawner context gets the
+  typed stub error.
 - The host API covers ECS/scenes, input, physics, render/HUD/UI, audio,
   animation, AI primitives, networking, save, assets, math, time, events,
   coroutines and headless simulation testing. Real network transport from
@@ -51,18 +59,23 @@ to approach it).
   in tests).
 - Ma3d Studio (Compose, editor UI only) has docking, hierarchy, inspector,
   visual scripting nodes that generate Rotlang round-trip, history,
-  profiler and capture-verified panels. The live profiler is fed by a seeded
-  window until wired to the play loop; the deep inspector edits demo values
-  until bound to the selected entity; AssetStudio is a model, not yet the
-  Assets panel. No AI in Studio (ADR-0023), no official mods (ADR-0021),
+  profiler and capture-verified panels. Wave 7: the profiler records real
+  measured frames (empty until something renders — never seeded), the deep
+  inspector is bound to the selected entity with undoable component edits,
+  the Assets panel runs on the AssetStudio session, palettes navigate by
+  keyboard, and the D2 white-on-black identity is the default theme.
+  Legacy panel code remains unused in the dock; demo component seeding is
+  by node name. No AI in Studio (ADR-0023), no official mods (ADR-0021),
   zero telemetry without exception (ADR-0027).
 
 ## Games
 
 - Two flagships: Emberfall (3D, Rotlang edition with co-op rollback) and the
-  2D campaign (20 levels, autopilot-proven). Emberfall's total Rotlang share
-  including the legacy Kotlin edition is ~44%; deleting/migrating the legacy
-  edition is the remaining lever. Dialog/quest localization EN/ES is partial
+  2D campaign (32 levels / 8 worlds). Wave 7 deleted Emberfall's legacy
+  Kotlin edition after porting its unique systems: Rotlang share is now
+  ~83% (Kotlin is host shell only), plus a third Rotlang game, Shardhold
+  (tower defense). New-world levels reuse proven geometries and are not
+  all autopilot-verified; balance beyond early waves is unverified. Dialog/quest localization EN/ES is partial
   outside wave-6 surfaces.
 
 ## Distribution
@@ -71,9 +84,13 @@ to approach it).
   **not published** until Emanuel buys the domain for `dev.ma3d:*`
   coordinates; dependencies are added manually/locally until then.
 - The open package registry protocol (signed packages, resolver, lockfile)
-  exists as models and CLI; there is no hosted registry yet. Ed25519 signing
-  is correct against RFC 8032 vectors but BigInteger-based and not
-  constant-time; session crypto likewise is not audited for adversaries.
+  exists as models and CLI; there is no hosted registry yet. Wave 7 added a
+  fast Ed25519 (radix-2^26, RFC 8032 vectors, batch verify) — still not
+  audited constant-time. Content gaps, declared: Vorbis residue decode is
+  not interop-verified against libvorbis files (fails typed instead of
+  emitting PCM), Zstd FSE sequences from reference frames are not
+  interop-verified (own encoder output passes `zstd -t`), ETC2/EXR PIZ
+  lack byte-level reference interop, BasisLZ is not implemented.
 
 ## Determinism and scale
 
@@ -82,3 +99,20 @@ to approach it).
   real Android hardware and real GPUs is unverified.
 - Performance numbers come from shared CI runners and a shared VM, labeled
   as such wherever they appear.
+
+## Native core (Rust, ADR-0044)
+
+- Emanuel's 2027-01-01 decision: the hard core (ECS, physics, jobs,
+  renderer, audio DSP, low-level net, codecs) migrates to Rust lane by
+  lane behind the same Kotlin interfaces, with equivalence tests against
+  the Kotlin reference before any default flips; Kotlin orchestrates
+  (Studio, toolchain, Gradle plugin, LSP, editor, JNI loading); Rotlang
+  stays the only authoring path. Wave 7 shipped the Cargo workspace
+  (9 crates, std-only, ~12.5k Rust lines, 104 cargo tests, clippy/fmt
+  clean), C ABI + raw JNI shim, Kotlin bindings (`:native-core`) and
+  shared equivalence vectors. The Kotlin implementations remain the
+  default and the reference; the GPU renderer itself is still
+  Kotlin/LWJGL behind the draw-list contract, Android native targets
+  build in CI (not on a real device), and dense-scene physics in Rust
+  is measurably slow (~111 ms/step for 2k overlapping spheres on the
+  shared VM) — the first optimization candidate, semantics unchanged.
