@@ -25,6 +25,11 @@ public class GameRender {
 
     public fun commandCount(): Int = commands.size
 
+    /** Adds a pre-built command (UI rendering, tooling overlays). */
+    public fun addCommand(command: DrawCommand) {
+        commands += command
+    }
+
     public fun clear() {
         commands.clear()
     }

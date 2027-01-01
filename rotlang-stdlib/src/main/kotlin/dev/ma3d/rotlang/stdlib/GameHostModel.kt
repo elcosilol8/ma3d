@@ -275,4 +275,10 @@ public data class GameHostSnapshot(
     public val currentMusic: String,
     public val gravityX: Double,
     public val gravityY: Double,
+    /** Wave-5 subsystems; null in snapshots built by older code. */
+    public val net: GameNetSnapshot? = null,
+    public val animation: GameAnimationSnapshot? = null,
+    public val ui: GameUiSnapshot? = null,
+    public val tasks: GameTasksSnapshot? = null,
+    public val assets: GameAssetsSnapshot? = null,
 )
