@@ -189,11 +189,15 @@ public class VulkanViewportRenderer private constructor(
             currentScene = scene,
             aspect = requestWidth.toFloat() / requestHeight.toFloat(),
             encodeSrgbInShader = !ImageBarrierPlanner.isSrgbFormat(colorFormat),
+            viewportWidth = requestWidth,
+            viewportHeight = requestHeight,
+            shadowsEnabled = true,
         )
         val clear = scene.clearColor
         val clearColor = floatArrayOf(clear.r, clear.g, clear.b, clear.a)
         val dynamicRendering = backend.features.dynamicRendering
         backend.submitAndWait { commandBuffer ->
+            sceneResources.recordShadowPass(commandBuffer, frameSlot = 0, dynamicRendering)
             if (dynamicRendering) {
                 color.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
                 depth.transition(
