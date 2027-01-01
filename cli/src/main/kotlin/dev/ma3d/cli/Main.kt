@@ -60,20 +60,10 @@ public object Ma3dCli {
     ): CliResult =
         when (command) {
             "new" -> ProjectCommands.newProject(commandArgs, workingDir, json)
-            "check" ->
-                if (isScriptArgument(commandArgs, workingDir)) {
-                    RotlangCommands.run(listOf("check") + commandArgs, workingDir, stdin)
-                } else {
-                    ProjectCommands.checkProject(commandArgs, workingDir, json)
-                }
+            "check" -> scriptOrProject("check", commandArgs, workingDir, stdin, json)
             "build" -> ProjectCommands.buildProject(commandArgs, workingDir, json)
             "cook" -> ProjectCommands.cookProject(commandArgs, workingDir, json)
-            "run" ->
-                if (isScriptArgument(commandArgs, workingDir)) {
-                    RotlangCommands.run(listOf("run") + commandArgs, workingDir, stdin)
-                } else {
-                    ProjectCommands.runProject(commandArgs, workingDir, json)
-                }
+            "run" -> scriptOrProject("run", commandArgs, workingDir, stdin, json)
             "export" -> ExportCommand.export(commandArgs, workingDir, json)
             "lsp" -> LspCommand.run(commandArgs, workingDir, stdin)
             "doctor" -> doctor(commandArgs, workingDir, json)
@@ -82,7 +72,10 @@ public object Ma3dCli {
             "lock" -> ProjectCommands.lockProject(commandArgs, workingDir, json)
             "migrate" -> ProjectCommands.migrateProject(commandArgs, workingDir, json)
             "info" -> ProjectCommands.infoProject(commandArgs, workingDir, json)
-            "registry" -> Wave6Commands.registry(commandArgs, workingDir, json)
+            "registry" -> Wave7Commands.registry(commandArgs, workingDir, json)
+            "bundle" -> Wave7Commands.bundle(commandArgs, workingDir, json)
+            "inspect" -> Wave7Commands.inspect(commandArgs, workingDir, json)
+            "audit" -> Wave7Commands.audit(commandArgs, workingDir, json)
             "migrate-api" -> Wave6Commands.migrateApi(commandArgs, workingDir, json)
             "fuzz" -> Wave6Commands.fuzz(commandArgs, json)
             "rot" -> RotlangCommands.run(commandArgs, workingDir, stdin)
@@ -90,6 +83,22 @@ public object Ma3dCli {
                 RotlangCommands.run(rest, workingDir, stdin)
             "help", "--help", "-h" -> help(commandArgs, json)
             else -> unknown(command, json)
+        }
+
+    /** `check`/`run`: a `.rot` argument targets the script, else the project. */
+    private fun scriptOrProject(
+        command: String,
+        commandArgs: List<String>,
+        workingDir: File,
+        stdin: List<String>,
+        json: Boolean,
+    ): CliResult =
+        if (isScriptArgument(commandArgs, workingDir)) {
+            RotlangCommands.run(listOf(command) + commandArgs, workingDir, stdin)
+        } else if (command == "check") {
+            ProjectCommands.checkProject(commandArgs, workingDir, json)
+        } else {
+            ProjectCommands.runProject(commandArgs, workingDir, json)
         }
 
     private fun finish(

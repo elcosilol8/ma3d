@@ -227,16 +227,59 @@ internal object Help {
             ),
             CommandHelp(
                 name = "registry",
-                summary = "search the open Rotlang package registry index",
-                usage = "ma3d registry search <query> [--index <file>]",
-                options = Wave6Commands.registrySpecs,
+                summary = "open Rotlang package registry: search/resolve/verify/info",
+                usage = "ma3d registry <search|resolve|verify|info> ...",
+                options = Wave7Commands.registryResolveSpecs,
                 details =
                     listOf(
-                        "Searches a registry index file (ma3d-registry/1 text format,",
-                        "servable as static HTTPS files). Open registry first, paid",
-                        "asset store later; nothing is published to Maven.",
+                        "Works against a registry index file (ma3d-registry/1 text",
+                        "format, servable as static HTTPS files). resolve pins into",
+                        "ma3d.lock; verify checks a signed package with Ed25519.",
+                        "Open registry first, paid asset store later; nothing is",
+                        "published to Maven.",
                     ),
-                examples = listOf("ma3d registry search pathfinding --index registry.txt"),
+                examples =
+                    listOf(
+                        "ma3d registry search pathfinding --index registry.txt",
+                        "ma3d registry resolve pathfinding@^1.0 --index registry.txt --write",
+                        "ma3d registry verify pathfinding.ma3dpak",
+                    ),
+            ),
+            CommandHelp(
+                name = "bundle",
+                summary = "verify a deterministic export bundle",
+                usage = "ma3d bundle verify <bundle.zip>",
+                options = Wave7Commands.bundleSpecs,
+                details =
+                    listOf(
+                        "Checks sorted entries, safe paths and manifest.txt",
+                        "SHA-256 hashes, so CI can prove two exports identical.",
+                    ),
+                examples = listOf("ma3d bundle verify build/game.zip"),
+            ),
+            CommandHelp(
+                name = "inspect",
+                summary = "inspect one asset the way the cooker sees it",
+                usage = "ma3d inspect <asset-file>",
+                options = Wave7Commands.inspectSpecs,
+                details =
+                    listOf(
+                        "Ogg Vorbis decode stats, EXR (tiled/PIZ) channels and",
+                        "ranges, KTX2 format/supercompression, signed packages.",
+                    ),
+                examples = listOf("ma3d inspect assets/music.ogg", "ma3d inspect assets/sky.exr"),
+            ),
+            CommandHelp(
+                name = "audit",
+                summary = "deep doctor: ma3d.rot/lock, scripts, tests, assets",
+                usage = "ma3d audit [project-dir]",
+                options = Wave7Commands.auditSpecs,
+                details =
+                    listOf(
+                        "Checks ma3d.lock freshness against ma3d.rot, Rotlang",
+                        "script/test presence and open-format asset inventory.",
+                    ),
+                examples = listOf("ma3d audit", "ma3d audit my-game --json"),
             ),
             CommandHelp(
                 name = "migrate-api",
