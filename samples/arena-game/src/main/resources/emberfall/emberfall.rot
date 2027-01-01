@@ -1,0 +1,2443 @@
+// Emberfall (Rotlang edition) — the flagship action RPG, written in Rotlang.
+//
+// This file IS the game: two-hero co-op, the dungeon, the Elder's quest
+// chain, inventory and equipment, enemy AI, status effects, the shrine,
+// night waves, the Emberlord boss, HUD, minimap, dialogue, scenes and save
+// data. Kotlin only hosts the engine systems (entities, AABB physics, draw
+// list, audio events, input, seeded RNG, versioned saves) and feeds one
+// input frame per tick; the co-op session layer (input delay, prediction,
+// rollback, replay) also lives in Kotlin because it is transport, not
+// gameplay. There is no second gameplay path: if it is gameplay, it is here.
+//
+// Controls (one shared keyboard, two heroes):
+//   Hero 1: W/A/S/D move, F melee, G ember bolt, SHIFT dash, Q potion,
+//           E interact (Elder, chests, shrine, revive partner)
+//   Hero 2: arrows move, K melee, L ember bolt, J dash, U potion,
+//           I interact
+//   P or ESC pause, ENTER start/confirm, M mute, H help from the menu.
+//
+// Hot reload: `val` tuning below takes the new value on reload while every
+// `var` global (run state) and every host entity is preserved, so a designer
+// can retune the boss mid-fight without losing the fight.
+
+// ---------------------------------------------------------------------------
+// Tuning. `val` so hot reload applies edits immediately.
+// ---------------------------------------------------------------------------
+
+val worldWidth = 1280.0
+val worldHeight = 800.0
+val heroSpeed = 235.0
+val heroSize = 30.0
+val heroBaseHealth = 150.0
+val heroHealthPerLevel = 14.0
+val meleeRange = 74.0
+val meleeArcDot = 0.15
+val meleeCooldownSeconds = 0.34
+val boltCooldownSeconds = 0.42
+val boltManaCost = 12.0
+val boltSpeed = 560.0
+val dashCooldownSeconds = 1.35
+val dashSpeedMultiplier = 3.1
+val dashSeconds = 0.16
+val dashInvulnerableSeconds = 0.22
+val manaRegenPerSecond = 11.0
+val maxMana = 60.0
+val potionHeal = 62.0
+val reviveChannelSeconds = 2.4
+val reviveHealthFraction = 0.45
+val downedBleedSeconds = 24.0
+val interactRange = 86.0
+val pickupRadius = 44.0
+val perceptionRadius = 330.0
+val leashRadius = 560.0
+val enemyContactRange = 46.0
+val maxEnemiesAlive = 18
+val nightSeconds = 95.0
+val shrineChannelSeconds = 6.0
+val comboWindowSeconds = 1.6
+val critChance = 0.14
+val critMultiplier = 1.85
+val burnSeconds = 2.6
+val burnDps = 7.0
+val poisonSeconds = 4.0
+val poisonDps = 4.5
+val slowSeconds = 1.8
+val slowMultiplier = 0.55
+val stunSeconds = 0.7
+val trapDamage = 16.0
+val trapCycleSeconds = 2.8
+val lavaDps = 13.0
+val bossSummonCap = 6
+val shopPotionPrice = 25
+val shopSwordPrice = 140
+val shopArmorPrice = 130
+val autosaveSeconds = 25.0
+
+// Difficulty is mutable run state: it survives hot reload and is saved.
+var difficulty = 1.0
+var masterVolumeSetting = 0.8
+
+// ---------------------------------------------------------------------------
+// Types: enemy tuning as data, effects as a sealed hierarchy.
+// ---------------------------------------------------------------------------
+
+enum class Foe(val hp: Float, val damage: Float, val speed: Float, val xp: Int,
+               val gold: Int, val sprite: String, val size: Float, val armor: Float) {
+    HUSK(46.0, 9.0, 96.0, 16, 5, "husk", 30.0, 2.0),
+    WISP(34.0, 11.0, 128.0, 20, 7, "wisp", 26.0, 0.0),
+    STALKER(58.0, 15.0, 168.0, 26, 9, "stalker", 28.0, 4.0),
+    BRUTE(160.0, 21.0, 72.0, 58, 32, "brute", 48.0, 34.0),
+    ACOLYTE(72.0, 13.0, 92.0, 34, 14, "acolyte", 30.0, 6.0),
+    EMBERLORD(1150.0, 32.0, 88.0, 420, 260, "emberlord", 78.0, 48.0);
+
+    fun isBoss(): Bool = this == Foe.EMBERLORD
+    fun isRanged(): Bool = this == Foe.WISP || this == Foe.ACOLYTE
+}
+
+sealed class Reward {
+    data class Heal(val amount: Float) : Reward
+    data class Gold(val amount: Int) : Reward
+    data class Shard(val amount: Int) : Reward
+    data class Mana(val amount: Float) : Reward
+    object Potion : Reward
+    object Sword : Reward
+    object Armor : Reward
+}
+
+data class Vec2(val x: Float, val y: Float)
+
+operator fun Vec2.plus(other: Vec2): Vec2 = Vec2(x + other.x, y + other.y)
+operator fun Vec2.minus(other: Vec2): Vec2 = Vec2(x - other.x, y - other.y)
+operator fun Vec2.times(scale: Float): Vec2 = Vec2(x * scale, y * scale)
+
+fun Vec2.magnitude(): Float = sqrt(x * x + y * y)
+
+fun Vec2.normalized(): Vec2 {
+    val len = sqrt(x * x + y * y)
+    if (len < 0.0001) { return Vec2(1.0, 0.0) }
+    return Vec2(x / len, y / len)
+}
+
+fun Vec2.dot(other: Vec2): Float = x * other.x + y * other.y
+
+object Palette {
+    val background: String = "#14101d"
+    val floor: String = "#1e1830"
+    val floorAlt: String = "#241c38"
+    val wall: String = "#3a2f57"
+    val wallTop: String = "#4b3d70"
+    val panel: String = "#1b1628"
+    val text: String = "#f4ead8"
+    val muted: String = "#a99bc4"
+    val accent: String = "#ffb347"
+    val ember: String = "#ff7a33"
+    val health: String = "#5aff8a"
+    val healthLow: String = "#ff5a5a"
+    val mana: String = "#4da3ff"
+    val hero1: String = "#ffd24d"
+    val hero2: String = "#6ee7ff"
+    val danger: String = "#ff5a5a"
+    val shrine: String = "#9d7bff"
+    val gold: String = "#ffd700"
+    val poison: String = "#8aff5a"
+    val frost: String = "#aee9ff"
+}
+
+archetype hero { hp = 150.0; speed = 235.0; sprite = "hero"; size = 30.0 }
+archetype elder { hp = 999.0; sprite = "elder"; size = 32.0 }
+archetype bolt { speed = 560.0; damage = 26.0; sprite = "ember-bolt"; size = 10.0 }
+archetype spit { speed = 330.0; damage = 13.0; sprite = "spit"; size = 10.0 }
+
+// ---------------------------------------------------------------------------
+// Run state. Every `var` survives hot reload; the rollback layer snapshots
+// these globals together with the host world, so co-op correction replays
+// exactly. Flags are Int (0/1) so save/rollback kinds stay stable.
+// ---------------------------------------------------------------------------
+
+var hero1Id = -1
+var hero2Id = -1
+var elderId = -1
+var bossId = -1
+var shrineId = -1
+var doorId = -1
+
+var gold = 0
+var shards = 0
+var kills = 0
+var deaths = 0
+var revives = 0
+var potions = 2
+var swordTier = 1
+var armorTier = 1
+var heroLevel = 1
+var heroXp = 0
+var night = 1
+var nightTimer = 95.0
+var spawnQueue = 0
+var spawnTimer = 0.0
+var gamesPlayed = 0
+var victories = 0
+var bestNight = 0
+
+// Quest chain: 0 shards, 1 cull, 2 shrine, 3 emberlord, 4 done.
+// questState: 0 not accepted, 1 active, 2 complete (turn in), 3 turned in.
+var questIndex = 0
+var questState = 0
+var questProgress = 0
+var questsTurnedIn = 0
+var shrineProgress = 0.0
+var shrineCleansed = 0
+var bossSpawned = 0
+var bossPhase = 0
+var bossEnrages = 0
+
+var faceX1 = 1.0
+var faceY1 = 0.0
+var faceX2 = -1.0
+var faceY2 = 0.0
+var mana1 = 60.0
+var mana2 = 60.0
+var meleeCd1 = 0.0
+var meleeCd2 = 0.0
+var boltCd1 = 0.0
+var boltCd2 = 0.0
+var dashCd1 = 0.0
+var dashCd2 = 0.0
+var dashTime1 = 0.0
+var dashTime2 = 0.0
+var invuln1 = 0.0
+var invuln2 = 0.0
+var combo1 = 0
+var combo2 = 0
+var comboTimer1 = 0.0
+var comboTimer2 = 0.0
+var downed1 = 0
+var downed2 = 0
+var bleedTimer1 = 0.0
+var bleedTimer2 = 0.0
+var reviveProgress = 0.0
+var hurtFlash1 = 0.0
+var hurtFlash2 = 0.0
+var interactCd = 0.0
+
+var damageDealt = 0.0
+var damageTaken = 0.0
+var swings = 0
+var swingsHit = 0
+var boltsCast = 0
+var dashes = 0
+var potionsUsed = 0
+var pickupsCollected = 0
+var chestsOpened = 0
+var crits = 0
+
+var dialogueSpeaker = ""
+var dialogueText = ""
+var dialogueTimer = 0.0
+var bannerText = ""
+var bannerTimer = 0.0
+var objectivePulse = 0.0
+
+// ---------------------------------------------------------------------------
+// Small helpers. Entity ids read like objects in gameplay code.
+// ---------------------------------------------------------------------------
+
+fun Int.pos(): Vec2 = Vec2(entityX(this), entityY(this))
+
+fun Int.isAlive(): Bool = entityAlive(this) && entityHealth(this) > 0.0
+
+fun Int.healthFraction(): Float {
+    if (!entityAlive(this)) { return 0.0 }
+    return clamp(entityHealth(this) / max(1.0, entityMaxHealth(this)), 0.0, 1.0)
+}
+
+fun Int.dataFloat(key: String, fallback: Float): Float =
+    float(entityData(this, key) ?: fallback)
+
+fun Int.dataInt(key: String, fallback: Int): Int =
+    int(entityData(this, key) ?: fallback)
+
+fun Int.dataText(key: String): String {
+    val value = entityData(this, key)
+    if (value == null) { return "" }
+    return toString(value)
+}
+
+infix fun Int.distanceTo(other: Int): Float = entityDistance(this, other)
+
+fun heroId(player: Int): Int = if (player == 1) { hero1Id } else { hero2Id }
+
+fun partnerId(player: Int): Int = if (player == 1) { hero2Id } else { hero1Id }
+
+fun heroDowned(player: Int): Bool =
+    if (player == 1) { downed1 == 1 } else { downed2 == 1 }
+
+fun heroFacing(player: Int): Vec2 =
+    if (player == 1) { Vec2(faceX1, faceY1) } else { Vec2(faceX2, faceY2) }
+
+fun clampToWorld(value: Float, limit: Float): Float = clamp(value, 24.0, limit - 24.0)
+
+fun directionTo(origin: Vec2, destination: Vec2): Vec2 = (destination - origin).normalized()
+
+fun say(speaker: String, text: String) {
+    dialogueSpeaker = speaker
+    dialogueText = text
+    dialogueTimer = 5.0
+}
+
+fun banner(text: String) {
+    bannerText = text
+    bannerTimer = 3.2
+    emitEvent("banner", text)
+}
+
+fun questTarget(): Int = when (questIndex) {
+    0 -> 6
+    1 -> 12
+    2 -> 1
+    3 -> 1
+    else -> 0
+}
+
+fun questName(): String = when (questIndex) {
+    0 -> "Ember Shards"
+    1 -> "Cull the Dark"
+    2 -> "Cleanse the Shrine"
+    3 -> "Slay the Emberlord"
+    else -> "Dawn Restored"
+}
+
+fun questHint(): String = when {
+    questState == 0 -> "Speak with Elder Maren (E / I)"
+    questState == 2 -> "Return to Elder Maren"
+    questIndex == 0 -> "Gather ember shards from the fallen"
+    questIndex == 1 -> "Defeat the creatures of the dark"
+    questIndex == 2 -> "Channel at the shrine together"
+    questIndex == 3 -> "Face the Emberlord beyond the door"
+    else -> "The ember dawn is yours"
+}
+
+fun xpForNextLevel(): Int = int(xpForLevel(heroLevel * 1.0, 90.0, 1.45))
+
+fun swordDamage(): Float = 19.0 + (swordTier - 1) * 6.0 + (heroLevel - 1) * 2.2
+
+fun armorPoints(): Float = 6.0 + (armorTier - 1) * 9.0 + (heroLevel - 1) * 1.5
+
+fun boltDamage(distance: Float): Float {
+    val base = 26.0 + (heroLevel - 1) * 3.0 + (swordTier - 1) * 2.0
+    return base * damageFalloff(distance, 260.0, 720.0, 0.4)
+}
+
+// ---------------------------------------------------------------------------
+// The dungeon: one hand-laid screen of rooms. Walls are solid host
+// entities; everything else is script data. Layout (1280x800):
+//   west hall (spawn + Elder) | central court (shrine) | east vault (boss)
+//   north gallery and south crypt connect them; traps guard the shortcuts.
+// ---------------------------------------------------------------------------
+
+fun wall(x: Float, y: Float, width: Float, height: Float) {
+    val id = spawnEntity("wall", x, y, width, height)
+    setSolid(id, true)
+    setSprite(id, "dungeon-wall")
+    setTag(id, "wall")
+}
+
+fun torch(x: Float, y: Float) {
+    val id = spawnEntity("torch", x, y, 14.0, 14.0)
+    setSprite(id, "torch")
+    setEntityData(id, "flicker", rngRange(0.0, 6.28, "decor"))
+}
+
+fun chest(x: Float, y: Float, loot: String) {
+    val id = spawnEntity("chest", x, y, 34.0, 28.0)
+    setSprite(id, "chest-closed")
+    setEntityData(id, "loot", loot)
+    setEntityData(id, "opened", 0)
+}
+
+fun trap(x: Float, y: Float, phase: Float) {
+    val id = spawnEntity("trap", x, y, 64.0, 64.0)
+    setSprite(id, "spike-trap")
+    setEntityData(id, "phase", phase)
+    setEntityData(id, "armed", 0)
+}
+
+fun lavaPool(x: Float, y: Float, width: Float, height: Float) {
+    val id = spawnEntity("lava", x, y, width, height)
+    setSprite(id, "lava")
+}
+
+fun buildDungeon() {
+    // Border walls (non-overlapping segments; solid-vs-solid never pushes).
+    wall(worldWidth / 2.0, 14.0, worldWidth, 28.0)
+    wall(worldWidth / 2.0, worldHeight - 14.0, worldWidth, 28.0)
+    wall(14.0, worldHeight / 2.0, 28.0, worldHeight - 56.0)
+    wall(worldWidth - 14.0, worldHeight / 2.0, 28.0, worldHeight - 56.0)
+    // West hall divider with a north and a south doorway.
+    wall(360.0, 190.0, 26.0, 300.0)
+    wall(360.0, 610.0, 26.0, 300.0)
+    // East vault divider; the boss door seals the middle doorway.
+    wall(920.0, 175.0, 26.0, 270.0)
+    wall(920.0, 625.0, 26.0, 270.0)
+    doorId = spawnEntity("door", 920.0, 400.0, 30.0, 180.0)
+    setSolid(doorId, true)
+    setSprite(doorId, "ember-door")
+    setTag(doorId, "boss-door")
+    setEntityData(doorId, "locked", 1)
+    // Central court pillars (cover against wisps and the boss).
+    wall(520.0, 250.0, 44.0, 44.0)
+    wall(760.0, 250.0, 44.0, 44.0)
+    wall(520.0, 550.0, 44.0, 44.0)
+    wall(760.0, 550.0, 44.0, 44.0)
+    wall(640.0, 400.0, 56.0, 56.0)
+    // North gallery and south crypt stubs.
+    wall(640.0, 120.0, 300.0, 24.0)
+    wall(640.0, 680.0, 300.0, 24.0)
+    wall(180.0, 400.0, 24.0, 180.0)
+    wall(1100.0, 400.0, 24.0, 180.0)
+    // Torches light the rooms (drawn as flickering glow).
+    torch(90.0, 90.0)
+    torch(90.0, 710.0)
+    torch(300.0, 90.0)
+    torch(300.0, 710.0)
+    torch(470.0, 400.0)
+    torch(810.0, 400.0)
+    torch(640.0, 190.0)
+    torch(640.0, 610.0)
+    torch(990.0, 90.0)
+    torch(990.0, 710.0)
+    torch(1190.0, 90.0)
+    torch(1190.0, 710.0)
+    // Hazards and treasure.
+    trap(640.0, 300.0, 0.0)
+    trap(640.0, 500.0, 1.4)
+    trap(460.0, 640.0, 0.7)
+    trap(820.0, 160.0, 2.1)
+    lavaPool(640.0, 735.0, 220.0, 44.0)
+    lavaPool(640.0, 65.0, 220.0, 44.0)
+    chest(110.0, 130.0, "potion")
+    chest(640.0, 90.0, "sword")
+    chest(640.0, 710.0, "armor")
+    chest(1170.0, 130.0, "gold")
+    chest(1170.0, 670.0, "shard")
+    // The shrine anchors the central court.
+    shrineId = spawnEntity("shrine", 640.0, 400.0, 64.0, 64.0)
+    setSprite(shrineId, "shrine-dim")
+    setTag(shrineId, "shrine")
+}
+
+fun spawnHero(player: Int, at: Vec2): Int {
+    val tuning = archetype("hero")
+    val id = spawnEntity("hero", at.x, at.y, tuning.size, tuning.size)
+    setMaxHealth(id, heroBaseHealth, true)
+    setSprite(id, if (player == 1) { "hero-ember" } else { "hero-frost" })
+    setTag(id, if (player == 1) { "hero1" } else { "hero2" })
+    setEntityData(id, "player", player)
+    setEntityData(id, "burn", 0.0)
+    setEntityData(id, "poison", 0.0)
+    setEntityData(id, "slow", 0.0)
+    return id
+}
+
+fun spawnElder() {
+    val tuning = archetype("elder")
+    elderId = spawnEntity("elder", 150.0, 400.0, tuning.size, tuning.size)
+    setMaxHealth(elderId, tuning.hp, true)
+    setSprite(elderId, tuning.sprite)
+    setTag(elderId, "elder")
+}
+
+// Spawn points ring the court and galleries; index-stable for replays.
+fun spawnPointX(index: Int): Float = when (index % 10) {
+    0 -> 470.0
+    1 -> 810.0
+    2 -> 640.0
+    3 -> 470.0
+    4 -> 810.0
+    5 -> 250.0
+    6 -> 1030.0
+    7 -> 640.0
+    8 -> 180.0
+    else -> 1100.0
+}
+
+fun spawnPointY(index: Int): Float = when (index % 10) {
+    0 -> 170.0
+    1 -> 170.0
+    2 -> 230.0
+    3 -> 630.0
+    4 -> 630.0
+    5 -> 130.0
+    6 -> 130.0
+    7 -> 570.0
+    8 -> 670.0
+    else -> 670.0
+}
+
+fun foeLevel(): Int = 1 + (night - 1) + int(heroLevel / 3)
+
+fun foeHealth(foe: Foe, level: Int): Float =
+    foe.hp * (1.0 + (level - 1) * 0.22) * difficulty
+
+fun foeDamage(foe: Foe, level: Int): Float =
+    foe.damage * (1.0 + (level - 1) * 0.13) * difficulty
+
+fun spawnFoe(foe: Foe, at: Vec2): Int {
+    val level = foeLevel()
+    val id = spawnEntity("enemy", at.x, at.y, foe.size, foe.size)
+    setMaxHealth(id, foeHealth(foe, level), true)
+    setSprite(id, foe.sprite)
+    setTag(id, if (foe.isBoss()) { "boss" } else { "foe" })
+    setEntityData(id, "kind", foe.name)
+    setEntityData(id, "level", level)
+    setEntityData(id, "damage", foeDamage(foe, level))
+    setEntityData(id, "speed", foe.speed)
+    setEntityData(id, "armor", foe.armor)
+    setEntityData(id, "xp", foe.xp)
+    setEntityData(id, "gold", foe.gold)
+    setEntityData(id, "ai", "patrol")
+    setEntityData(id, "homeX", at.x)
+    setEntityData(id, "homeY", at.y)
+    setEntityData(id, "patrolX", at.x)
+    setEntityData(id, "patrolY", at.y)
+    setEntityData(id, "attackCd", rngRange(0.2, 0.9, "ai"))
+    setEntityData(id, "shootCd", rngRange(1.0, 2.4, "ai"))
+    setEntityData(id, "strafeSign", if (rngChance(0.5, "ai")) { 1.0 } else { -1.0 })
+    setEntityData(id, "burn", 0.0)
+    setEntityData(id, "poison", 0.0)
+    setEntityData(id, "slow", 0.0)
+    setEntityData(id, "stun", 0.0)
+    setEntityData(id, "alerted", 0)
+    setEntityData(id, "chargeCd", 3.0)
+    setEntityData(id, "charging", 0.0)
+    if (foe.isBoss()) { bossId = id }
+    return id
+}
+
+fun kindForNight(): Foe {
+    val roll = rngFloat("spawn")
+    return when {
+        night >= 3 && roll < 0.14 -> Foe.BRUTE
+        night >= 2 && roll < 0.30 -> Foe.ACOLYTE
+        roll < 0.48 -> Foe.STALKER
+        roll < 0.72 -> Foe.WISP
+        else -> Foe.HUSK
+    }
+}
+
+fun populateDungeon() {
+    // Opening population: husks and wisps in the court, stalkers in the
+    // galleries. The vault stays empty until the Emberlord wakes.
+    spawnFoe(Foe.HUSK, Vec2(560.0, 300.0))
+    spawnFoe(Foe.HUSK, Vec2(720.0, 500.0))
+    spawnFoe(Foe.WISP, Vec2(720.0, 300.0))
+    spawnFoe(Foe.WISP, Vec2(560.0, 500.0))
+    spawnFoe(Foe.STALKER, Vec2(640.0, 180.0))
+    spawnFoe(Foe.STALKER, Vec2(640.0, 620.0))
+    spawnFoe(Foe.HUSK, Vec2(250.0, 160.0))
+    spawnFoe(Foe.HUSK, Vec2(250.0, 640.0))
+    spawnFoe(Foe.ACOLYTE, Vec2(820.0, 400.0))
+    spawnFoe(Foe.BRUTE, Vec2(640.0, 400.0) + Vec2(0.0, -150.0))
+}
+
+// ---------------------------------------------------------------------------
+// Pickups, rewards, floating text and particles.
+// ---------------------------------------------------------------------------
+
+fun dropPickup(kind: String, at: Vec2, amount: Int) {
+    val id = spawnEntity("pickup", at.x, at.y, 22.0, 22.0)
+    setSprite(id, "pickup-" + kind)
+    setEntityData(id, "kind", kind)
+    setEntityData(id, "amount", amount)
+    setEntityData(id, "life", 45.0)
+    setEntityData(id, "bob", rngRange(0.0, 6.28, "loot"))
+}
+
+fun rewardOf(kind: String, amount: Int): Reward = when (kind) {
+    "heart" -> Heal(34.0)
+    "gold" -> Gold(amount)
+    "shard" -> Shard(amount)
+    "mana" -> Mana(30.0)
+    "potion" -> Potion
+    "sword" -> Sword
+    "armor" -> Armor
+    else -> Gold(1)
+}
+
+fun applyReward(player: Int, reward: Reward) {
+    val id = heroId(player)
+    when (reward) {
+        is Heal -> {
+            healEntity(id, reward.amount)
+            floatText(id.pos(), "+HP", Palette.health)
+            playSound("heal", 0.8, 1.1)
+        }
+        is Gold -> {
+            gold += reward.amount
+            floatText(id.pos(), "+" + toString(reward.amount) + "g", Palette.gold)
+            playSound("coin", 0.7, rngRange(0.95, 1.15, "audio"))
+        }
+        is Shard -> {
+            shards += reward.amount
+            floatText(id.pos(), "SHARD", Palette.ember)
+            playSound("shard", 0.85, 1.2)
+            emitEvent("shard", shards)
+            advanceQuest(0, reward.amount)
+        }
+        is Mana -> {
+            if (player == 1) { mana1 = min(maxMana, mana1 + reward.amount) }
+            else { mana2 = min(maxMana, mana2 + reward.amount) }
+            floatText(id.pos(), "+MANA", Palette.mana)
+            playSound("mana", 0.7, 1.25)
+        }
+        is Potion -> {
+            potions += 1
+            floatText(id.pos(), "POTION", Palette.health)
+            playSound("potion", 0.8, 1.0)
+        }
+        is Sword -> {
+            swordTier += 1
+            banner("Ember sword reforged (tier " + toString(swordTier) + ")")
+            playSound("forge", 0.9, 0.9)
+            emitEvent("sword-tier", swordTier)
+        }
+        is Armor -> {
+            armorTier += 1
+            banner("Warded armor reforged (tier " + toString(armorTier) + ")")
+            playSound("forge", 0.9, 0.8)
+            emitEvent("armor-tier", armorTier)
+        }
+    }
+}
+
+fun floatText(at: Vec2, text: String, color: String) {
+    val id = spawnEntity("floattext", at.x, at.y - 26.0, 8.0, 8.0)
+    setEntityData(id, "text", text)
+    setEntityData(id, "color", color)
+    setEntityData(id, "life", 0.95)
+    setVelocity(id, rngRange(-14.0, 14.0, "fx"), -52.0)
+}
+
+fun burst(at: Vec2, count: Int, sprite: String, speed: Float) {
+    for (i in 0 until count) {
+        if (entityCount("particle") > 220) { return }
+        val id = spawnEntity("particle", at.x, at.y, 7.0, 7.0)
+        setSprite(id, sprite)
+        val angle = rngRange(0.0, 6.283, "fx")
+        val velocity = rngRange(speed * 0.3, speed, "fx")
+        setVelocity(id, cos(angle) * velocity, sin(angle) * velocity)
+        setEntityData(id, "life", rngRange(0.3, 0.85, "fx"))
+    }
+}
+
+fun dropLoot(foeKind: String, at: Vec2) {
+    // Shards drive quest 0, so they drop generously until it is turned in.
+    val shardChance = if (questIndex == 0 && questState == 1) { 0.55 } else { 0.16 }
+    if (rngChance(shardChance, "loot")) {
+        dropPickup("shard", at, 1)
+        return
+    }
+    val roll = rngFloat("loot")
+    when {
+        foeKind == "BRUTE" && roll < 0.7 -> dropPickup("heart", at + Vec2(-24.0, 0.0), 1)
+        roll < 0.20 -> dropPickup("heart", at, 1)
+        roll < 0.34 -> dropPickup("mana", at, 1)
+        roll < 0.44 -> dropPickup("potion", at, 1)
+        roll < 0.72 -> dropPickup("gold", at, rngInt(9, "loot") + 3)
+        else -> dropPickup("gold", at, rngInt(4, "loot") + 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progression, quests, dialogue and the Elder's shop.
+// ---------------------------------------------------------------------------
+
+fun gainXp(amount: Int) {
+    heroXp += amount
+    emitEvent("xp", heroXp)
+    while (heroXp >= xpForNextLevel()) {
+        heroXp -= xpForNextLevel()
+        heroLevel += 1
+        val newMax = heroBaseHealth + (heroLevel - 1) * heroHealthPerLevel
+        setMaxHealth(hero1Id, newMax, false)
+        setMaxHealth(hero2Id, newMax, false)
+        healEntity(hero1Id, heroHealthPerLevel)
+        healEntity(hero2Id, heroHealthPerLevel)
+        banner("Level " + toString(heroLevel) + " — the ember brightens")
+        playSound("level-up", 0.9, 1.0)
+        burst(hero1Id.pos(), 18, "ember-particle", 150.0)
+        burst(hero2Id.pos(), 18, "frost-particle", 150.0)
+        emitEvent("level", heroLevel)
+    }
+}
+
+fun advanceQuest(forQuest: Int, amount: Int) {
+    if (questState != 1 || questIndex != forQuest) { return }
+    questProgress += amount
+    emitEvent("quest-progress", questProgress)
+    if (questProgress >= questTarget()) {
+        questState = 2
+        banner("Quest complete: " + questName())
+        playSound("quest-complete", 0.9, 1.0)
+        say("Elder Maren", "It is done. Come back to me, both of you.")
+    }
+}
+
+fun questRewardGold(index: Int): Int = when (index) {
+    0 -> 60
+    1 -> 110
+    2 -> 160
+    else -> 400
+}
+
+fun questRewardXp(index: Int): Int = when (index) {
+    0 -> 80
+    1 -> 140
+    2 -> 200
+    else -> 520
+}
+
+fun elderGreeting(): String = when {
+    questState == 2 -> "You carry the dawn with you. Let me see."
+    questIndex == 0 && questState == 0 ->
+        "The ember shattered, children. Gather six shards for me."
+    questIndex == 0 -> "Shards sing when they are near. Follow the song."
+    questIndex == 1 && questState == 0 ->
+        "The dark breeds in the court. Cull twelve of its creatures."
+    questIndex == 1 -> "Stand back to back. The dark hates that."
+    questIndex == 2 && questState == 0 ->
+        "The shrine is choked with ash. Channel together to cleanse it."
+    questIndex == 2 -> "Two flames, one prayer. Do not break the channel."
+    questIndex == 3 && questState == 0 ->
+        "The Emberlord waits beyond the door. End the long night."
+    questIndex == 3 -> "He fears the moment you revive each other. Use it."
+    else -> "Dawn, at last. The village will remember your names."
+}
+
+fun acceptQuest() {
+    questState = 1
+    questProgress = 0
+    banner("Quest: " + questName())
+    playSound("quest-accept", 0.85, 1.0)
+    emitEvent("quest-accepted", questIndex)
+    if (questIndex == 3) {
+        // The boss door unseals; the Emberlord wakes in the vault.
+        setEntityData(doorId, "locked", 0)
+        setSolid(doorId, false)
+        setSprite(doorId, "ember-door-open")
+        spawnBoss()
+    }
+}
+
+fun turnInQuest() {
+    val rewardGold = questRewardGold(questIndex)
+    val rewardXp = questRewardXp(questIndex)
+    gold += rewardGold
+    potions += 1
+    questsTurnedIn += 1
+    questState = 3
+    banner("+" + toString(rewardGold) + " gold, +1 potion")
+    playSound("quest-turnin", 0.9, 1.05)
+    emitEvent("quest-turned-in", questIndex)
+    gainXp(rewardXp)
+    if (questIndex < 3) {
+        questIndex += 1
+        questState = 0
+        questProgress = 0
+    } else {
+        victory()
+    }
+}
+
+fun talkToElder(player: Int) {
+    say("Elder Maren", elderGreeting())
+    playSound("elder-talk", 0.7, rngRange(0.95, 1.05, "audio"))
+    if (questState == 2) {
+        turnInQuest()
+    } else if (questState == 0 && questIndex <= 3) {
+        acceptQuest()
+    }
+}
+
+fun buyFromElder(slot: Int) {
+    // Shop keys work near the Elder: 1 potion, 2 sword, 3 armor.
+    if (entityDistance(hero1Id, elderId) > interactRange &&
+        entityDistance(hero2Id, elderId) > interactRange) {
+        say("Elder Maren", "Come closer if you want to trade.")
+        return
+    }
+    when (slot) {
+        1 -> {
+            if (gold < shopPotionPrice) {
+                say("Elder Maren", "A potion is " + toString(shopPotionPrice) + " gold.")
+                playSound("denied", 0.7, 0.8)
+                return
+            }
+            gold -= shopPotionPrice
+            potions += 1
+            say("Elder Maren", "Drink deep, and share.")
+            playSound("coin", 0.8, 1.1)
+        }
+        2 -> {
+            val price = shopSwordPrice * swordTier
+            if (gold < price) {
+                say("Elder Maren", "Reforging the sword costs " + toString(price) + " gold.")
+                playSound("denied", 0.7, 0.8)
+                return
+            }
+            gold -= price
+            applyReward(1, Sword)
+        }
+        else -> {
+            val price = shopArmorPrice * armorTier
+            if (gold < price) {
+                say("Elder Maren", "Warding the armor costs " + toString(price) + " gold.")
+                playSound("denied", 0.7, 0.8)
+                return
+            }
+            gold -= price
+            applyReward(1, Armor)
+        }
+    }
+    emitEvent("shop", gold)
+}
+
+// ---------------------------------------------------------------------------
+// Combat resolution: damage, status effects, death, loot, XP.
+// ---------------------------------------------------------------------------
+
+fun applyStatus(id: Int, status: String, seconds: Float) {
+    val current = id.dataFloat(status, 0.0)
+    if (seconds > current) {
+        setEntityData(id, status, seconds)
+    }
+}
+
+fun damageFoe(id: Int, rawAmount: Float, sourcePlayer: Int, canCrit: Bool) {
+    if (!id.isAlive()) { return }
+    var amount = rawAmount
+    var crit = 0
+    if (canCrit && rngChance(critChance, "combat")) {
+        amount = amount * critMultiplier
+        crit = 1
+        crits += 1
+    }
+    val armor = id.dataFloat("armor", 0.0)
+    amount = amount * armorMitigation(armor, 60.0)
+    val remaining = damageEntity(id, amount)
+    damageDealt += amount
+    setEntityData(id, "alerted", 1)
+    setEntityData(id, "ai", "chase")
+    if (crit == 1) {
+        floatText(id.pos(), "CRIT " + toString(int(amount)), Palette.accent)
+        playSound("crit", 0.85, 1.15)
+    } else {
+        floatText(id.pos(), toString(int(amount)), Palette.text)
+    }
+    burst(id.pos(), 5, "ember-particle", 130.0)
+    playSound("hit", 0.6, rngRange(0.92, 1.12, "audio"))
+    if (remaining <= 0.0) {
+        killFoe(id, sourcePlayer)
+    } else if (hasTag(id, "boss")) {
+        updateBossPhase(id)
+    }
+}
+
+fun killFoe(id: Int, sourcePlayer: Int) {
+    val kind = id.dataText("kind")
+    val at = id.pos()
+    val xp = id.dataInt("xp", 10)
+    val foeGold = id.dataInt("gold", 3)
+    val wasBoss = hasTag(id, "boss")
+    despawnEntity(id)
+    kills += 1
+    gold += foeGold
+    emitEvent("kill", kills)
+    playSound("foe-down", 0.75, rngRange(0.88, 1.1, "audio"))
+    burst(at, 16, "ash-particle", 170.0)
+    gainXp(xp)
+    advanceQuest(1, 1)
+    if (wasBoss) {
+        bossId = -1
+        screenShake(14.0)
+        banner("The Emberlord falls")
+        playSound("boss-down", 0.95, 0.75)
+        dropPickup("heart", at + Vec2(-40.0, 0.0), 1)
+        dropPickup("heart", at + Vec2(40.0, 0.0), 1)
+        dropPickup("shard", at, 2)
+        advanceQuest(3, 1)
+    } else {
+        dropLoot(kind, at)
+    }
+}
+
+fun hurtHero(player: Int, rawAmount: Float) {
+    if (heroDowned(player)) { return }
+    val invuln = if (player == 1) { invuln1 } else { invuln2 }
+    if (invuln > 0.0) { return }
+    val id = heroId(player)
+    if (!id.isAlive()) { return }
+    val amount = rawAmount * armorMitigation(armorPoints(), 55.0)
+    val remaining = damageEntity(id, amount)
+    damageTaken += amount
+    if (player == 1) {
+        invuln1 = 0.45
+        hurtFlash1 = 0.3
+    } else {
+        invuln2 = 0.45
+        hurtFlash2 = 0.3
+    }
+    screenShake(4.0)
+    playSound("hero-hurt", 0.85, if (player == 1) { 0.92 } else { 1.08 })
+    emitEvent("hero-hurt", player)
+    floatText(id.pos(), "-" + toString(int(amount)), Palette.danger)
+    if (remaining <= 0.0) {
+        downHero(player)
+    }
+}
+
+fun downHero(player: Int) {
+    deaths += 1
+    if (player == 1) {
+        downed1 = 1
+        bleedTimer1 = downedBleedSeconds
+    } else {
+        downed2 = 1
+        bleedTimer2 = downedBleedSeconds
+    }
+    val id = heroId(player)
+    setVelocity(id, 0.0, 0.0)
+    setSprite(id, "hero-downed")
+    banner("Hero " + toString(player) + " is down — revive them!")
+    playSound("hero-down", 0.95, 0.7)
+    emitEvent("hero-down", player)
+    burst(id.pos(), 22, "ash-particle", 160.0)
+    if (downed1 == 1 && downed2 == 1) {
+        defeat()
+    }
+}
+
+fun reviveHero(player: Int) {
+    val id = heroId(player)
+    if (player == 1) { downed1 = 0 } else { downed2 = 0 }
+    setHealth(id, entityMaxHealth(id) * reviveHealthFraction)
+    setSprite(id, if (player == 1) { "hero-ember" } else { "hero-frost" })
+    if (player == 1) { invuln1 = 1.6 } else { invuln2 = 1.6 }
+    revives += 1
+    banner("Hero " + toString(player) + " rises again")
+    playSound("revive", 0.95, 1.1)
+    emitEvent("revive", player)
+    burst(id.pos(), 26, "ember-particle", 190.0)
+    gainXp(12)
+}
+
+fun usePotion(player: Int) {
+    val id = heroId(player)
+    if (heroDowned(player) || !id.isAlive()) { return }
+    if (entityHealth(id) >= entityMaxHealth(id) - 1.0) {
+        floatText(id.pos(), "FULL", Palette.muted)
+        return
+    }
+    if (potions <= 0) {
+        floatText(id.pos(), "NO POTIONS", Palette.danger)
+        playSound("denied", 0.7, 0.8)
+        return
+    }
+    potions -= 1
+    potionsUsed += 1
+    healEntity(id, potionHeal)
+    // A potion also cleanses poison and burn: co-op utility.
+    setEntityData(id, "poison", 0.0)
+    setEntityData(id, "burn", 0.0)
+    floatText(id.pos(), "+" + toString(int(potionHeal)), Palette.health)
+    playSound("potion", 0.85, 1.0)
+    emitEvent("potion", player)
+    burst(id.pos(), 12, "heal-particle", 110.0)
+}
+
+// ---------------------------------------------------------------------------
+// Projectiles.
+// ---------------------------------------------------------------------------
+
+fun castBolt(player: Int) {
+    val id = heroId(player)
+    val facing = heroFacing(player)
+    val tuning = archetype("bolt")
+    val origin = id.pos() + facing * 26.0
+    val bolt = spawnEntity("bolt", origin.x, origin.y, tuning.size, tuning.size)
+    setSprite(bolt, tuning.sprite)
+    setVelocity(bolt, facing.x * boltSpeed, facing.y * boltSpeed)
+    setEntityData(bolt, "owner", player)
+    setEntityData(bolt, "life", 1.15)
+    setEntityData(bolt, "travelled", 0.0)
+    boltsCast += 1
+    playSound("bolt", 0.6, rngRange(0.95, 1.1, "audio"))
+    emitEvent("bolt", player)
+}
+
+fun foeShoot(id: Int, target: Int) {
+    val origin = id.pos()
+    val direction = directionTo(origin, target.pos())
+    val tuning = archetype("spit")
+    val spit = spawnEntity("spit", origin.x, origin.y, tuning.size, tuning.size)
+    setSprite(spit, tuning.sprite)
+    setVelocity(spit, direction.x * tuning.speed, direction.y * tuning.speed)
+    setEntityData(spit, "damage", id.dataFloat("damage", 12.0))
+    setEntityData(spit, "kind", id.dataText("kind"))
+    setEntityData(spit, "life", 2.2)
+    playSound("spit", 0.45, 0.85)
+}
+
+fun bossRadialBurst(id: Int, count: Int) {
+    val origin = id.pos()
+    for (i in 0 until count) {
+        val angle = (i * 1.0) / (count * 1.0) * 6.283 + rngRange(0.0, 0.2, "boss")
+        val tuning = archetype("spit")
+        val spit = spawnEntity("spit", origin.x, origin.y, tuning.size + 3.0, tuning.size + 3.0)
+        setSprite(spit, "ember-spit")
+        setVelocity(spit, cos(angle) * 265.0, sin(angle) * 265.0)
+        setEntityData(spit, "damage", id.dataFloat("damage", 20.0) * 0.8)
+        setEntityData(spit, "kind", "EMBERLORD")
+        setEntityData(spit, "life", 2.6)
+    }
+    playSound("boss-burst", 0.9, 0.8)
+    screenShake(6.0)
+    emitEvent("boss-burst", count)
+}
+
+fun updateProjectiles(dt: Float) {
+    for (id in queryEntities("bolt")) {
+        val life = id.dataFloat("life", 0.0) - dt
+        setEntityData(id, "life", life)
+        setEntityData(id, "travelled", id.dataFloat("travelled", 0.0) + boltSpeed * dt)
+        if (life <= 0.0) {
+            despawnEntity(id)
+            continue
+        }
+        var spent = false
+        for (contact in contactsOf(id)) {
+            if (spent) { break }
+            val kind = entityKind(contact)
+            if (kind == "enemy") {
+                val owner = id.dataInt("owner", 1)
+                val damage = boltDamage(id.dataFloat("travelled", 0.0))
+                damageFoe(contact, damage, owner, true)
+                applyStatus(contact, "burn", burnSeconds)
+                spent = true
+            } else if (kind == "wall" || (kind == "door" && entitySolid(contact))) {
+                burst(id.pos(), 6, "ember-particle", 120.0)
+                spent = true
+            }
+        }
+        if (spent) { despawnEntity(id) }
+    }
+    for (id in queryEntities("spit")) {
+        val life = id.dataFloat("life", 0.0) - dt
+        setEntityData(id, "life", life)
+        if (life <= 0.0) {
+            despawnEntity(id)
+            continue
+        }
+        var spent = false
+        for (player in [1, 2]) {
+            if (spent) { break }
+            val hero = heroId(player)
+            if (!heroDowned(player) && overlaps(id, hero)) {
+                hurtHero(player, id.dataFloat("damage", 12.0))
+                val kind = id.dataText("kind")
+                if (kind == "ACOLYTE") { applyStatus(hero, "poison", poisonSeconds) }
+                if (kind == "WISP") { applyStatus(hero, "slow", slowSeconds) }
+                if (kind == "EMBERLORD") { applyStatus(hero, "burn", burnSeconds) }
+                spent = true
+            }
+        }
+        if (!spent) {
+            for (contact in contactsOf(id)) {
+                if (entityKind(contact) == "wall") { spent = true }
+            }
+        }
+        if (spent) { despawnEntity(id) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Heroes: input, movement, melee, dash, interact, revive channel.
+// ---------------------------------------------------------------------------
+
+fun moveAxisFor(player: Int): Vec2 {
+    if (player == 1) {
+        var x = 0.0
+        var y = 0.0
+        if (keyDown("a")) { x -= 1.0 }
+        if (keyDown("d")) { x += 1.0 }
+        if (keyDown("w")) { y -= 1.0 }
+        if (keyDown("s")) { y += 1.0 }
+        return Vec2(x, y)
+    }
+    var x = 0.0
+    var y = 0.0
+    if (keyDown("left")) { x -= 1.0 }
+    if (keyDown("right")) { x += 1.0 }
+    if (keyDown("up")) { y -= 1.0 }
+    if (keyDown("down")) { y += 1.0 }
+    return Vec2(x, y)
+}
+
+fun meleeSwing(player: Int) {
+    val id = heroId(player)
+    val facing = heroFacing(player)
+    swings += 1
+    if (player == 1) { meleeCd1 = meleeCooldownSeconds }
+    else { meleeCd2 = meleeCooldownSeconds }
+    playSound("swing", 0.55, rngRange(0.95, 1.1, "audio"))
+    // Combo counter: chained hits inside the window scale damage.
+    var combo = if (player == 1) { combo1 } else { combo2 }
+    val multiplier = comboMultiplier(combo * 1.0, 0.09, 1.75)
+    var hitAny = 0
+    for (foe in queryEntities("enemy")) {
+        val toFoe = foe.pos() - id.pos()
+        val distance = toFoe.magnitude()
+        if (distance > meleeRange) { continue }
+        val dot = facing.dot(toFoe.normalized())
+        if (distance > 34.0 && dot < meleeArcDot) { continue }
+        damageFoe(foe, swordDamage() * multiplier, player, true)
+        // Every third combo hit stuns: co-op setups for the partner.
+        if (combo > 0 && combo % 3 == 2 && entityAlive(foe)) {
+            applyStatus(foe, "stun", stunSeconds)
+            floatText(foe.pos(), "STUNNED", Palette.frost)
+        }
+        hitAny = 1
+    }
+    if (hitAny == 1) {
+        swingsHit += 1
+        combo += 1
+        if (player == 1) {
+            combo1 = combo
+            comboTimer1 = comboWindowSeconds
+        } else {
+            combo2 = combo
+            comboTimer2 = comboWindowSeconds
+        }
+        emitEvent("combo", combo)
+    }
+}
+
+fun tryInteract(player: Int) {
+    val id = heroId(player)
+    // Revive first: a downed partner outranks everything else.
+    val partner = partnerId(player)
+    if (heroDowned(3 - player) && entityDistance(id, partner) <= interactRange) {
+        return
+    }
+    if (entityDistance(id, elderId) <= interactRange) {
+        talkToElder(player)
+        return
+    }
+    for (chestId in queryEntities("chest")) {
+        if (chestId.dataInt("opened", 0) == 0 &&
+            entityDistance(id, chestId) <= interactRange) {
+            openChest(player, chestId)
+            return
+        }
+    }
+    if (entityDistance(id, shrineId) <= interactRange + 30.0) {
+        if (questIndex == 2 && questState == 1) {
+            say("Shrine", "Hold interact together. Two flames, one prayer.")
+        } else if (shrineCleansed == 1) {
+            healEntity(id, 20.0)
+            floatText(id.pos(), "BLESSED", Palette.shrine)
+            playSound("shrine-blessing", 0.8, 1.15)
+        } else {
+            say("Shrine", "Ash chokes the flame. The Elder knows more.")
+        }
+        return
+    }
+    floatText(id.pos(), "…", Palette.muted)
+}
+
+fun openChest(player: Int, chestId: Int) {
+    setEntityData(chestId, "opened", 1)
+    setSprite(chestId, "chest-open")
+    chestsOpened += 1
+    playSound("chest", 0.9, 0.95)
+    emitEvent("chest", chestsOpened)
+    burst(chestId.pos(), 18, "gold-particle", 140.0)
+    val loot = chestId.dataText("loot")
+    when (loot) {
+        "potion" -> {
+            applyReward(player, Potion)
+            applyReward(player, Gold(30))
+        }
+        "sword" -> applyReward(player, Sword)
+        "armor" -> applyReward(player, Armor)
+        "shard" -> applyReward(player, Shard(2))
+        else -> applyReward(player, Gold(120))
+    }
+}
+
+fun updateHero(player: Int, dt: Float) {
+    val id = heroId(player)
+    if (!entityAlive(id)) { return }
+    // Cooldowns and timers tick for both heroes, downed or not.
+    if (player == 1) {
+        meleeCd1 = max(0.0, meleeCd1 - dt)
+        boltCd1 = max(0.0, boltCd1 - dt)
+        dashCd1 = max(0.0, dashCd1 - dt)
+        dashTime1 = max(0.0, dashTime1 - dt)
+        invuln1 = max(0.0, invuln1 - dt)
+        hurtFlash1 = max(0.0, hurtFlash1 - dt)
+        comboTimer1 -= dt
+        if (comboTimer1 <= 0.0) { combo1 = 0 }
+        mana1 = min(maxMana, mana1 + manaRegenPerSecond * dt)
+    } else {
+        meleeCd2 = max(0.0, meleeCd2 - dt)
+        boltCd2 = max(0.0, boltCd2 - dt)
+        dashCd2 = max(0.0, dashCd2 - dt)
+        dashTime2 = max(0.0, dashTime2 - dt)
+        invuln2 = max(0.0, invuln2 - dt)
+        hurtFlash2 = max(0.0, hurtFlash2 - dt)
+        comboTimer2 -= dt
+        if (comboTimer2 <= 0.0) { combo2 = 0 }
+        mana2 = min(maxMana, mana2 + manaRegenPerSecond * dt)
+    }
+    if (heroDowned(player)) {
+        setVelocity(id, 0.0, 0.0)
+        if (player == 1) {
+            bleedTimer1 -= dt
+            if (bleedTimer1 <= 0.0 && downed1 == 1) {
+                // Bleeding out alone is defeat only if the partner is down;
+                // otherwise the hero crawls back at a sliver of health.
+                if (downed2 == 1) { defeat() } else { reviveHero(1) }
+            }
+        } else {
+            bleedTimer2 -= dt
+            if (bleedTimer2 <= 0.0 && downed2 == 1) {
+                if (downed1 == 1) { defeat() } else { reviveHero(2) }
+            }
+        }
+        return
+    }
+    val move = moveAxisFor(player)
+    val moving = move.magnitude() > 0.01
+    if (moving) {
+        val facing = move.normalized()
+        if (player == 1) {
+            faceX1 = facing.x
+            faceY1 = facing.y
+        } else {
+            faceX2 = facing.x
+            faceY2 = facing.y
+        }
+    }
+    val slow = if (id.dataFloat("slow", 0.0) > 0.0) { slowMultiplier } else { 1.0 }
+    var speed = heroSpeed * slow
+    val dashing = if (player == 1) { dashTime1 > 0.0 } else { dashTime2 > 0.0 }
+    if (dashing) { speed = speed * dashSpeedMultiplier }
+    val direction = if (moving) { move.normalized() } else { Vec2(0.0, 0.0) }
+    val dashDirection = if (dashing && !moving) { heroFacing(player) } else { direction }
+    setVelocity(id, dashDirection.x * speed, dashDirection.y * speed)
+
+    val attackKey = if (player == 1) { "f" } else { "k" }
+    val boltKey = if (player == 1) { "g" } else { "l" }
+    val dashKey = if (player == 1) { "shift" } else { "j" }
+    val potionKey = if (player == 1) { "q" } else { "u" }
+    val interactKey = if (player == 1) { "e" } else { "i" }
+
+    val meleeCd = if (player == 1) { meleeCd1 } else { meleeCd2 }
+    if (keyDown(attackKey) && meleeCd <= 0.0) {
+        meleeSwing(player)
+    }
+    val boltCd = if (player == 1) { boltCd1 } else { boltCd2 }
+    val mana = if (player == 1) { mana1 } else { mana2 }
+    if (keyDown(boltKey) && boltCd <= 0.0) {
+        if (mana >= boltManaCost) {
+            if (player == 1) {
+                mana1 -= boltManaCost
+                boltCd1 = boltCooldownSeconds
+            } else {
+                mana2 -= boltManaCost
+                boltCd2 = boltCooldownSeconds
+            }
+            castBolt(player)
+        } else if (keyPressed(boltKey)) {
+            floatText(id.pos(), "NO MANA", Palette.mana)
+            playSound("denied", 0.6, 0.9)
+        }
+    }
+    val dashCd = if (player == 1) { dashCd1 } else { dashCd2 }
+    if (keyPressed(dashKey) && dashCd <= 0.0) {
+        if (player == 1) {
+            dashCd1 = dashCooldownSeconds
+            dashTime1 = dashSeconds
+            invuln1 = max(invuln1, dashInvulnerableSeconds)
+        } else {
+            dashCd2 = dashCooldownSeconds
+            dashTime2 = dashSeconds
+            invuln2 = max(invuln2, dashInvulnerableSeconds)
+        }
+        dashes += 1
+        playSound("dash", 0.65, if (player == 1) { 1.15 } else { 1.3 })
+        emitEvent("dash", player)
+        burst(id.pos(), 8, "ash-particle", 90.0)
+    }
+    if (keyPressed(potionKey)) {
+        usePotion(player)
+    }
+    if (keyPressed(interactKey) && interactCd <= 0.0) {
+        interactCd = 0.35
+        tryInteract(player)
+    }
+}
+
+fun updateReviveChannel(dt: Float) {
+    // Either hero can channel the other back: stand close and hold interact.
+    var channeling = 0
+    var downedPlayer = 0
+    if (downed1 == 1 && downed2 == 0) {
+        downedPlayer = 1
+        if (entityDistance(hero2Id, hero1Id) <= interactRange && keyDown("i")) {
+            channeling = 1
+        }
+    }
+    if (downed2 == 1 && downed1 == 0) {
+        downedPlayer = 2
+        if (entityDistance(hero1Id, hero2Id) <= interactRange && keyDown("e")) {
+            channeling = 1
+        }
+    }
+    if (channeling == 1) {
+        reviveProgress += dt
+        if (rngChance(0.35, "fx")) {
+            burst(heroId(downedPlayer).pos(), 2, "heal-particle", 70.0)
+        }
+        if (reviveProgress >= reviveChannelSeconds) {
+            reviveProgress = 0.0
+            reviveHero(downedPlayer)
+        }
+    } else {
+        reviveProgress = max(0.0, reviveProgress - dt * 1.5)
+    }
+}
+
+fun updateShrineChannel(dt: Float) {
+    if (questIndex != 2 || questState != 1 || shrineCleansed == 1) { return }
+    var channelers = 0
+    if (downed1 == 0 && entityDistance(hero1Id, shrineId) <= interactRange + 40.0 &&
+        keyDown("e")) {
+        channelers += 1
+    }
+    if (downed2 == 0 && entityDistance(hero2Id, shrineId) <= interactRange + 40.0 &&
+        keyDown("i")) {
+        channelers += 1
+    }
+    if (channelers == 0) {
+        shrineProgress = max(0.0, shrineProgress - dt * 0.35)
+        return
+    }
+    // Two flames channel twice as fast: the quest teaches co-op.
+    shrineProgress += dt * channelers * 1.0
+    if (rngChance(0.5, "fx")) {
+        burst(shrineId.pos(), 3, "shrine-particle", 120.0)
+    }
+    if (shrineProgress >= shrineChannelSeconds) {
+        shrineCleansed = 1
+        setSprite(shrineId, "shrine-lit")
+        banner("The shrine burns clean again")
+        playSound("shrine-cleanse", 0.95, 1.0)
+        emitEvent("shrine-cleansed", 1)
+        healEntity(hero1Id, 45.0)
+        healEntity(hero2Id, 45.0)
+        burst(shrineId.pos(), 40, "shrine-particle", 220.0)
+        advanceQuest(2, 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enemy AI: patrol / chase / strafe / flee / stun, perception + leash,
+// ranged kiting, acolyte healing, brute slam, stalker dash-strike.
+// ---------------------------------------------------------------------------
+
+fun nearestHeroTo(id: Int): Int {
+    val d1 = if (downed1 == 1) { 99999.0 } else { entityDistance(id, hero1Id) }
+    val d2 = if (downed2 == 1) { 99999.0 } else { entityDistance(id, hero2Id) }
+    return if (d1 <= d2) { hero1Id } else { hero2Id }
+}
+
+fun nearestHeroPlayer(id: Int): Int = if (nearestHeroTo(id) == hero1Id) { 1 } else { 2 }
+
+fun foeSpeedNow(id: Int): Float {
+    var speed = id.dataFloat("speed", 90.0)
+    if (id.dataFloat("slow", 0.0) > 0.0) { speed = speed * slowMultiplier }
+    if (hasTag(id, "boss")) {
+        speed = speed * curveSample([1.0, 1.0, 2.0, 1.22, 3.0, 1.48], bossPhase * 1.0)
+    }
+    return speed
+}
+
+fun setFoeVelocityToward(id: Int, target: Vec2, speedScale: Float) {
+    val direction = directionTo(id.pos(), target)
+    val speed = foeSpeedNow(id) * speedScale
+    setVelocity(id, direction.x * speed, direction.y * speed)
+}
+
+fun updateFoe(id: Int, dt: Float) {
+    val kind = id.dataText("kind")
+    // Status timers.
+    for (status in ["burn", "poison", "slow", "stun"]) {
+        val remaining = id.dataFloat(status, 0.0)
+        if (remaining > 0.0) {
+            setEntityData(id, status, max(0.0, remaining - dt))
+        }
+    }
+    if (id.dataFloat("burn", 0.0) > 0.0) {
+        val remaining = damageEntity(id, burnDps * dt)
+        if (rngChance(0.25, "fx")) { burst(id.pos(), 1, "ember-particle", 60.0) }
+        if (remaining <= 0.0) {
+            killFoe(id, 1)
+            return
+        }
+    }
+    if (id.dataFloat("poison", 0.0) > 0.0) {
+        val remaining = damageEntity(id, poisonDps * dt)
+        if (remaining <= 0.0) {
+            killFoe(id, 2)
+            return
+        }
+    }
+    if (id.dataFloat("stun", 0.0) > 0.0) {
+        setVelocity(id, 0.0, 0.0)
+        return
+    }
+    val attackCd = max(0.0, id.dataFloat("attackCd", 0.0) - dt)
+    setEntityData(id, "attackCd", attackCd)
+    val shootCd = max(0.0, id.dataFloat("shootCd", 0.0) - dt)
+    setEntityData(id, "shootCd", shootCd)
+
+    val target = nearestHeroTo(id)
+    val targetPlayer = nearestHeroPlayer(id)
+    val distance = entityDistance(id, target)
+    val home = Vec2(id.dataFloat("homeX", entityX(id)), id.dataFloat("homeY", entityY(id)))
+    val homeDistance = (id.pos() - home).magnitude()
+    var ai = id.dataText("ai")
+
+    // Perception: alert on proximity or line of sight; leash back home.
+    if (ai == "patrol" && distance < perceptionRadius) {
+        val sight = raycast(entityX(id), entityY(id),
+            (entityX(target) - entityX(id)) / max(1.0, distance),
+            (entityY(target) - entityY(id)) / max(1.0, distance),
+            distance, id, "wall")
+        if (!sight.hit) {
+            ai = "chase"
+            setEntityData(id, "alerted", 1)
+            playSound("foe-alert", 0.4, rngRange(0.9, 1.1, "audio"))
+        }
+    }
+    if (homeDistance > leashRadius && !hasTag(id, "boss")) {
+        ai = "return"
+    }
+    if (id.healthFraction() < 0.18 && kind == "HUSK" && ai == "chase") {
+        ai = "flee"
+    }
+    setEntityData(id, "ai", ai)
+
+    when (ai) {
+        "patrol" -> {
+            val patrol = Vec2(id.dataFloat("patrolX", home.x), id.dataFloat("patrolY", home.y))
+            if ((id.pos() - patrol).magnitude() < 26.0) {
+                setEntityData(id, "patrolX",
+                    clampToWorld(home.x + rngRange(-150.0, 150.0, "ai"), worldWidth))
+                setEntityData(id, "patrolY",
+                    clampToWorld(home.y + rngRange(-110.0, 110.0, "ai"), worldHeight))
+            }
+            setFoeVelocityToward(id, patrol, 0.42)
+        }
+        "return" -> {
+            setFoeVelocityToward(id, home, 0.9)
+            if (homeDistance < 40.0) {
+                setEntityData(id, "ai", "patrol")
+                setEntityData(id, "alerted", 0)
+                healEntity(id, entityMaxHealth(id) * 0.25)
+            }
+        }
+        "flee" -> {
+            val away = directionTo(target.pos(), id.pos())
+            val speed = foeSpeedNow(id) * 1.15
+            setVelocity(id, away.x * speed, away.y * speed)
+            if (distance > perceptionRadius) {
+                setEntityData(id, "ai", "patrol")
+            }
+        }
+        else -> {
+            updateFoeCombat(id, kind, target, targetPlayer, distance, dt)
+        }
+    }
+}
+
+fun updateFoeCombat(id: Int, kind: String, target: Int, targetPlayer: Int,
+                    distance: Float, dt: Float) {
+    val ranged = kind == "WISP" || kind == "ACOLYTE"
+    if (hasTag(id, "boss")) {
+        updateBoss(id, target, targetPlayer, distance, dt)
+        return
+    }
+    if (kind == "ACOLYTE") {
+        // Acolytes mend the most wounded ally nearby instead of shooting.
+        var wounded = -1
+        var worst = 0.75
+        for (ally in queryEntities("enemy")) {
+            if (ally == id) { continue }
+            if (entityDistance(id, ally) > 300.0) { continue }
+            val fraction = ally.healthFraction()
+            if (fraction < worst) {
+                worst = fraction
+                wounded = ally
+            }
+        }
+        if (wounded != -1 && id.dataFloat("shootCd", 0.0) <= 0.0) {
+            healEntity(wounded, 18.0)
+            floatText(wounded.pos(), "+18", Palette.poison)
+            burst(wounded.pos(), 8, "heal-particle", 90.0)
+            playSound("acolyte-heal", 0.6, 0.9)
+            setEntityData(id, "shootCd", 2.6)
+        }
+    }
+    if (ranged) {
+        if (distance < 210.0) {
+            val away = directionTo(target.pos(), id.pos())
+            val sign = id.dataFloat("strafeSign", 1.0)
+            val strafe = Vec2(-away.y * sign, away.x * sign)
+            val speed = foeSpeedNow(id)
+            setVelocity(id, (away.x * 0.8 + strafe.x * 0.6) * speed,
+                (away.y * 0.8 + strafe.y * 0.6) * speed)
+            if (rngChance(0.006, "ai")) {
+                setEntityData(id, "strafeSign", -sign)
+            }
+        } else if (distance > 320.0) {
+            setFoeVelocityToward(id, target.pos(), 1.0)
+        } else {
+            setVelocity(id, 0.0, 0.0)
+        }
+        if (distance < 430.0 && id.dataFloat("shootCd", 0.0) <= 0.0) {
+            foeShoot(id, target)
+            setEntityData(id, "shootCd", rngRange(1.7, 2.7, "ai"))
+        }
+        return
+    }
+    // Melee foes close in; stalkers dash-strike, brutes slam.
+    if (kind == "STALKER" && distance > 130.0 && distance < 300.0 &&
+        id.dataFloat("shootCd", 0.0) <= 0.0) {
+        val direction = directionTo(id.pos(), target.pos())
+        setVelocity(id, direction.x * 520.0, direction.y * 520.0)
+        setEntityData(id, "shootCd", 2.2)
+        playSound("stalker-dash", 0.55, 1.2)
+        return
+    }
+    if (distance > enemyContactRange) {
+        setFoeVelocityToward(id, target.pos(), 1.0)
+    } else {
+        setVelocity(id, 0.0, 0.0)
+        if (id.dataFloat("attackCd", 0.0) <= 0.0) {
+            val damage = id.dataFloat("damage", 10.0)
+            if (kind == "BRUTE") {
+                // Slam: both heroes in the radius take the hit.
+                screenShake(7.0)
+                playSound("brute-slam", 0.9, 0.7)
+                burst(id.pos(), 20, "ash-particle", 200.0)
+                for (player in [1, 2]) {
+                    if (entityDistance(id, heroId(player)) < 110.0) {
+                        hurtHero(player, damage)
+                    }
+                }
+                setEntityData(id, "attackCd", 1.7)
+            } else {
+                hurtHero(targetPlayer, damage)
+                if (kind == "STALKER") {
+                    applyStatus(target, "poison", poisonSeconds)
+                }
+                setEntityData(id, "attackCd", rngRange(0.8, 1.15, "ai"))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Emberlord: three phases, summons, radial bursts, charge attack.
+// ---------------------------------------------------------------------------
+
+fun spawnBoss() {
+    if (bossSpawned == 1) { return }
+    bossSpawned = 1
+    bossPhase = 1
+    val id = spawnFoe(Foe.EMBERLORD, Vec2(1100.0, 400.0))
+    setEntityData(id, "ai", "chase")
+    setEntityData(id, "alerted", 1)
+    setEntityData(id, "homeX", 1100.0)
+    setEntityData(id, "homeY", 400.0)
+    banner("The Emberlord wakes")
+    say("Emberlord", "Two little flames. I will snuff you one at a time.")
+    playMusic("boss-theme", 0.75)
+    playSound("boss-roar", 0.95, 0.7)
+    screenShake(10.0)
+    emitEvent("boss-spawned", 1)
+}
+
+fun updateBossPhase(id: Int) {
+    val fraction = id.healthFraction()
+    val phase = if (fraction > 0.66) { 1 } else if (fraction > 0.33) { 2 } else { 3 }
+    if (phase != bossPhase) {
+        bossPhase = phase
+        bossEnrages += 1
+        banner("The Emberlord enrages (phase " + toString(phase) + ")")
+        say("Emberlord", if (phase == 2) {
+            "You burn brighter than I thought."
+        } else {
+            "Then we all burn together!"
+        })
+        playSound("boss-enrage", 0.95, 0.65)
+        screenShake(9.0)
+        setSprite(id, "emberlord-phase" + toString(phase))
+        bossRadialBurst(id, 8 + phase * 4)
+        summonBossAdds(id, phase + 1)
+        emitEvent("boss-phase", phase)
+    }
+}
+
+fun summonBossAdds(id: Int, count: Int) {
+    var alive = 0
+    for (foe in queryEntities("enemy")) {
+        if (!hasTag(foe, "boss")) { alive += 1 }
+    }
+    for (i in 0 until count) {
+        if (alive >= bossSummonCap) { return }
+        val angle = rngRange(0.0, 6.283, "boss")
+        val at = id.pos() + Vec2(cos(angle) * 130.0, sin(angle) * 130.0)
+        val foe = if (rngChance(0.5, "boss")) { Foe.WISP } else { Foe.HUSK }
+        val add = spawnFoe(foe, Vec2(clampToWorld(at.x, worldWidth),
+            clampToWorld(at.y, worldHeight)))
+        setEntityData(add, "ai", "chase")
+        setEntityData(add, "alerted", 1)
+        alive += 1
+    }
+    playSound("boss-summon", 0.85, 0.8)
+    emitEvent("boss-summon", count)
+}
+
+fun updateBoss(id: Int, target: Int, targetPlayer: Int, distance: Float, dt: Float) {
+    val charging = id.dataFloat("charging", 0.0)
+    if (charging > 0.0) {
+        setEntityData(id, "charging", max(0.0, charging - dt))
+        // Contact during the charge is a heavy hit for either hero.
+        for (player in [1, 2]) {
+            if (entityDistance(id, heroId(player)) < 84.0) {
+                hurtHero(player, id.dataFloat("damage", 30.0) * 1.25)
+            }
+        }
+        return
+    }
+    val chargeCd = max(0.0, id.dataFloat("chargeCd", 0.0) - dt)
+    setEntityData(id, "chargeCd", chargeCd)
+    if (bossPhase >= 2 && distance > 240.0 && distance < 620.0 && chargeCd <= 0.0) {
+        val direction = directionTo(id.pos(), target.pos())
+        setVelocity(id, direction.x * 460.0, direction.y * 460.0)
+        setEntityData(id, "charging", 0.85)
+        setEntityData(id, "chargeCd", 4.6 - bossPhase * 0.7)
+        playSound("boss-charge", 0.9, 0.75)
+        say("Emberlord", "Burn!")
+        return
+    }
+    if (distance > 96.0) {
+        setFoeVelocityToward(id, target.pos(), 1.0)
+    } else {
+        setVelocity(id, 0.0, 0.0)
+        if (id.dataFloat("attackCd", 0.0) <= 0.0) {
+            screenShake(8.0)
+            playSound("boss-slam", 0.95, 0.65)
+            burst(id.pos(), 26, "ember-particle", 230.0)
+            for (player in [1, 2]) {
+                if (entityDistance(id, heroId(player)) < 150.0) {
+                    hurtHero(player, id.dataFloat("damage", 30.0))
+                    applyStatus(heroId(player), "burn", burnSeconds)
+                }
+            }
+            setEntityData(id, "attackCd", 1.9 - bossPhase * 0.25)
+        }
+    }
+    if (id.dataFloat("shootCd", 0.0) <= 0.0 && distance < 640.0) {
+        if (bossPhase == 1) {
+            foeShoot(id, target)
+            setEntityData(id, "shootCd", 2.1)
+        } else {
+            bossRadialBurst(id, 6 + bossPhase * 3)
+            setEntityData(id, "shootCd", 3.4 - bossPhase * 0.4)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nights: escalating waves between quest beats; the director is script.
+// ---------------------------------------------------------------------------
+
+fun nightBudget(): Int =
+    int(waveBudget(night * 1.0, 5.0, 2.5, 3.0, 5.0, 22.0))
+
+fun updateNights(dt: Float) {
+    if (questIndex >= 3) { return }
+    nightTimer -= dt
+    if (nightTimer <= 0.0) {
+        night += 1
+        if (night > bestNight) { bestNight = night }
+        nightTimer = nightSeconds
+        spawnQueue += nightBudget()
+        banner("Night " + toString(night) + " falls")
+        say("Elder Maren", "They come again. Hold the court, together.")
+        playSound("night-horn", 0.85, 0.8)
+        emitEvent("night", night)
+        saveGame()
+    }
+    spawnTimer -= dt
+    if (spawnQueue > 0 && spawnTimer <= 0.0 &&
+        entityCount("enemy") < maxEnemiesAlive) {
+        spawnTimer = 1.6
+        spawnQueue -= 1
+        val index = rngInt(10, "spawn")
+        val at = Vec2(spawnPointX(index), spawnPointY(index))
+        val foe = spawnFoe(kindForNight(), at)
+        setEntityData(foe, "ai", "chase")
+        setEntityData(foe, "alerted", 1)
+        burst(at, 10, "ash-particle", 120.0)
+        playSound("foe-spawn", 0.4, 0.85)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hazards, pickups, status-over-time on heroes, transient effects.
+// ---------------------------------------------------------------------------
+
+fun updateHazards(dt: Float) {
+    for (id in queryEntities("trap")) {
+        val phase = id.dataFloat("phase", 0.0) + dt
+        setEntityData(id, "phase", phase)
+        val cycle = phase % trapCycleSeconds
+        val armed = cycle > trapCycleSeconds - 0.85
+        setEntityData(id, "armed", if (armed) { 1 } else { 0 })
+        setSprite(id, if (armed) { "spike-trap-armed" } else { "spike-trap" })
+        if (armed) {
+            for (player in [1, 2]) {
+                if (!heroDowned(player) && overlaps(id, heroId(player))) {
+                    hurtHero(player, trapDamage)
+                }
+            }
+            for (foe in queryEntities("enemy")) {
+                if (overlaps(id, foe) && rngChance(0.12, "hazard")) {
+                    damageFoe(foe, trapDamage * 0.7, 1, false)
+                }
+            }
+        }
+    }
+    for (id in queryEntities("lava")) {
+        for (player in [1, 2]) {
+            if (!heroDowned(player) && overlaps(id, heroId(player))) {
+                // Lava ignores invulnerability frames but ticks slowly via
+                // direct health loss, so dashing across is a real choice.
+                val hero = heroId(player)
+                val remaining = damageEntity(hero, lavaDps * dt)
+                damageTaken += lavaDps * dt
+                applyStatus(hero, "burn", 0.6)
+                if (remaining <= 0.0 && !heroDowned(player)) {
+                    downHero(player)
+                }
+            }
+        }
+    }
+}
+
+fun updatePickups(dt: Float) {
+    for (id in queryEntities("pickup")) {
+        val life = id.dataFloat("life", 0.0) - dt
+        setEntityData(id, "life", life)
+        setEntityData(id, "bob", id.dataFloat("bob", 0.0) + dt * 3.2)
+        if (life <= 0.0) {
+            despawnEntity(id)
+            continue
+        }
+        // Magnetism: pickups drift toward the nearer standing hero.
+        val target = nearestHeroTo(id)
+        val distance = entityDistance(id, target)
+        if (distance < 150.0 && distance > 4.0) {
+            val direction = directionTo(id.pos(), target.pos())
+            val pull = 240.0 * (1.0 - distance / 150.0) + 60.0
+            setVelocity(id, direction.x * pull, direction.y * pull)
+        } else {
+            setVelocity(id, 0.0, 0.0)
+        }
+        for (player in [1, 2]) {
+            if (!entityAlive(id)) { break }
+            if (!heroDowned(player) && entityDistance(id, heroId(player)) < pickupRadius) {
+                val kind = id.dataText("kind")
+                val amount = id.dataInt("amount", 1)
+                despawnEntity(id)
+                pickupsCollected += 1
+                applyReward(player, rewardOf(kind, amount))
+            }
+        }
+    }
+}
+
+fun updateHeroStatus(player: Int, dt: Float) {
+    val id = heroId(player)
+    if (!entityAlive(id) || heroDowned(player)) { return }
+    for (status in ["burn", "poison", "slow"]) {
+        val remaining = id.dataFloat(status, 0.0)
+        if (remaining > 0.0) {
+            setEntityData(id, status, max(0.0, remaining - dt))
+        }
+    }
+    if (id.dataFloat("burn", 0.0) > 0.0) {
+        val remaining = damageEntity(id, burnDps * 0.8 * dt)
+        if (rngChance(0.3, "fx")) { burst(id.pos(), 1, "ember-particle", 55.0) }
+        if (remaining <= 0.0) { downHero(player) }
+    }
+    if (id.dataFloat("poison", 0.0) > 0.0 && !heroDowned(player)) {
+        val remaining = damageEntity(id, poisonDps * 0.8 * dt)
+        if (remaining <= 0.0) { downHero(player) }
+    }
+}
+
+fun updateEffects(dt: Float) {
+    for (id in queryEntities("particle")) {
+        val life = id.dataFloat("life", 0.0) - dt
+        setEntityData(id, "life", life)
+        if (life <= 0.0) {
+            despawnEntity(id)
+            continue
+        }
+        // Friction: particles settle instead of sliding forever.
+        setVelocity(id, entityVx(id) * 0.90, entityVy(id) * 0.90)
+    }
+    for (id in queryEntities("floattext")) {
+        val life = id.dataFloat("life", 0.0) - dt
+        setEntityData(id, "life", life)
+        if (life <= 0.0) { despawnEntity(id) }
+    }
+    dialogueTimer = max(0.0, dialogueTimer - dt)
+    bannerTimer = max(0.0, bannerTimer - dt)
+    interactCd = max(0.0, interactCd - dt)
+    objectivePulse += dt * 2.4
+}
+
+fun updateContactDamage() {
+    // Standing inside a foe hurts even between its swings, at a low rate,
+    // so heroes cannot body-block the boss for free.
+    for (foe in queryEntities("enemy")) {
+        if (foe.dataFloat("stun", 0.0) > 0.0) { continue }
+        for (player in [1, 2]) {
+            if (!heroDowned(player) &&
+                entityDistance(foe, heroId(player)) < enemyContactRange * 0.8) {
+                hurtHero(player, foe.dataFloat("damage", 10.0) * 0.35)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win / lose, save data, run lifecycle.
+// ---------------------------------------------------------------------------
+
+fun victory() {
+    victories += 1
+    banner("Dawn restored")
+    say("Elder Maren", "Dawn, at last. The village will remember your names.")
+    playMusic("victory-theme", 0.7)
+    playSound("victory", 0.95, 1.0)
+    emitEvent("victory", victories)
+    saveGame()
+    sceneGo("victory")
+    sceneEnter("victory")
+}
+
+fun defeat() {
+    if (sceneName() == "defeat") { return }
+    banner("The ember fades")
+    playMusic("defeat-theme", 0.6)
+    playSound("defeat", 0.95, 0.65)
+    emitEvent("defeat", night)
+    saveGame()
+    sceneGo("defeat")
+    sceneEnter("defeat")
+}
+
+fun saveGame(): String {
+    saveSetVersion(2)
+    saveSet("gold", gold)
+    saveSet("shards", shards)
+    saveSet("kills", kills)
+    saveSet("potions", potions)
+    saveSet("swordTier", swordTier)
+    saveSet("armorTier", armorTier)
+    saveSet("heroLevel", heroLevel)
+    saveSet("heroXp", heroXp)
+    saveSet("night", night)
+    saveSet("bestNight", bestNight)
+    saveSet("questIndex", questIndex)
+    saveSet("questState", questState)
+    saveSet("questProgress", questProgress)
+    saveSet("questsTurnedIn", questsTurnedIn)
+    saveSet("shrineCleansed", shrineCleansed)
+    saveSet("difficulty", difficulty)
+    saveSet("gamesPlayed", gamesPlayed)
+    saveSet("victories", victories)
+    saveSet("masterVolume", masterVolumeSetting)
+    persistSet("bestNight", bestNight)
+    persistSet("victories", victories)
+    return saveExport()
+}
+
+fun loadGame(text: String): Bool {
+    if (!saveImport(text)) { return false }
+    // Version 1 saves predate co-op tiers; defaults fill the gaps.
+    gold = int(saveGet("gold", 0))
+    shards = int(saveGet("shards", 0))
+    kills = int(saveGet("kills", 0))
+    potions = int(saveGet("potions", 2))
+    swordTier = int(saveGet("swordTier", 1))
+    armorTier = int(saveGet("armorTier", 1))
+    heroLevel = int(saveGet("heroLevel", 1))
+    heroXp = int(saveGet("heroXp", 0))
+    night = int(saveGet("night", 1))
+    bestNight = int(saveGet("bestNight", 0))
+    questIndex = int(saveGet("questIndex", 0))
+    questState = int(saveGet("questState", 0))
+    questProgress = int(saveGet("questProgress", 0))
+    questsTurnedIn = int(saveGet("questsTurnedIn", 0))
+    shrineCleansed = int(saveGet("shrineCleansed", 0))
+    difficulty = float(saveGet("difficulty", 1.0))
+    gamesPlayed = int(saveGet("gamesPlayed", 0))
+    victories = int(saveGet("victories", 0))
+    masterVolumeSetting = float(saveGet("masterVolume", 0.8))
+    setMasterVolume(masterVolumeSetting)
+    emitEvent("loaded", night)
+    return true
+}
+
+fun resetRunState() {
+    gold = 0
+    shards = 0
+    kills = 0
+    deaths = 0
+    revives = 0
+    potions = 2
+    swordTier = 1
+    armorTier = 1
+    heroLevel = 1
+    heroXp = 0
+    night = 1
+    nightTimer = nightSeconds
+    spawnQueue = 0
+    spawnTimer = 0.0
+    questIndex = 0
+    questState = 0
+    questProgress = 0
+    questsTurnedIn = 0
+    shrineProgress = 0.0
+    shrineCleansed = 0
+    bossSpawned = 0
+    bossPhase = 0
+    bossEnrages = 0
+    bossId = -1
+    mana1 = maxMana
+    mana2 = maxMana
+    combo1 = 0
+    combo2 = 0
+    downed1 = 0
+    downed2 = 0
+    reviveProgress = 0.0
+    damageDealt = 0.0
+    damageTaken = 0.0
+    swings = 0
+    swingsHit = 0
+    boltsCast = 0
+    dashes = 0
+    potionsUsed = 0
+    pickupsCollected = 0
+    chestsOpened = 0
+    crits = 0
+    faceX1 = 1.0
+    faceY1 = 0.0
+    faceX2 = -1.0
+    faceY2 = 0.0
+}
+
+fun startGame() {
+    clearEntities("")
+    resetRunState()
+    gamesPlayed += 1
+    buildDungeon()
+    hero1Id = spawnHero(1, Vec2(120.0, 340.0))
+    hero2Id = spawnHero(2, Vec2(120.0, 460.0))
+    spawnElder()
+    populateDungeon()
+    sceneGo("game")
+    sceneEnter("game")
+    say("Elder Maren", "You came. Both of you. The ember remembers.")
+    banner("Night 1 — speak with Elder Maren")
+    emitEvent("game-start", gamesPlayed)
+}
+
+// ---------------------------------------------------------------------------
+// Drawing. The draw list is data: HUD logic is testable headlessly, and the
+// Kotlin shell renders the same commands with the GPU backend in a real app.
+// ---------------------------------------------------------------------------
+
+fun drawFloor() {
+    drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
+    // Checkerboard stone floor, deterministic and cheap.
+    for (row in 0 until 10) {
+        for (col in 0 until 16) {
+            val color = if ((row + col) % 2 == 0) { Palette.floor } else { Palette.floorAlt }
+            drawRect(col * 80.0, row * 80.0, 80.0, 80.0, color, 1)
+        }
+    }
+    // Room labels teach the layout without a tutorial popup.
+    drawText(70.0, 64.0, "WEST HALL", 15.0, Palette.muted, 2)
+    drawText(560.0, 64.0, "CENTRAL COURT", 15.0, Palette.muted, 2)
+    drawText(1040.0, 64.0, "EMBER VAULT", 15.0, Palette.muted, 2)
+}
+
+fun drawTorchGlow() {
+    for (id in queryEntities("torch")) {
+        val flicker = 0.85 + 0.15 * sin(timeSeconds() * 7.0 + id.dataFloat("flicker", 0.0))
+        drawCircle(entityX(id), entityY(id), 74.0 * flicker, "#22ff9a3c", 3)
+        drawCircle(entityX(id), entityY(id), 30.0 * flicker, "#33ffb347", 3)
+    }
+    if (shrineId > 0 && entityAlive(shrineId)) {
+        val glow = if (shrineCleansed == 1) { "#449d7bff" } else { "#1a9d7bff" }
+        drawCircle(entityX(shrineId), entityY(shrineId), 96.0, glow, 3)
+    }
+    if (bossId > 0 && entityAlive(bossId)) {
+        drawCircle(entityX(bossId), entityY(bossId), 110.0, "#33ff5a33", 3)
+    }
+}
+
+fun drawObjectiveMarker() {
+    var target = Vec2(0.0, 0.0)
+    var show = 1
+    when {
+        questState == 0 || questState == 2 -> target = elderId.pos()
+        questIndex == 2 -> target = shrineId.pos()
+        questIndex == 3 && bossId > 0 -> target = bossId.pos()
+        questIndex == 3 -> target = Vec2(1100.0, 400.0)
+        else -> show = 0
+    }
+    if (show == 0) { return }
+    val bob = sin(objectivePulse) * 7.0
+    drawCircle(target.x, target.y - 58.0 + bob, 9.0, Palette.accent, 18)
+    drawText(target.x - 6.0, target.y - 50.0 + bob, "!", 20.0, Palette.background, 19)
+}
+
+fun drawFloatTexts() {
+    for (id in queryEntities("floattext")) {
+        drawText(entityX(id) - 14.0, entityY(id), id.dataText("text"), 17.0,
+            id.dataText("color"), 26)
+    }
+}
+
+fun drawHeroPanel(player: Int, x: Float, y: Float) {
+    val id = heroId(player)
+    val accent = if (player == 1) { Palette.hero1 } else { Palette.hero2 }
+    drawRect(x, y, 300.0, 86.0, Palette.panel, 20)
+    drawRect(x, y, 300.0, 4.0, accent, 21)
+    val title = if (heroDowned(player)) {
+        "HERO " + toString(player) + " — DOWN"
+    } else {
+        "HERO " + toString(player) + "  Lv " + toString(heroLevel)
+    }
+    drawText(x + 12.0, y + 26.0, title, 19.0, accent, 21)
+    val fraction = id.healthFraction()
+    val healthColor = if (fraction < 0.3) { Palette.healthLow } else { Palette.health }
+    drawBar(x + 12.0, y + 36.0, 276.0, 14.0, fraction, healthColor, "#2a2340", 21)
+    val mana = if (player == 1) { mana1 } else { mana2 }
+    drawBar(x + 12.0, y + 56.0, 276.0, 9.0, mana / maxMana, Palette.mana, "#2a2340", 21)
+    val combo = if (player == 1) { combo1 } else { combo2 }
+    if (combo >= 2) {
+        drawText(x + 12.0, y + 82.0, "COMBO x" + toString(combo), 16.0,
+            Palette.accent, 21)
+    }
+    val dashCd = if (player == 1) { dashCd1 } else { dashCd2 }
+    val dashFraction = 1.0 - dashCd / dashCooldownSeconds
+    drawBar(x + 180.0, y + 72.0, 108.0, 7.0, clamp(dashFraction, 0.0, 1.0),
+        Palette.muted, "#2a2340", 21)
+    if (heroDowned(player)) {
+        val bleed = if (player == 1) { bleedTimer1 } else { bleedTimer2 }
+        drawBar(x + 12.0, y + 72.0, 150.0, 7.0, bleed / downedBleedSeconds,
+            Palette.danger, "#2a2340", 21)
+    }
+}
+
+fun drawQuestTracker() {
+    drawRect(440.0, 14.0, 400.0, 92.0, Palette.panel, 20)
+    drawRect(440.0, 14.0, 400.0, 4.0, Palette.ember, 21)
+    drawText(456.0, 42.0, questName(), 21.0, Palette.text, 21)
+    drawText(456.0, 66.0, questHint(), 16.0, Palette.muted, 21)
+    if (questState == 1 && questIndex <= 1) {
+        val label = toString(questProgress) + " / " + toString(questTarget())
+        drawText(760.0, 42.0, label, 20.0, Palette.accent, 21)
+        drawBar(456.0, 78.0, 368.0, 10.0,
+            questProgress * 1.0 / max(1.0, questTarget() * 1.0),
+            Palette.ember, "#2a2340", 21)
+    }
+    if (questIndex == 2 && questState == 1) {
+        drawBar(456.0, 78.0, 368.0, 10.0, shrineProgress / shrineChannelSeconds,
+            Palette.shrine, "#2a2340", 21)
+    }
+    val purse = "Gold " + toString(gold) + "   Shards " + toString(shards) +
+        "   Potions " + toString(potions)
+    drawText(456.0, 100.0, purse, 15.0, Palette.gold, 21)
+}
+
+fun drawMinimap() {
+    val mapX = 1064.0
+    val mapY = 14.0
+    val scaleX = 200.0 / worldWidth
+    val scaleY = 125.0 / worldHeight
+    drawRect(mapX, mapY, 200.0, 125.0, Palette.panel, 20)
+    for (id in queryEntities("wall")) {
+        drawRect(mapX + entityX(id) * scaleX - 2.0, mapY + entityY(id) * scaleY - 2.0,
+            4.0, 4.0, Palette.wallTop, 21)
+    }
+    for (id in queryEntities("enemy")) {
+        val color = if (hasTag(id, "boss")) { Palette.danger } else { "#ff9a5a" }
+        val size = if (hasTag(id, "boss")) { 7.0 } else { 4.0 }
+        drawRect(mapX + entityX(id) * scaleX - size / 2.0,
+            mapY + entityY(id) * scaleY - size / 2.0, size, size, color, 22)
+    }
+    if (entityAlive(elderId)) {
+        drawCircle(mapX + entityX(elderId) * scaleX, mapY + entityY(elderId) * scaleY,
+            4.0, Palette.shrine, 22)
+    }
+    drawCircle(mapX + entityX(hero1Id) * scaleX, mapY + entityY(hero1Id) * scaleY,
+        5.0, Palette.hero1, 23)
+    drawCircle(mapX + entityX(hero2Id) * scaleX, mapY + entityY(hero2Id) * scaleY,
+        5.0, Palette.hero2, 23)
+    drawText(mapX + 8.0, mapY + 118.0, "NIGHT " + toString(night), 14.0,
+        Palette.muted, 22)
+}
+
+fun drawBossBar() {
+    if (bossId <= 0 || !entityAlive(bossId)) { return }
+    drawText(540.0, 132.0, "EMBERLORD — PHASE " + toString(bossPhase), 20.0,
+        Palette.danger, 22)
+    drawBar(390.0, 142.0, 500.0, 16.0, bossId.healthFraction(),
+        Palette.ember, Palette.panel, 22)
+}
+
+fun drawDialogue() {
+    if (dialogueTimer <= 0.0) { return }
+    drawRect(240.0, 648.0, 800.0, 92.0, Palette.panel, 30)
+    drawRect(240.0, 648.0, 800.0, 4.0, Palette.accent, 31)
+    drawText(264.0, 682.0, dialogueSpeaker, 19.0, Palette.accent, 31)
+    drawText(264.0, 714.0, dialogueText, 20.0, Palette.text, 31)
+}
+
+fun drawBanner() {
+    if (bannerTimer <= 0.0) { return }
+    drawRect(340.0, 196.0, 600.0, 56.0, "#cc1b1628", 32)
+    drawText(380.0, 234.0, bannerText, 26.0, Palette.accent, 33)
+}
+
+fun drawRevivePrompt() {
+    if (downed1 == 0 && downed2 == 0) { return }
+    val downed = if (downed1 == 1) { hero1Id } else { hero2Id }
+    val key = if (downed1 == 1) { "I" } else { "E" }
+    drawText(entityX(downed) - 70.0, entityY(downed) - 52.0,
+        "HOLD " + key + " TO REVIVE", 18.0, Palette.health, 28)
+    drawBar(entityX(downed) - 60.0, entityY(downed) - 44.0, 120.0, 10.0,
+        reviveProgress / reviveChannelSeconds, Palette.health, Palette.panel, 28)
+}
+
+fun drawWorld() {
+    drawFloor()
+    drawTorchGlow()
+    drawEntities(6)
+    drawObjectiveMarker()
+    drawFloatTexts()
+    if (hurtFlash1 > 0.0) {
+        drawRect(0.0, 0.0, worldWidth / 2.0, worldHeight, "#33ff2222", 15)
+    }
+    if (hurtFlash2 > 0.0) {
+        drawRect(worldWidth / 2.0, 0.0, worldWidth / 2.0, worldHeight, "#33ff2222", 15)
+    }
+}
+
+fun drawHud() {
+    drawHeroPanel(1, 14.0, 14.0)
+    drawHeroPanel(2, 14.0, 112.0)
+    drawQuestTracker()
+    drawMinimap()
+    drawBossBar()
+    drawDialogue()
+    drawBanner()
+    drawRevivePrompt()
+    val gear = "Sword tier " + toString(swordTier) + "   Armor tier " +
+        toString(armorTier) + "   Kills " + toString(kills)
+    drawText(14.0, 782.0, gear, 15.0, Palette.muted, 21)
+    drawText(880.0, 782.0, "P pause   1/2/3 shop at Elder", 15.0, Palette.muted, 21)
+}
+
+// ---------------------------------------------------------------------------
+// Scenes: menu / help / game / pause / victory / defeat, declared in Rotlang.
+// ---------------------------------------------------------------------------
+
+scene menu {
+    enter {
+        clearEntities("")
+        bestNight = int(persistGet("bestNight", bestNight))
+        victories = int(persistGet("victories", victories))
+        playMusic("menu-theme", 0.5)
+        cameraSet(worldWidth / 2.0, worldHeight / 2.0, 1.0)
+    }
+    tick {
+        if (keyPressed("enter") || keyPressed("space")) {
+            startGame()
+        }
+        if (keyPressed("h")) {
+            scenePush("help")
+            sceneEnter("help")
+        }
+        if (keyPressed("m")) {
+            masterVolumeSetting = if (masterVolumeSetting > 0.0) { 0.0 } else { 0.8 }
+            setMasterVolume(masterVolumeSetting)
+        }
+        if (keyPressed("1")) { difficulty = 0.75 }
+        if (keyPressed("2")) { difficulty = 1.0 }
+        if (keyPressed("3")) { difficulty = 1.35 }
+    }
+    draw {
+        drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
+        for (i in 0 until 40) {
+            val x = (i * 173) % 1280
+            val y = (i * 97) % 800
+            drawCircle(x * 1.0, y * 1.0, 3.0, "#55ffb347", 1)
+        }
+        drawText(400.0, 190.0, "EMBERFALL", 84.0, Palette.ember, 10)
+        drawText(430.0, 240.0, "A two-hero co-op action RPG in Rotlang", 24.0,
+            Palette.muted, 10)
+        drawText(470.0, 330.0, "ENTER — begin the night together", 26.0,
+            Palette.text, 10)
+        drawText(470.0, 380.0, "H — how to play      M — mute", 22.0,
+            Palette.text, 10)
+        val difficultyLabel = when {
+            difficulty < 0.9 -> "Story (1)"
+            difficulty > 1.1 -> "Ember (3)"
+            else -> "Normal (2)"
+        }
+        drawText(470.0, 430.0, "Difficulty: " + difficultyLabel + "  [1/2/3]",
+            22.0, Palette.accent, 10)
+        drawText(470.0, 500.0, "Hero 1: WASD + F/G/SHIFT/Q/E", 20.0,
+            Palette.hero1, 10)
+        drawText(470.0, 536.0, "Hero 2: Arrows + K/L/J/U/I", 20.0,
+            Palette.hero2, 10)
+        if (bestNight > 0) {
+            drawText(470.0, 610.0, "Best night: " + toString(bestNight) +
+                "   Victories: " + toString(victories), 20.0, Palette.gold, 10)
+        }
+    }
+}
+
+scene help {
+    enter {
+        playSound("menu-open", 0.6, 1.0)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("h") || keyPressed("enter")) {
+            scenePop()
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
+        drawRect(240.0, 90.0, 800.0, 620.0, Palette.panel, 5)
+        drawText(300.0, 150.0, "HOW TO PLAY", 40.0, Palette.accent, 10)
+        drawText(300.0, 210.0, "Two heroes share one keyboard and one fate.", 22.0,
+            Palette.text, 10)
+        drawText(300.0, 260.0, "Hero 1: WASD move, F melee, G bolt, SHIFT dash,", 20.0,
+            Palette.hero1, 10)
+        drawText(300.0, 292.0, "        Q potion, E interact / revive / channel", 20.0,
+            Palette.hero1, 10)
+        drawText(300.0, 340.0, "Hero 2: Arrows move, K melee, L bolt, J dash,", 20.0,
+            Palette.hero2, 10)
+        drawText(300.0, 372.0, "        U potion, I interact / revive / channel", 20.0,
+            Palette.hero2, 10)
+        drawText(300.0, 430.0, "Follow Elder Maren's quest chain: shards, cull,", 20.0,
+            Palette.text, 10)
+        drawText(300.0, 462.0, "shrine, then the Emberlord. Nights keep coming.", 20.0,
+            Palette.text, 10)
+        drawText(300.0, 520.0, "If a hero falls, the partner channels them back.", 20.0,
+            Palette.health, 10)
+        drawText(300.0, 552.0, "If both fall, the ember fades.", 20.0,
+            Palette.danger, 10)
+        drawText(300.0, 630.0, "ESC — back", 20.0, Palette.muted, 10)
+    }
+}
+
+scene game {
+    enter {
+        setGravity(0.0, 0.0)
+        setWorldBounds(0.0, 0.0, worldWidth, worldHeight)
+        setPhysicsSubsteps(2)
+        timerSet("autosave", autosaveSeconds, true)
+        playMusic("dungeon-theme", 0.55)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p")) {
+            scenePush("pause")
+            sceneEnter("pause")
+            return
+        }
+        if (keyPressed("1")) { buyFromElder(1) }
+        if (keyPressed("2")) { buyFromElder(2) }
+        if (keyPressed("3")) { buyFromElder(3) }
+        updateHero(1, dt)
+        updateHero(2, dt)
+        updateReviveChannel(dt)
+        updateShrineChannel(dt)
+        for (id in queryEntities("enemy")) {
+            if (entityAlive(id)) { updateFoe(id, dt) }
+        }
+        physicsStep(dt)
+        updateProjectiles(dt)
+        updateContactDamage()
+        updateHazards(dt)
+        updatePickups(dt)
+        updateHeroStatus(1, dt)
+        updateHeroStatus(2, dt)
+        updateNights(dt)
+        updateEffects(dt)
+        if (timerFired("autosave")) {
+            saveGame()
+            emitEvent("autosave", tickCount())
+        }
+        // Camera rests on the heroes' midpoint: co-op framing.
+        val midX = (entityX(hero1Id) + entityX(hero2Id)) / 2.0
+        val midY = (entityY(hero1Id) + entityY(hero2Id)) / 2.0
+        cameraFollow(midX, midY, 0.06)
+    }
+    draw {
+        drawWorld()
+        drawHud()
+    }
+}
+
+scene pause {
+    enter {
+        playSound("pause", 0.6, 1.0)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p") || keyPressed("enter")) {
+            scenePop()
+            playSound("resume", 0.6, 1.1)
+        }
+        if (keyPressed("q")) {
+            saveGame()
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawWorld()
+        drawHud()
+        drawRect(390.0, 240.0, 500.0, 300.0, Palette.panel, 40)
+        drawText(560.0, 320.0, "PAUSED", 44.0, Palette.text, 41)
+        drawText(470.0, 390.0, "ESC / P — resume together", 22.0, Palette.accent, 41)
+        drawText(470.0, 430.0, "Q — save and return to menu", 22.0, Palette.text, 41)
+        val stats = "Kills " + toString(kills) + "   Revives " + toString(revives) +
+            "   Night " + toString(night)
+        drawText(470.0, 490.0, stats, 20.0, Palette.muted, 41)
+    }
+}
+
+scene victory {
+    enter {
+        playMusic("victory-theme", 0.7)
+    }
+    tick {
+        if (keyPressed("enter") || keyPressed("space")) {
+            startGame()
+        }
+        if (keyPressed("escape")) {
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawWorld()
+        drawRect(290.0, 180.0, 700.0, 420.0, Palette.panel, 40)
+        drawText(430.0, 270.0, "DAWN RESTORED", 52.0, Palette.accent, 41)
+        drawText(430.0, 340.0, "The Emberlord is ash. The village wakes.", 24.0,
+            Palette.text, 41)
+        val stats = "Level " + toString(heroLevel) + "   Kills " + toString(kills) +
+            "   Gold " + toString(gold)
+        drawText(430.0, 410.0, stats, 24.0, Palette.gold, 41)
+        val stats2 = "Revives " + toString(revives) + "   Nights " + toString(night) +
+            "   Crits " + toString(crits)
+        drawText(430.0, 452.0, stats2, 22.0, Palette.muted, 41)
+        drawText(430.0, 540.0, "ENTER — new night      ESC — menu", 22.0,
+            Palette.text, 41)
+    }
+}
+
+scene defeat {
+    enter {
+        playMusic("defeat-theme", 0.6)
+    }
+    tick {
+        if (keyPressed("enter") || keyPressed("space")) {
+            startGame()
+        }
+        if (keyPressed("escape")) {
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, worldWidth, worldHeight, "#1a0f14", 0)
+        drawText(430.0, 260.0, "THE EMBER FADES", 56.0, Palette.danger, 10)
+        drawText(430.0, 330.0, "Both heroes fell on night " + toString(night) + ".",
+            26.0, Palette.text, 10)
+        val stats = "Quests " + toString(questsTurnedIn) + "   Kills " +
+            toString(kills) + "   Level " + toString(heroLevel)
+        drawText(430.0, 400.0, stats, 24.0, Palette.muted, 10)
+        drawText(430.0, 500.0, "ENTER — try again together", 24.0, Palette.accent, 10)
+        drawText(430.0, 544.0, "ESC — menu", 22.0, Palette.text, 10)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry points the Kotlin shell calls. Everything else is script-internal.
+// ---------------------------------------------------------------------------
+
+fun boot() {
+    saveSetVersion(2)
+    sceneGo("menu")
+    sceneEnter("menu")
+}
+
+fun onTick(dt: Float) {
+    sceneTick(sceneName(), dt)
+    sceneDraw(sceneName())
+}
+
+// Compact summary for the shell, autopilot and tests: one string, stable
+// field order, so a golden hash of gameplay state is easy to assert.
+fun summary(): String {
+    return "scene=" + sceneName() +
+        " night=" + toString(night) +
+        " quest=" + toString(questIndex) + ":" + toString(questState) +
+        ":" + toString(questProgress) +
+        " level=" + toString(heroLevel) +
+        " gold=" + toString(gold) +
+        " shards=" + toString(shards) +
+        " kills=" + toString(kills) +
+        " enemies=" + toString(entityCount("enemy")) +
+        " hp1=" + toString(int(entityHealth(hero1Id))) +
+        " hp2=" + toString(int(entityHealth(hero2Id))) +
+        " downed=" + toString(downed1) + toString(downed2)
+}
