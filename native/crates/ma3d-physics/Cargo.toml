@@ -1,0 +1,15 @@
+[package]
+name = "ma3d-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Ma3d native core: ma3d-physics (ADR-0044)"
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+ma3d-codecs = { path = "../ma3d-codecs" }
