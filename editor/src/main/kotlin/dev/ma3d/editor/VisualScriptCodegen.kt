@@ -880,38 +880,99 @@ public object VisualScriptParser {
             return node.id
         }
 
+        /** Records a hand-edited param value over the marker's copy. */
+        private fun updateParam(
+            node: VisualNode,
+            name: String,
+            value: String,
+        ) {
+            val current = nodes[node.id] ?: node
+            nodes[node.id] = current.copy(params = current.params + (name to value))
+        }
+
+        private fun readIdentifier(cursor: ExprCursor): String {
+            cursor.skipSpaces()
+            val match = IDENTIFIER_PATTERN.find(cursor.remaining())
+            if (match == null || match.range.first != 0) {
+                throw VisualScriptParseException(cursor.lineNumber, "expected identifier")
+            }
+            cursor.pos += match.value.length
+            return match.value
+        }
+
+        private fun readStringLiteral(cursor: ExprCursor): String {
+            cursor.skipSpaces()
+            if (cursor.peek() != '"') {
+                throw VisualScriptParseException(cursor.lineNumber, "expected string literal")
+            }
+            cursor.pos++
+            val out = StringBuilder()
+            while (!cursor.atEnd() && cursor.text[cursor.pos] != '"') {
+                val char = cursor.text[cursor.pos]
+                if (char == '\\' && cursor.pos + 1 < cursor.text.length) {
+                    cursor.pos++
+                    out.append(
+                        when (cursor.text[cursor.pos]) {
+                            'n' -> '\n'
+                            't' -> '\t'
+                            else -> cursor.text[cursor.pos]
+                        },
+                    )
+                } else {
+                    out.append(char)
+                }
+                cursor.pos++
+            }
+            if (cursor.atEnd()) {
+                throw VisualScriptParseException(cursor.lineNumber, "unterminated string literal")
+            }
+            cursor.pos++
+            return out.toString()
+        }
+
         private fun parseExpressionBody(
             cursor: ExprCursor,
             node: VisualNode,
         ) {
             when (node.kind) {
-                VisualNodeKind.GET_VAR -> cursor.expect(node.params["var"] ?: "")
-                VisualNodeKind.LITERAL_INT -> cursor.expect(node.params["value"] ?: "")
+                // The literal as written wins over the marker param, so a
+                // hand-tweaked value in the .rot file shows up in the graph
+                // (the round-trip promise); markers keep identity/layout.
+                VisualNodeKind.GET_VAR -> updateParam(node, "var", readIdentifier(cursor))
+                VisualNodeKind.LITERAL_INT -> {
+                    cursor.skipSpaces()
+                    val match = INT_PATTERN.find(cursor.remaining())
+                    if (match == null || match.range.first != 0) {
+                        throw VisualScriptParseException(cursor.lineNumber, "bad int literal")
+                    }
+                    cursor.pos += match.value.length
+                    updateParam(node, "value", match.value)
+                }
                 VisualNodeKind.LITERAL_FLOAT -> {
-                    // Accept the literal as written; params carry the value.
                     cursor.skipSpaces()
                     val match = FLOAT_PATTERN.find(cursor.remaining())
                     if (match == null || match.range.first != 0) {
                         throw VisualScriptParseException(cursor.lineNumber, "bad float literal")
                     }
                     cursor.pos += match.value.length
+                    updateParam(node, "value", match.value)
                 }
-                VisualNodeKind.LITERAL_BOOL -> cursor.expect(node.params["value"] ?: "")
-                VisualNodeKind.LITERAL_STRING -> {
+                VisualNodeKind.LITERAL_BOOL -> {
                     cursor.skipSpaces()
-                    if (cursor.peek() != '"') {
-                        throw VisualScriptParseException(cursor.lineNumber, "expected string literal")
-                    }
-                    cursor.pos++
-                    while (!cursor.atEnd() && cursor.text[cursor.pos] != '"') {
-                        if (cursor.text[cursor.pos] == '\\') cursor.pos++
-                        cursor.pos++
-                    }
-                    if (cursor.atEnd()) {
-                        throw VisualScriptParseException(cursor.lineNumber, "unterminated string literal")
-                    }
-                    cursor.pos++
+                    val literal =
+                        when {
+                            cursor.remaining().startsWith("true") -> "true"
+                            cursor.remaining().startsWith("false") -> "false"
+                            else ->
+                                throw VisualScriptParseException(
+                                    cursor.lineNumber,
+                                    "expected true or false",
+                                )
+                        }
+                    cursor.pos += literal.length
+                    updateParam(node, "value", literal)
                 }
+                VisualNodeKind.LITERAL_STRING -> updateParam(node, "value", readStringLiteral(cursor))
                 VisualNodeKind.LOGIC_NOT -> {
                     cursor.expect("(!")
                     val child = parseMarked(cursor)
@@ -919,7 +980,7 @@ public object VisualScriptParser {
                     cursor.expect(")")
                 }
                 VisualNodeKind.CALL_EXPR -> {
-                    cursor.expect(node.params["function"] ?: "")
+                    updateParam(node, "function", readIdentifier(cursor))
                     cursor.expect("(")
                     val argCount = node.params["args"]?.toIntOrNull() ?: 0
                     for (index in 0 until argCount) {
@@ -949,6 +1010,8 @@ public object VisualScriptParser {
 
         private companion object {
             val FLOAT_PATTERN: Regex = Regex("-?\\d+(\\.\\d+)?([eE][+-]?\\d+)?")
+            val INT_PATTERN: Regex = Regex("-?\\d+")
+            val IDENTIFIER_PATTERN: Regex = Regex("[a-zA-Z_][a-zA-Z0-9_]*")
             val BINARY_OPERATORS: Map<VisualNodeKind, String> =
                 mapOf(
                     VisualNodeKind.ADD to "+",
