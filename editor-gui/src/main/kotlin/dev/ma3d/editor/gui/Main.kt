@@ -53,7 +53,16 @@ public fun main(args: Array<String>) {
 
 private fun runEditorWindow(options: EditorArgs) {
     application {
-        val state = remember { EditorGuiState() }
+        val state =
+            remember {
+                EditorGuiState().also { created ->
+                    // Real GPU viewport in the live window (Vulkan, then
+                    // OpenGL, then the software rasterizer with the
+                    // reason in the stats overlay). Headless captures
+                    // keep the deterministic software source.
+                    created.viewportBridge.connectSource(GpuViewportAdapter())
+                }
+            }
         val host =
             remember {
                 AwtEditorHost(state) { exitApplication() }
