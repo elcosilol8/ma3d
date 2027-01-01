@@ -1,10 +1,39 @@
-// Vertical slice gameplay script. Edit `walkSpeed` and hot-reload:
-// the `val` tuning takes the new value, `var` state is preserved.
+// Vertical slice gameplay script — the living tutorial edition.
+//
+// The Kotlin slice wires renderer + character controller + editor +
+// audio; this file is the gameplay half, in Rotlang. Edit `walkSpeed`
+// and hot-reload: the `val` tuning takes the new value, `var` state is
+// preserved. That one sentence is the whole Ma3d authoring model.
+//
+// Chapters, in reading order (all running code, driven by tests):
+//   1. Tuning (`val`) vs state (`var`) and the host contract
+//   2. Types: enum / data / sealed / object, extensions, operators
+//   3. A quest + inventory system
+//   4. Enemy AI states and a wave director
+//   5. HUD draw list, scenes, save data with migration
+//
+// Host contract (do not rename): the Kotlin slice calls `speed()`,
+// `tickPickup(dt, touching)` and `hud()`, and provides `emitPickup(n)`.
+// Everything else is script-internal and free to evolve.
+
+// ---------------------------------------------------------------------------
+// Chapter 1 — tuning vs state.
+// ---------------------------------------------------------------------------
+
 val walkSpeed = 3.0
 val spinSpeed = 120.0
+val pickupScore = 100
+val comboWindowSeconds = 3.0
+val questTargetDefault = 5
+
 var pickupAngle = 0.0
 var pickups = 0
 var hudScore = 0
+var combo = 0
+var comboTimer = 0.0
+var bestCombo = 0
+var language = 0
+var migratedFromVersion = 0
 
 fun speed(): Float {
     return walkSpeed
@@ -12,14 +41,455 @@ fun speed(): Float {
 
 fun tickPickup(dt: Float, touching: Bool): Float {
     pickupAngle = (pickupAngle + spinSpeed * dt) % 360.0
+    comboTimer -= dt
+    if (comboTimer <= 0.0) { combo = 0 }
     if (touching) {
         pickups += 1
-        hudScore += 100
+        combo += 1
+        comboTimer = comboWindowSeconds
+        if (combo > bestCombo) { bestCombo = combo }
+        hudScore += pickupScore + combo * 10
         emitPickup(pickups)
+        advanceQuest("collect", 1)
     }
     return pickupAngle
 }
 
 fun hud(): Int {
     return hudScore
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 2 — types. Kotlin-inspired, game-first: enum tuning tables,
+// sealed rewards, data values, singleton namespaces, extensions.
+// ---------------------------------------------------------------------------
+
+enum class EnemyKind(val hp: Float, val speed: Float, val score: Int) {
+    SLIME(20.0, 40.0, 50),
+    BAT(14.0, 85.0, 80),
+    BRUTE(90.0, 30.0, 200);
+
+    fun isBoss(): Bool = this == EnemyKind.BRUTE
+}
+
+sealed class Reward {
+    data class Score(val points: Int) : Reward
+    data class Heal(val amount: Float) : Reward
+    object SpeedBoost : Reward
+}
+
+data class Vec2(val x: Float, val y: Float)
+
+operator fun Vec2.plus(other: Vec2): Vec2 = Vec2(x + other.x, y + other.y)
+operator fun Vec2.minus(other: Vec2): Vec2 = Vec2(x - other.x, y - other.y)
+
+fun Vec2.magnitude(): Float = sqrt(x * x + y * y)
+
+object Palette {
+    val panel: String = "#cc1b1628"
+    val text: String = "#f4ead8"
+    val muted: String = "#a99bc4"
+    val accent: String = "#ffd24d"
+    val good: String = "#5aff8a"
+    val danger: String = "#ff5a5a"
+}
+
+fun tr(english: String, spanish: String): String =
+    if (language == 1) { spanish } else { english }
+
+// ---------------------------------------------------------------------------
+// Chapter 3 — quests + inventory. A quest is data plus a state machine;
+// completing one chains the next, like a real campaign.
+// ---------------------------------------------------------------------------
+
+var questId = "collect"
+var questProgress = 0
+var questTarget = 5
+var questState = 1
+var questsCompleted = 0
+var gold = 0
+var potions = 2
+var bannerText = ""
+var bannerTimer = 0.0
+
+fun questTitle(): String = when (questId) {
+    "collect" -> tr("Collect pickups", "Junta objetos")
+    "slay" -> tr("Slay slimes", "Caza babosas")
+    "gold" -> tr("Gather gold", "Reune oro")
+    else -> tr("Explore", "Explora")
+}
+
+fun banner(text: String) {
+    bannerText = text
+    bannerTimer = 2.8
+    emitEvent("banner", text)
+}
+
+fun startQuest(id: String, target: Int) {
+    questId = id
+    questTarget = target
+    questProgress = 0
+    questState = 1
+    banner(questTitle() + " 0/" + toString(target))
+    emitEvent("quest-started", target)
+}
+
+fun advanceQuest(id: String, amount: Int) {
+    if (questState != 1 || questId != id) { return }
+    questProgress += amount
+    emitEvent("quest-progress", questProgress)
+    if (questProgress >= questTarget) {
+        questState = 2
+        questsCompleted += 1
+        gold += 50
+        banner(tr("Quest complete! +50 gold", "Mision completa! +50 de oro"))
+        playSound("quest-complete", 0.9, 1.05)
+        emitEvent("quest-complete", questsCompleted)
+        when (id) {
+            "collect" -> startQuest("slay", 4)
+            "slay" -> startQuest("gold", 120)
+            else -> startQuest("collect", questTargetDefault + questsCompleted)
+        }
+    }
+}
+
+fun applyReward(reward: Reward) {
+    when (reward) {
+        is Score -> {
+            hudScore += reward.points
+            gold += int(reward.points / 10)
+            advanceQuest("gold", int(reward.points / 10))
+        }
+        is Heal -> {
+            potions += 1
+            banner(tr("Potion +1", "Pocion +1"))
+        }
+        is SpeedBoost -> {
+            banner(tr("Speed boost!", "Impulso de velocidad!"))
+            emitEvent("speed-boost", 1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 4 — enemy AI + wave director. Entities are host objects; the
+// script owns their brains. States: patrol -> chase -> flee, with
+// perception radius and a leash back home, all deterministic.
+// ---------------------------------------------------------------------------
+
+var heroId = -1
+var heroHealth = 100.0
+var wave = 0
+var kills = 0
+var spawnTimer = 0.0
+var perceptionRadius = 300.0
+
+fun Int.dataText(key: String): String {
+    val value = entityData(this, key)
+    if (value == null) { return "" }
+    return toString(value)
+}
+
+fun Int.dataFloat(key: String, fallback: Float): Float =
+    float(entityData(this, key) ?: fallback)
+
+fun spawnEnemy(kind: EnemyKind, at: Vec2): Int {
+    val id = spawnEntity("enemy", at.x, at.y, 34.0, 34.0)
+    setMaxHealth(id, kind.hp, true)
+    setSprite(id, kind.name)
+    setTag(id, "foe")
+    setEntityData(id, "kind", kind.name)
+    setEntityData(id, "speed", kind.speed)
+    setEntityData(id, "score", kind.score)
+    setEntityData(id, "ai", "patrol")
+    setEntityData(id, "homeX", at.x)
+    setEntityData(id, "homeY", at.y)
+    setEntityData(id, "patrolX", at.x)
+    setEntityData(id, "patrolY", at.y)
+    return id
+}
+
+fun kindForWave(): EnemyKind {
+    val roll = rngFloat("spawn")
+    return when {
+        wave >= 3 && roll < 0.18 -> EnemyKind.BRUTE
+        wave >= 2 && roll < 0.5 -> EnemyKind.BAT
+        else -> EnemyKind.SLIME
+    }
+}
+
+fun startWave() {
+    wave += 1
+    val count = 2 + wave
+    for (i in 0 until count) {
+        val at = Vec2(rngRange(90.0, 870.0, "spawn"),
+            rngRange(110.0, 520.0, "spawn"))
+        spawnEnemy(kindForWave(), at)
+    }
+    banner(tr("Wave ", "Oleada ") + toString(wave))
+    playSound("wave-horn", 0.85, 0.85)
+    emitEvent("wave", wave)
+}
+
+fun steer(id: Int, target: Vec2, speed: Float) {
+    val toTarget = target - Vec2(entityX(id), entityY(id))
+    val len = max(1.0, toTarget.magnitude())
+    setVelocity(id, toTarget.x / len * speed, toTarget.y / len * speed)
+}
+
+fun updateEnemies(dt: Float) {
+    if (heroId <= 0 || !entityAlive(heroId)) { return }
+    for (id in queryEntities("enemy")) {
+        if (!entityAlive(id)) { continue }
+        val distance = entityDistance(id, heroId)
+        val home = Vec2(id.dataFloat("homeX", entityX(id)),
+            id.dataFloat("homeY", entityY(id)))
+        val homeDistance = (Vec2(entityX(id), entityY(id)) - home).magnitude()
+        var ai = id.dataText("ai")
+        if (ai == "patrol" && distance < perceptionRadius) {
+            ai = "chase"
+            playSound("foe-alert", 0.4, 1.0)
+        }
+        if (homeDistance > 520.0) { ai = "return" }
+        if (entityHealth(id) < entityMaxHealth(id) * 0.2 && ai == "chase") {
+            ai = "flee"
+        }
+        setEntityData(id, "ai", ai)
+        val speed = id.dataFloat("speed", 50.0)
+        when (ai) {
+            "patrol" -> {
+                val patrol = Vec2(id.dataFloat("patrolX", home.x),
+                    id.dataFloat("patrolY", home.y))
+                if ((Vec2(entityX(id), entityY(id)) - patrol).magnitude() < 24.0) {
+                    setEntityData(id, "patrolX",
+                        clamp(home.x + rngRange(-140.0, 140.0, "ai"), 50.0, 910.0))
+                    setEntityData(id, "patrolY",
+                        clamp(home.y + rngRange(-100.0, 100.0, "ai"), 80.0, 590.0))
+                }
+                steer(id, patrol, speed * 0.45)
+            }
+            "return" -> {
+                steer(id, home, speed * 0.9)
+                if (homeDistance < 36.0) {
+                    setEntityData(id, "ai", "patrol")
+                    healEntity(id, entityMaxHealth(id) * 0.25)
+                }
+            }
+            "flee" -> {
+                val away = Vec2(entityX(id) - entityX(heroId),
+                    entityY(id) - entityY(heroId))
+                val len = max(1.0, away.magnitude())
+                setVelocity(id, away.x / len * speed * 1.15,
+                    away.y / len * speed * 1.15)
+                if (distance > perceptionRadius) {
+                    setEntityData(id, "ai", "patrol")
+                }
+            }
+            else -> {
+                steer(id, Vec2(entityX(heroId), entityY(heroId)), speed)
+                if (distance < 44.0) {
+                    heroHealth -= 36.0 * dt
+                    emitEvent("hero-hurt", int(heroHealth))
+                }
+            }
+        }
+    }
+    spawnTimer -= dt
+    if (entityCount("enemy") == 0 && spawnTimer <= 0.0) {
+        spawnTimer = 2.0
+        startWave()
+    }
+}
+
+fun damageEnemy(id: Int, amount: Float) {
+    if (!entityAlive(id)) { return }
+    val remaining = damageEntity(id, amount)
+    setEntityData(id, "ai", "chase")
+    if (remaining <= 0.0) {
+        val scoreValue = int(entityData(id, "score") ?: 50)
+        despawnEntity(id)
+        kills += 1
+        applyReward(Score(scoreValue))
+        advanceQuest("slay", 1)
+        playSound("foe-down", 0.75, 1.0)
+        emitEvent("kill", kills)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 5 — HUD, scenes, save data. Drawing is data; scenes are
+// declared here; saves are versioned with migration defaults.
+// ---------------------------------------------------------------------------
+
+fun drawHud() {
+    drawRect(16.0, 16.0, 360.0, 108.0, Palette.panel, 20)
+    drawText(32.0, 48.0, tr("SCORE ", "PUNTOS ") + toString(hudScore),
+        21.0, Palette.accent, 21)
+    drawBar(32.0, 60.0, 328.0, 12.0, clamp(heroHealth / 100.0, 0.0, 1.0),
+        Palette.good, "#2a2340", 21)
+    drawText(32.0, 100.0, questTitle() + "  " + toString(questProgress) +
+        "/" + toString(questTarget) + "   " + tr("Wave ", "Oleada ") +
+        toString(wave), 17.0, Palette.text, 21)
+    if (bannerTimer > 0.0) {
+        drawRect(280.0, 130.0, 400.0, 46.0, Palette.panel, 30)
+        drawText(310.0, 160.0, bannerText, 20.0, Palette.accent, 31)
+    }
+}
+
+fun startGame() {
+    clearEntities("")
+    hudScore = 0
+    pickups = 0
+    combo = 0
+    kills = 0
+    wave = 0
+    heroHealth = 100.0
+    spawnTimer = 0.5
+    heroId = spawnEntity("hero", 480.0, 320.0, 30.0, 30.0)
+    setSprite(heroId, "hero")
+    setTag(heroId, "hero")
+    startQuest("collect", questTargetDefault)
+    sceneGo("game")
+    sceneEnter("game")
+    emitEvent("game-start", 1)
+}
+
+scene menu {
+    enter {
+        playMusic("menu-theme", 0.45)
+        cameraSet(480.0, 320.0, 1.0)
+    }
+    tick {
+        if (keyPressed("enter") || keyPressed("space")) { startGame() }
+        if (keyPressed("l")) {
+            language = if (language == 1) { 0 } else { 1 }
+            emitEvent("language", language)
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, 960.0, 640.0, "#101018", 0)
+        drawText(300.0, 220.0, "VERTICAL SLICE", 52.0, Palette.accent, 10)
+        drawText(300.0, 272.0,
+            tr("Gameplay in Rotlang, engine in Kotlin",
+                "Gameplay en Rotlang, motor en Kotlin"),
+            21.0, Palette.muted, 10)
+        drawText(360.0, 380.0, tr("ENTER — play", "ENTER — jugar"), 26.0,
+            Palette.text, 10)
+        drawText(360.0, 440.0, tr("L — language", "L — idioma"), 19.0,
+            Palette.muted, 10)
+    }
+}
+
+scene game {
+    enter {
+        setGravity(0.0, 0.0)
+        setWorldBounds(0.0, 0.0, 960.0, 640.0)
+        playMusic("slice-theme", 0.5)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p")) {
+            scenePush("pause")
+            sceneEnter("pause")
+            return
+        }
+        bannerTimer = max(0.0, bannerTimer - dt)
+        var moveX = 0.0
+        var moveY = 0.0
+        if (keyDown("left") || keyDown("a")) { moveX -= 1.0 }
+        if (keyDown("right") || keyDown("d")) { moveX += 1.0 }
+        if (keyDown("up") || keyDown("w")) { moveY -= 1.0 }
+        if (keyDown("down") || keyDown("s")) { moveY += 1.0 }
+        val move = Vec2(moveX, moveY)
+        if (move.magnitude() > 0.01 && heroId > 0) {
+            val dir = Vec2(moveX / move.magnitude(), moveY / move.magnitude())
+            setVelocity(heroId, dir.x * 250.0, dir.y * 250.0)
+        } else if (heroId > 0) {
+            setVelocity(heroId, 0.0, 0.0)
+        }
+        if (keyPressed("f")) {
+            for (id in queryEntities("enemy")) {
+                if (entityAlive(id) && entityDistance(heroId, id) < 92.0) {
+                    damageEnemy(id, 24.0)
+                }
+            }
+            playSound("swing", 0.6, 1.0)
+        }
+        updateEnemies(dt)
+        physicsStep(dt)
+        cameraFollow(entityX(heroId), entityY(heroId), 0.06)
+    }
+    draw {
+        drawRect(0.0, 0.0, 960.0, 640.0, "#14101d", 0)
+        drawEntities(5)
+        drawHud()
+    }
+}
+
+scene pause {
+    enter {
+        playSound("pause", 0.6, 1.0)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p") || keyPressed("enter")) {
+            scenePop()
+        }
+        if (keyPressed("q")) {
+            saveGame()
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, 960.0, 640.0, "#aa000000", 40)
+        drawRect(280.0, 210.0, 400.0, 200.0, Palette.panel, 41)
+        drawText(410.0, 290.0, tr("PAUSED", "PAUSA"), 38.0, Palette.text, 42)
+        drawText(350.0, 360.0, tr("ESC — resume    Q — menu",
+            "ESC — seguir    Q — menu"), 18.0, Palette.accent, 42)
+    }
+}
+
+fun saveGame(): String {
+    saveSetVersion(2)
+    saveSet("hudScore", hudScore)
+    saveSet("pickups", pickups)
+    saveSet("questsCompleted", questsCompleted)
+    saveSet("gold", gold)
+    saveSet("language", language)
+    return saveExport()
+}
+
+fun loadGame(text: String): Bool {
+    if (!saveImport(text)) { return false }
+    migratedFromVersion = if (saveHas("questsCompleted")) { 2 } else { 1 }
+    if (migratedFromVersion < 2) {
+        emitEvent("save-migrated", migratedFromVersion)
+    }
+    hudScore = int(saveGet("hudScore", 0))
+    pickups = int(saveGet("pickups", 0))
+    questsCompleted = int(saveGet("questsCompleted", 0))
+    gold = int(saveGet("gold", 0))
+    language = int(saveGet("language", 0))
+    emitEvent("loaded", hudScore)
+    return true
+}
+
+fun boot() {
+    saveSetVersion(2)
+    sceneGo("menu")
+    sceneEnter("menu")
+}
+
+fun onTick(dt: Float) {
+    sceneTick(sceneName(), dt)
+    sceneDraw(sceneName())
+}
+
+fun summary(): String {
+    return "scene=" + sceneName() +
+        " score=" + toString(hudScore) +
+        " pickups=" + toString(pickups) +
+        " wave=" + toString(wave) +
+        " kills=" + toString(kills) +
+        " quest=" + questId + ":" + toString(questProgress) +
+        "/" + toString(questTarget)
 }

@@ -1,0 +1,453 @@
+// UiHud — a complete game HUD and menu system in Rotlang.
+//
+// The Kotlin half of this sample shows the engine's HUD model, i18n
+// table, accessibility audit and touch tracker. This file is the
+// gameplay-facing half: every screen a player touches (title, HUD,
+// pause, settings, inventory, quest log) is declared here, in Rotlang,
+// against the draw/input host API. Kotlin feeds state through globals
+// and drains the events this script emits (play, resume, buy, ...).
+//
+// Ideas on display, in reading order:
+//   - a tiny widget DSL (panel / button / bar / row) built from plain
+//     functions and receiver lambdas, no framework required;
+//   - focus navigation for keyboard/gamepad, with visible focus rings
+//     and screen-reader announcements emitted as events;
+//   - EN/ES localization with a live language switch;
+//   - accessibility settings that actually change the draw list
+//     (high contrast, text scale, reduced motion);
+//   - hot-reloadable `val` theme tuning with `var` menu state preserved.
+//
+// Screens: 0 title, 1 HUD, 2 pause, 3 settings, 4 inventory, 5 quests.
+
+val viewWidth = 1280.0
+val viewHeight = 720.0
+val focusRingWidth = 3.0
+
+object Theme {
+    val panel: String = "#cc1b1628"
+    val panelEdge: String = "#ffb347"
+    val text: String = "#f4ead8"
+    val muted: String = "#a99bc4"
+    val accent: String = "#ffd24d"
+    val good: String = "#5aff8a"
+    val danger: String = "#ff5a5a"
+    val barBackground: String = "#2a2340"
+    val dim: String = "#aa000000"
+    val focus: String = "#6ee7ff"
+}
+
+// State fed by the shell each tick (var so the shell can write them).
+var screen = 0
+var score = 0
+var health = 82.0
+var maxHealth = 100.0
+var mana = 41.0
+var maxMana = 60.0
+var gold = 137
+var potions = 3
+var questName = "Ember Shards"
+var questProgress = 4
+var questTarget = 6
+var combo = 0
+var masterVolume = 0.8
+var musicVolume = 0.6
+
+// Script-owned menu/settings state (survives hot reload).
+var focusIndex = 0
+var language = 0
+var highContrast = 0
+var reducedMotion = 0
+var textScale = 1.0
+var pulse = 0.0
+var toastText = ""
+var toastTimer = 0.0
+var announcement = ""
+var inventoryCursor = 0
+var settingsCursor = 0
+
+fun tr(english: String, spanish: String): String =
+    if (language == 1) { spanish } else { english }
+
+fun panelColor(): String = if (highContrast == 1) { "#000000" } else { Theme.panel }
+
+fun textColor(): String = if (highContrast == 1) { "#ffffff" } else { Theme.text }
+
+// ---------------------------------------------------------------------------
+// Widget DSL. Each widget appends draw commands; `button` also registers
+// itself in the focus order by index, so keyboard navigation and the
+// visual ring can never disagree about what is focused.
+// ---------------------------------------------------------------------------
+
+fun panel(x: Float, y: Float, width: Float, height: Float) {
+    drawRect(x, y, width, height, panelColor(), 20)
+    drawRect(x, y, width, 4.0, Theme.panelEdge, 21)
+}
+
+fun label(x: Float, y: Float, text: String, size: Float, color: String) {
+    drawText(x, y, text, size * textScale, color, 22)
+}
+
+fun centeredLabel(centerX: Float, y: Float, text: String, size: Float, color: String) {
+    val width = len(text) * size * textScale * 0.58
+    drawText(centerX - width / 2.0, y, text, size * textScale, color, 22)
+}
+
+fun bar(x: Float, y: Float, width: Float, fraction: Float, color: String) {
+    drawRect(x, y, width, 12.0, Theme.barBackground, 21)
+    drawRect(x, y, width * clamp(fraction, 0.0, 1.0), 12.0, color, 22)
+}
+
+// A focusable button. Returns true on the tick it is activated, so call
+// sites read like immediate-mode UI: `if (button(0, ...)) { ... }`.
+fun button(index: Int, x: Float, y: Float, width: Float, text: String): Bool {
+    val focused = focusIndex == index
+    val fill = if (focused) { "#3a2f57" } else { "#241c38" }
+    drawRect(x, y, width, 48.0, fill, 21)
+    if (focused) {
+        // Focus ring: four thin rects, visible in both themes.
+        drawRect(x - focusRingWidth, y - focusRingWidth,
+            width + focusRingWidth * 2.0, focusRingWidth, Theme.focus, 23)
+        drawRect(x - focusRingWidth, y + 48.0,
+            width + focusRingWidth * 2.0, focusRingWidth, Theme.focus, 23)
+        drawRect(x - focusRingWidth, y, focusRingWidth, 48.0, Theme.focus, 23)
+        drawRect(x + width, y, focusRingWidth, 48.0, Theme.focus, 23)
+    }
+    val marker = if (focused) { "> " } else { "  " }
+    label(x + 18.0, y + 31.0, marker + text, 20.0,
+        if (focused) { Theme.accent } else { textColor() })
+    return focused && (keyPressed("enter") || keyPressed("space"))
+}
+
+fun toast(text: String) {
+    toastText = text
+    toastTimer = 2.6
+}
+
+// Screen-reader announcements are events: the shell speaks them, the
+// script decides what is worth saying. Focus changes announce too.
+fun announce(text: String) {
+    announcement = text
+    emitEvent("announce", text)
+}
+
+fun moveFocus(delta: Int, count: Int) {
+    focusIndex = (focusIndex + delta + count) % count
+    playSound("menu-move", 0.5, 1.0)
+    emitEvent("focus", focusIndex)
+}
+
+// ---------------------------------------------------------------------------
+// Screens.
+// ---------------------------------------------------------------------------
+
+fun drawTitle() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Theme.dim, 18)
+    panel(340.0, 90.0, 600.0, 540.0)
+    centeredLabel(640.0, 180.0, "MA3D HUD", 46.0, Theme.accent)
+    centeredLabel(640.0, 222.0,
+        tr("Menus and HUD in Rotlang", "Menus y HUD en Rotlang"),
+        19.0, Theme.muted)
+    if (button(0, 470.0, 270.0, 340.0, tr("Play", "Jugar"))) {
+        playSound("menu-confirm", 0.7, 1.1)
+        emitEvent("play", 0)
+    }
+    if (button(1, 470.0, 334.0, 340.0, tr("Inventory", "Inventario"))) {
+        emitEvent("inventory", 0)
+    }
+    if (button(2, 470.0, 398.0, 340.0, tr("Quest log", "Registro de misiones"))) {
+        emitEvent("quests", 0)
+    }
+    if (button(3, 470.0, 462.0, 340.0, tr("Settings", "Ajustes"))) {
+        emitEvent("settings", 0)
+    }
+    centeredLabel(640.0, 580.0,
+        tr("Arrows + ENTER · L language", "Flechas + ENTER · L idioma"),
+        16.0, Theme.muted)
+}
+
+fun drawHud() {
+    panel(16.0, 16.0, 360.0, 150.0)
+    label(32.0, 48.0, tr("SCORE ", "PUNTOS ") + toString(score), 21.0,
+        Theme.accent)
+    bar(32.0, 62.0, 328.0, health / max(1.0, maxHealth),
+        if (health < 30.0) { Theme.danger } else { Theme.good })
+    bar(32.0, 84.0, 328.0, mana / max(1.0, maxMana), "#4da3ff")
+    label(32.0, 126.0, tr("Gold ", "Oro ") + toString(gold) +
+        "   " + tr("Potions ", "Pociones ") + toString(potions),
+        17.0, textColor())
+    if (combo >= 2) {
+        val size = if (reducedMotion == 1) { 19.0 } else { 19.0 + sin(pulse * 6.0) * 2.0 }
+        label(32.0, 154.0, "COMBO x" + toString(combo), size, Theme.accent)
+    }
+    // Quest tracker, top center.
+    panel(440.0, 16.0, 400.0, 86.0)
+    label(456.0, 46.0, questName, 19.0, textColor())
+    bar(456.0, 58.0, 368.0,
+        questProgress * 1.0 / max(1.0, questTarget * 1.0), Theme.accent)
+    label(456.0, 92.0, toString(questProgress) + " / " +
+        toString(questTarget), 16.0, Theme.muted)
+    // Minimap placeholder: a framed panel with a pulsing hero dot. The
+    // real map data would come from the shell through globals.
+    panel(1064.0, 16.0, 200.0, 150.0)
+    val dotPulse = if (reducedMotion == 1) { 6.0 } else { 6.0 + sin(pulse * 4.0) * 2.0 }
+    drawCircle(1164.0, 91.0, dotPulse, Theme.accent, 22)
+    label(1080.0, 150.0, tr("MAP", "MAPA"), 15.0, Theme.muted)
+    label(16.0, 700.0,
+        tr("ESC pause · I inventory · J quests", "ESC pausa · I inventario · J misiones"),
+        15.0, Theme.muted)
+}
+
+fun drawPause() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Theme.dim, 18)
+    panel(390.0, 170.0, 500.0, 380.0)
+    centeredLabel(640.0, 250.0, tr("PAUSED", "PAUSA"), 40.0, textColor())
+    if (button(0, 470.0, 300.0, 340.0, tr("Resume", "Seguir"))) {
+        emitEvent("resume", 0)
+    }
+    if (button(1, 470.0, 364.0, 340.0, tr("Settings", "Ajustes"))) {
+        emitEvent("settings", 0)
+    }
+    if (button(2, 470.0, 428.0, 340.0, tr("Quit to title", "Salir al titulo"))) {
+        emitEvent("quit-to-title", 0)
+    }
+}
+
+fun settingRow(index: Int, y: Float, name: String, value: String) {
+    val focused = settingsCursor == index
+    if (focused) {
+        drawRect(420.0, y - 26.0, 440.0, 38.0, "#33ffd24d", 21)
+    }
+    label(440.0, y, name, 19.0,
+        if (focused) { Theme.accent } else { textColor() })
+    label(760.0, y, value, 19.0, Theme.muted)
+}
+
+fun onOff(flag: Int): String = if (flag == 1) { "ON" } else { "OFF" }
+
+fun drawSettings() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Theme.dim, 18)
+    panel(340.0, 80.0, 600.0, 560.0)
+    centeredLabel(640.0, 160.0, tr("SETTINGS", "AJUSTES"), 36.0, Theme.accent)
+    settingRow(0, 240.0, tr("Master volume", "Volumen general"),
+        toString(int(masterVolume * 100.0)) + "%")
+    bar(440.0, 254.0, 400.0, masterVolume, Theme.accent)
+    settingRow(1, 316.0, tr("Music volume", "Volumen de musica"),
+        toString(int(musicVolume * 100.0)) + "%")
+    bar(440.0, 330.0, 400.0, musicVolume, Theme.accent)
+    settingRow(2, 400.0, tr("Language", "Idioma"),
+        if (language == 1) { "Espanol" } else { "English" })
+    settingRow(3, 452.0, tr("High contrast", "Alto contraste"),
+        onOff(highContrast))
+    settingRow(4, 504.0, tr("Reduced motion", "Movimiento reducido"),
+        onOff(reducedMotion))
+    settingRow(5, 556.0, tr("Text scale", "Escala de texto"),
+        toString(int(textScale * 100.0)) + "%")
+    centeredLabel(640.0, 616.0,
+        tr("Arrows adjust · ESC back (saves automatically)",
+            "Flechas ajustan · ESC volver (guarda solo)"),
+        16.0, Theme.muted)
+}
+
+fun inventoryItemName(index: Int): String = when (index) {
+    0 -> tr("Ember potion x", "Pocion de brasa x") + toString(potions)
+    1 -> tr("Gold: ", "Oro: ") + toString(gold)
+    2 -> tr("Ember sword (tier 2)", "Espada de brasa (nivel 2)")
+    3 -> tr("Warded armor (tier 1)", "Armadura protegida (nivel 1)")
+    4 -> tr("Shard x4", "Fragmento x4")
+    else -> tr("Old map", "Mapa viejo")
+}
+
+fun drawInventory() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Theme.dim, 18)
+    panel(340.0, 90.0, 600.0, 540.0)
+    centeredLabel(640.0, 170.0, tr("INVENTORY", "INVENTARIO"), 34.0,
+        Theme.accent)
+    for (index in 0 until 6) {
+        val y = 240.0 + index * 56.0
+        if (index == inventoryCursor) {
+            drawRect(420.0, y - 30.0, 440.0, 44.0, "#33ffd24d", 21)
+        }
+        val marker = if (index == inventoryCursor) { "> " } else { "  " }
+        label(440.0, y, marker + inventoryItemName(index), 20.0,
+            if (index == inventoryCursor) { Theme.accent } else { textColor() })
+    }
+    centeredLabel(640.0, 600.0,
+        tr("ENTER use · ESC back", "ENTER usar · ESC volver"),
+        16.0, Theme.muted)
+}
+
+fun drawQuests() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Theme.dim, 18)
+    panel(290.0, 90.0, 700.0, 540.0)
+    centeredLabel(640.0, 170.0, tr("QUEST LOG", "MISIONES"), 34.0,
+        Theme.accent)
+    label(360.0, 250.0, questName + "  " + toString(questProgress) +
+        "/" + toString(questTarget), 22.0, Theme.accent)
+    bar(360.0, 266.0, 560.0,
+        questProgress * 1.0 / max(1.0, questTarget * 1.0), Theme.accent)
+    label(360.0, 330.0,
+        tr("Gather ember shards from the fallen, then return to Elder Maren.",
+            "Junta fragmentos de los caidos y vuelve con la Anciana Maren."),
+        18.0, textColor())
+    label(360.0, 410.0, tr("Completed: First Steps, Switchback",
+        "Completadas: Primeros pasos, Zigzag"), 18.0, Theme.muted)
+    label(360.0, 462.0, tr("Locked: Cleanse the Shrine",
+        "Bloqueada: Limpia el santuario"), 18.0, Theme.muted)
+    centeredLabel(640.0, 600.0, tr("ESC — back", "ESC — volver"), 16.0,
+        Theme.muted)
+}
+
+fun drawToast() {
+    if (toastTimer <= 0.0) { return }
+    panel(440.0, 620.0, 400.0, 52.0)
+    centeredLabel(640.0, 654.0, toastText, 19.0, Theme.accent)
+}
+
+// ---------------------------------------------------------------------------
+// Input: focus movement per screen, settings adjustment, announcements.
+// ---------------------------------------------------------------------------
+
+fun updateMenus() {
+    when (screen) {
+        0 -> {
+            if (keyPressed("down") || keyPressed("s")) { moveFocus(1, 4) }
+            if (keyPressed("up") || keyPressed("w")) { moveFocus(-1, 4) }
+            if (keyPressed("l")) {
+                language = if (language == 1) { 0 } else { 1 }
+                announce(tr("Language: English", "Idioma: Espanol"))
+                emitEvent("language", language)
+            }
+        }
+        1 -> {
+            if (keyPressed("escape") || keyPressed("p")) {
+                focusIndex = 0
+                emitEvent("pause", 0)
+            }
+            if (keyPressed("i")) { emitEvent("inventory", 0) }
+            if (keyPressed("j")) { emitEvent("quests", 0) }
+        }
+        2 -> {
+            if (keyPressed("down") || keyPressed("s")) { moveFocus(1, 3) }
+            if (keyPressed("up") || keyPressed("w")) { moveFocus(-1, 3) }
+            if (keyPressed("escape") || keyPressed("p")) {
+                emitEvent("resume", 0)
+            }
+        }
+        3 -> updateSettings()
+        4 -> {
+            if (keyPressed("down") || keyPressed("s")) {
+                inventoryCursor = (inventoryCursor + 1) % 6
+                announce(inventoryItemName(inventoryCursor))
+            }
+            if (keyPressed("up") || keyPressed("w")) {
+                inventoryCursor = (inventoryCursor + 5) % 6
+                announce(inventoryItemName(inventoryCursor))
+            }
+            if (keyPressed("enter") || keyPressed("space")) {
+                if (inventoryCursor == 0 && potions > 0) {
+                    potions -= 1
+                    health = min(maxHealth, health + 40.0)
+                    toast(tr("Potion used", "Pocion usada"))
+                    playSound("potion", 0.8, 1.0)
+                    emitEvent("use-potion", potions)
+                } else {
+                    emitEvent("use-item", inventoryCursor)
+                }
+            }
+            if (keyPressed("escape") || keyPressed("i")) {
+                emitEvent("back", 0)
+            }
+        }
+        else -> {
+            if (keyPressed("escape") || keyPressed("j")) {
+                emitEvent("back", 0)
+            }
+        }
+    }
+}
+
+fun updateSettings() {
+    if (keyPressed("down") || keyPressed("s")) {
+        settingsCursor = (settingsCursor + 1) % 6
+        playSound("menu-move", 0.5, 1.0)
+    }
+    if (keyPressed("up") || keyPressed("w")) {
+        settingsCursor = (settingsCursor + 5) % 6
+        playSound("menu-move", 0.5, 1.05)
+    }
+    val delta = if (keyPressed("right")) {
+        1
+    } else if (keyPressed("left")) {
+        -1
+    } else {
+        0
+    }
+    if (delta != 0) {
+        when (settingsCursor) {
+            0 -> {
+                masterVolume = clamp(masterVolume + delta * 0.1, 0.0, 1.0)
+                setMasterVolume(masterVolume)
+                emitEvent("volume", masterVolume)
+            }
+            1 -> {
+                musicVolume = clamp(musicVolume + delta * 0.1, 0.0, 1.0)
+                emitEvent("music-volume", musicVolume)
+            }
+            2 -> {
+                language = if (language == 1) { 0 } else { 1 }
+                announce(tr("Language: English", "Idioma: Espanol"))
+                emitEvent("language", language)
+            }
+            3 -> {
+                highContrast = if (highContrast == 1) { 0 } else { 1 }
+                emitEvent("high-contrast", highContrast)
+            }
+            4 -> {
+                reducedMotion = if (reducedMotion == 1) { 0 } else { 1 }
+                emitEvent("reduced-motion", reducedMotion)
+            }
+            else -> {
+                textScale = clamp(textScale + delta * 0.25, 1.0, 1.5)
+                emitEvent("text-scale", textScale)
+            }
+        }
+        playSound("menu-adjust", 0.55, 1.0)
+    }
+    if (keyPressed("escape")) {
+        emitEvent("back", 0)
+        emitEvent("settings-saved", 1)
+    }
+}
+
+// Entry points the Kotlin shell calls.
+fun boot() {
+    saveSetVersion(1)
+    focusIndex = 0
+    emitEvent("hud-ready", 1)
+    announce(tr("Title screen. Play is focused.",
+        "Pantalla de titulo. Jugar esta enfocado."))
+}
+
+fun onTick(dt: Float) {
+    pulse += dt
+    toastTimer = max(0.0, toastTimer - dt)
+    updateMenus()
+    when (screen) {
+        0 -> drawTitle()
+        1 -> drawHud()
+        2 -> drawPause()
+        3 -> drawSettings()
+        4 -> drawInventory()
+        else -> drawQuests()
+    }
+    drawToast()
+}
+
+fun summary(): String {
+    return "screen=" + toString(screen) +
+        " focus=" + toString(focusIndex) +
+        " score=" + toString(score) +
+        " language=" + toString(language) +
+        " contrast=" + toString(highContrast) +
+        " textScale=" + toString(int(textScale * 100.0))
+}

@@ -18,6 +18,7 @@ dependencies {
     implementation(project(":gameplay"))
     implementation(project(":audio"))
     implementation(project(":bench"))
+    implementation(project(":rotlang-stdlib"))
     testImplementation(libs.kotlin.test)
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly(libs.junit.platform.launcher)
