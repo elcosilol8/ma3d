@@ -149,6 +149,24 @@ public object PuzzleAchievements {
             Achievement("marathon", "Marathon", "Play for one hour") { stats, _ ->
                 stats.totalTicksPlayed >= 60L * 60L * 60L
             },
+            Achievement("frostwalker", "Frostwalker", "Unlock Frostveil (world 4)") { _, progress ->
+                progress.unlockedLevels > 12
+            },
+            Achievement("skyfaller", "Skyfaller", "Unlock Skyfall (world 5)") { _, progress ->
+                progress.unlockedLevels > 16
+            },
+            Achievement("star-hoard", "Star Hoard", "Hold 30 stars") { _, progress ->
+                progress.totalStars() >= 30
+            },
+            Achievement("constellation", "Constellation", "Hold 45 stars") { _, progress ->
+                progress.totalStars() >= 45
+            },
+            Achievement("ghostless", "Ghostless", "Ten flawless levels") { stats, _ ->
+                stats.flawlessLevels >= 10
+            },
+            Achievement("paragon", "Paragon", "Beat par on twelve levels") { stats, _ ->
+                stats.parBeats >= 12
+            },
         )
 
     public fun byId(id: String): Achievement? = ALL.firstOrNull { it.id == id }

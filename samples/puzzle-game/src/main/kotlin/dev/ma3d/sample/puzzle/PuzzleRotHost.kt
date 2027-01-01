@@ -68,6 +68,13 @@ public class PuzzleRotHost(
         RESULTS,
         LEVEL_SELECT,
         SETTINGS,
+
+        // Wave-6 surfaces; appended so existing ordinals keep matching
+        // the script contract (0..5 above, 6..9 below).
+        WORLD_MAP,
+        ACHIEVEMENTS,
+        DAILY,
+        HELP,
     }
 
     /**
@@ -120,6 +127,55 @@ public class PuzzleRotHost(
             setInt("showGhost", if (settings.showGhost) 1 else 0)
         }
     }
+
+    /**
+     * Writes meta state (achievements, medals, daily, language) into
+     * script globals for the world-map / achievements / daily screens.
+     * Call before [tick] when showing those screens; harmless otherwise.
+     */
+    public fun feedMeta(
+        meta: PuzzleMeta? = null,
+        daily: DailyChallenge? = null,
+        streak: DailyStreak? = null,
+        language: Int? = null,
+    ) {
+        setInt("achievementsTotal", PuzzleAchievements.ALL.size.toLong())
+        setInt("worldCount", PuzzleCampaign.worldCount().toLong())
+        if (meta != null) {
+            setInt("achievementsUnlocked", meta.unlockedAchievements().size.toLong())
+            val medals = PuzzleDaily.medalCounts(meta.progress)
+            setInt("medalGold", (medals[Medal.GOLD] ?: 0).toLong())
+            setInt("medalSilver", (medals[Medal.SILVER] ?: 0).toLong())
+            setInt("medalBronze", (medals[Medal.BRONZE] ?: 0).toLong())
+            setInt("totalStars", meta.progress.totalStars().toLong())
+            setInt("unlockedLevels", meta.progress.unlockedLevels.toLong())
+        }
+        if (daily != null) {
+            setInt("dailyLevelIndex", daily.levelIndex.toLong())
+            setInt("dailyModifier", daily.modifier.ordinal.toLong())
+        }
+        if (streak != null) {
+            setInt("dailyStreak", streak.currentStreak.toLong())
+            setInt("dailyBestStreak", streak.bestStreak.toLong())
+        }
+        if (language != null) {
+            setInt("language", language.toLong())
+        }
+        setInt("starsAvailable", PuzzleCampaign.totalStarsAvailable().toLong())
+        setInt("levelCount", PuzzleCampaign.levelCount().toLong())
+    }
+
+    /** Language the script is currently showing (0 EN, 1 ES). */
+    public fun language(): Long = (module.global("language") as? RotValue.IntValue)?.value ?: 0L
+
+    /** World selected on the world-map screen (1-based). */
+    public fun selectedWorld(): Long = (module.global("selectedWorld") as? RotValue.IntValue)?.value ?: 1L
+
+    /** Writes a script global (tooling/tests; gameplay stays in Rotlang). */
+    public fun setGlobal(
+        name: String,
+        value: RotValue,
+    ): Boolean = module.setGlobal(name, value)
 
     /** Advances the UI one tick with [keys] held; returns emitted events. */
     public fun tick(keys: Set<String> = emptySet()): List<GameEvent> {

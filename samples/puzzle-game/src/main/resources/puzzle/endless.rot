@@ -1,0 +1,1398 @@
+// Puzzle Platforms: Endless — a complete 2D arena-platformer in Rotlang.
+//
+// The campaign's simulation is the Kotlin tile core; this mode is the
+// other half of the flagship's promise: a whole game (player physics,
+// platforms, enemy AI, a boss every fifth room, power-ups, combo scoring,
+// achievements, menus, HUD, save data) written in Rotlang against the
+// game host API, with Kotlin only feeding input frames and reading the
+// draw list. Same split as Emberfall, 2D pipeline, one gameplay path.
+//
+// Controls: arrows / A,D move, SPACE/W/UP jump (double jump with the
+// feather), F or J shoot stars, P/ESC pause, ENTER confirm, L language,
+// M mute. Touch a star to bank it; clear the room's stars and reach the
+// door to descend. Every fifth room the Star Warden guards the door.
+//
+// Determinism: all randomness comes from named seeded streams, physics
+// is a fixed-step manual integrator in script, and the objective marker
+// (targetX/targetY globals) is what the Kotlin autopilot steers by, so a
+// headless run proves solvability the same way the campaign does.
+
+// ---------------------------------------------------------------------------
+// Tuning (`val`: hot reload retunes live, `var` state below survives).
+// ---------------------------------------------------------------------------
+
+val viewWidth = 1280.0
+val viewHeight = 720.0
+val floorY = 656.0
+val gravity = 1560.0
+val moveSpeed = 330.0
+val jumpVelocity = 640.0
+val playerHalfWidth = 17.0
+val playerHalfHeight = 24.0
+val starRadius = 30.0
+val doorRadius = 52.0
+val shootCooldownSeconds = 0.34
+val rapidCooldownSeconds = 0.15
+val comboWindowSeconds = 2.6
+val invulnerableSeconds = 0.9
+val magnetRadius = 190.0
+val bossEveryRooms = 5
+
+enum class Foe(val hp: Float, val speed: Float, val score: Int,
+               val sprite: String, val size: Float) {
+    WALKER(30.0, 95.0, 60, "walker", 34.0),
+    FLYER(22.0, 130.0, 90, "flyer", 30.0),
+    SPITTER(38.0, 62.0, 120, "spitter", 36.0),
+    BRUTE(110.0, 52.0, 260, "brute", 54.0),
+    WARDEN(520.0, 74.0, 1500, "star-warden", 84.0);
+
+    fun isBoss(): Bool = this == Foe.WARDEN
+}
+
+sealed class Power {
+    object Feather : Power
+    object Shield : Power
+    object Magnet : Power
+    object Rapid : Power
+    object Heart : Power
+    object Bomb : Power
+}
+
+data class Vec2(val x: Float, val y: Float)
+
+operator fun Vec2.plus(other: Vec2): Vec2 = Vec2(x + other.x, y + other.y)
+operator fun Vec2.minus(other: Vec2): Vec2 = Vec2(x - other.x, y - other.y)
+
+fun Vec2.magnitude(): Float = sqrt(x * x + y * y)
+
+object Palette {
+    val background: String = "#14101d"
+    val panel: String = "#cc1b1628"
+    val text: String = "#f4ead8"
+    val muted: String = "#a99bc4"
+    val accent: String = "#ffd24d"
+    val good: String = "#5aff8a"
+    val danger: String = "#ff5a5a"
+    val platform: String = "#4b3d70"
+    val platformTop: String = "#ffb347"
+    val star: String = "#ffd24d"
+    val door: String = "#9d7bff"
+    val player: String = "#6ee7ff"
+}
+
+archetype hero { hp = 100.0; speed = 330.0; sprite = "puzzle-hero"; size = 34.0 }
+archetype starBolt { speed = 620.0; damage = 16.0; sprite = "star-bolt"; size = 12.0 }
+
+// ---------------------------------------------------------------------------
+// Run state. Flags are Int 0/1 so save/rollback kinds stay stable.
+// ---------------------------------------------------------------------------
+
+var playerId = -1
+var doorId = -1
+var bossId = -1
+var room = 1
+var score = 0
+var bestScore = 0
+var bestRoom = 0
+var starsBanked = 0
+var starsInRoom = 0
+var starsNeeded = 3
+var kills = 0
+var deaths = 0
+var gamesPlayed = 0
+var victories = 0
+var health = 100.0
+var maxHealth = 100.0
+var velX = 0.0
+var velY = 0.0
+var grounded = 0
+var jumpsLeft = 1
+var facing = 1.0
+var coyoteTimer = 0.0
+var jumpBufferTimer = 0.0
+var shootCd = 0.0
+var invulnTimer = 0.0
+var hurtFlash = 0.0
+var combo = 0
+var comboTimer = 0.0
+var bestCombo = 0
+var shotsFired = 0
+var shotsHit = 0
+
+// Power-up timers (seconds remaining; feather/shield are charges).
+var featherCharges = 0
+var shieldCharges = 0
+var magnetTimer = 0.0
+var rapidTimer = 0.0
+var powerupsTaken = 0
+
+// Objective marker for the HUD and the headless autopilot.
+var targetX = 640.0
+var targetY = 360.0
+var doorOpen = 0
+var roomTimer = 0.0
+var spawnTimer = 0.0
+var bannerText = ""
+var bannerTimer = 0.0
+var toastText = ""
+var toastTimer = 0.0
+
+// Achievements (meta: survive runs, persist in the save).
+var achFirstRoom = 0
+var achRoomTen = 0
+var achStarFifty = 0
+var achComboTen = 0
+var achBossDown = 0
+var achScoreTenK = 0
+var achPowerTen = 0
+var achNoDeathRoom = 0
+var achievementsUnlocked = 0
+var deathsThisRoom = 0
+
+// Settings / accessibility / localization.
+var language = 0
+var reducedFlash = 0
+var masterVolumeSetting = 0.8
+var migratedFromVersion = 0
+
+fun tr(english: String, spanish: String): String =
+    if (language == 1) { spanish } else { english }
+
+fun Int.pos(): Vec2 = Vec2(entityX(this), entityY(this))
+
+fun Int.isAlive(): Bool = entityAlive(this) && entityHealth(this) > 0.0
+
+fun Int.dataFloat(key: String, fallback: Float): Float =
+    float(entityData(this, key) ?: fallback)
+
+fun Int.dataInt(key: String, fallback: Int): Int =
+    int(entityData(this, key) ?: fallback)
+
+fun Int.dataText(key: String): String {
+    val value = entityData(this, key)
+    if (value == null) { return "" }
+    return toString(value)
+}
+
+fun banner(text: String) {
+    bannerText = text
+    bannerTimer = 2.8
+    emitEvent("banner", text)
+}
+
+fun toast(text: String) {
+    toastText = text
+    toastTimer = 2.6
+}
+
+fun playArpeggio(lift: Float) {
+    playSound("arp-1", 0.5, lift)
+    playSound("arp-2", 0.5, lift * 1.26)
+    playSound("arp-3", 0.55, lift * 1.5)
+}
+
+fun burst(at: Vec2, count: Int, sprite: String, speed: Float) {
+    for (i in 0 until count) {
+        if (entityCount("particle") > 180) { return }
+        val id = spawnEntity("particle", at.x, at.y, 7.0, 7.0)
+        setSprite(id, sprite)
+        val angle = rngRange(0.0, 6.283, "fx")
+        val velocity = rngRange(speed * 0.3, speed, "fx")
+        setVelocity(id, cos(angle) * velocity, sin(angle) * velocity)
+        setEntityData(id, "life", rngRange(0.3, 0.8, "fx"))
+    }
+}
+
+fun floatText(at: Vec2, text: String, color: String) {
+    val id = spawnEntity("floattext", at.x, at.y - 30.0, 8.0, 8.0)
+    setEntityData(id, "text", text)
+    setEntityData(id, "color", color)
+    setEntityData(id, "life", 0.95)
+    setVelocity(id, rngRange(-12.0, 12.0, "fx"), -54.0)
+}
+
+// ---------------------------------------------------------------------------
+// Rooms: six platforms whose layout rotates through four hand-tuned
+// patterns, so every room is jumpable by construction (vertical gaps
+// stay under the stock jump) while stars/enemies seed from the room.
+// ---------------------------------------------------------------------------
+
+fun platformCount(): Int = 6
+
+fun platformX(index: Int): Float {
+    val pattern = room % 4
+    return when {
+        pattern == 0 -> when (index) {
+            0 -> 180.0
+            1 -> 430.0
+            2 -> 680.0
+            3 -> 930.0
+            4 -> 1120.0
+            else -> 640.0
+        }
+        pattern == 1 -> when (index) {
+            0 -> 240.0
+            1 -> 560.0
+            2 -> 880.0
+            3 -> 400.0
+            4 -> 760.0
+            else -> 1080.0
+        }
+        pattern == 2 -> when (index) {
+            0 -> 160.0
+            1 -> 380.0
+            2 -> 640.0
+            3 -> 900.0
+            4 -> 1120.0
+            else -> 640.0
+        }
+        else -> when (index) {
+            0 -> 300.0
+            1 -> 640.0
+            2 -> 980.0
+            3 -> 200.0
+            4 -> 520.0
+            else -> 860.0
+        }
+    }
+}
+
+fun platformY(index: Int): Float {
+    val pattern = room % 4
+    return when {
+        pattern == 0 -> when (index) {
+            0 -> 540.0
+            1 -> 450.0
+            2 -> 540.0
+            3 -> 450.0
+            4 -> 340.0
+            else -> 300.0
+        }
+        pattern == 1 -> when (index) {
+            0 -> 520.0
+            1 -> 430.0
+            2 -> 520.0
+            3 -> 320.0
+            4 -> 320.0
+            else -> 230.0
+        }
+        pattern == 2 -> when (index) {
+            0 -> 560.0
+            1 -> 470.0
+            2 -> 380.0
+            3 -> 470.0
+            4 -> 560.0
+            else -> 240.0
+        }
+        else -> when (index) {
+            0 -> 540.0
+            1 -> 460.0
+            2 -> 540.0
+            3 -> 350.0
+            4 -> 270.0
+            else -> 350.0
+        }
+    }
+}
+
+fun platformWidth(index: Int): Float = if (index == 5) { 170.0 } else { 190.0 }
+
+fun roomThemeName(): String = when (room % 5) {
+    0 -> tr("Star Warden's Vault", "Boveda del Guardian")
+    1 -> tr("Meadow Drop", "Caida del prado")
+    2 -> tr("Cavern Shelf", "Repisa de caverna")
+    3 -> tr("Ember Ledge", "Cornisa de brasas")
+    else -> tr("Frost Perch", "Percha de escarcha")
+}
+
+fun isBossRoom(): Bool = room % bossEveryRooms == 0
+
+fun buildRoom() {
+    clearEntities("")
+    bossId = -1
+    doorOpen = 0
+    starsInRoom = 0
+    deathsThisRoom = 0
+    roomTimer = 0.0
+    spawnTimer = 1.2
+    starsNeeded = if (isBossRoom()) { 2 } else { 3 + int(room / 4) }
+    if (starsNeeded > 6) { starsNeeded = 6 }
+    // Player drops in on the left; the door waits high on the right.
+    playerId = spawnEntity("hero", 110.0, floorY - playerHalfHeight, 34.0, 48.0)
+    setSprite(playerId, "puzzle-hero")
+    setTag(playerId, "hero")
+    setMaxHealth(playerId, maxHealth, false)
+    setHealth(playerId, health)
+    velX = 0.0
+    velY = 0.0
+    doorId = spawnEntity("door", 1180.0, 250.0, 56.0, 84.0)
+    setSprite(doorId, "star-door-locked")
+    setTag(doorId, "door")
+    // Stars sit above platforms; the count always exceeds the quota so
+    // the player chooses a route instead of hunting the last one.
+    val starCount = starsNeeded + 2
+    for (i in 0 until starCount) {
+        val platform = i % platformCount()
+        val offset = rngRange(-55.0, 55.0, "room")
+        spawnStar(platformX(platform) + offset, platformY(platform) - 52.0)
+    }
+    // Opening population scales with depth; the director trickles more.
+    val opening = 2 + int(room / 2)
+    for (i in 0 until opening) {
+        spawnFoe(kindForRoom(), spawnPoint())
+    }
+    if (isBossRoom()) {
+        bossId = spawnFoe(Foe.WARDEN, Vec2(980.0, 300.0))
+        banner(tr("The Star Warden guards the door!", "El Guardian custodia la puerta!"))
+        playMusic("boss-theme", 0.7)
+        playSound("boss-roar", 0.9, 0.75)
+    } else {
+        banner(tr("Room ", "Sala ") + toString(room) + " — " + roomThemeName())
+        playMusic("endless-theme", 0.5)
+    }
+    emitEvent("room", room)
+}
+
+fun spawnPoint(): Vec2 {
+    val platform = rngInt(platformCount(), "room")
+    return Vec2(platformX(platform) + rngRange(-60.0, 60.0, "room"),
+        platformY(platform) - 40.0)
+}
+
+fun spawnStar(x: Float, y: Float) {
+    val id = spawnEntity("star", x, y, 26.0, 26.0)
+    setSprite(id, "star")
+    setEntityData(id, "bob", rngRange(0.0, 6.28, "room"))
+    setEntityData(id, "vx", 0.0)
+    setEntityData(id, "vy", 0.0)
+}
+
+fun kindForRoom(): Foe {
+    val roll = rngFloat("spawn")
+    return when {
+        room >= 6 && roll < 0.12 -> Foe.BRUTE
+        room >= 3 && roll < 0.30 -> Foe.SPITTER
+        room >= 2 && roll < 0.55 -> Foe.FLYER
+        else -> Foe.WALKER
+    }
+}
+
+fun spawnFoe(foe: Foe, at: Vec2): Int {
+    val scale = 1.0 + (room - 1) * 0.09
+    val id = spawnEntity("enemy", at.x, at.y, foe.size, foe.size)
+    setMaxHealth(id, foe.hp * scale, true)
+    setSprite(id, foe.sprite)
+    setTag(id, if (foe.isBoss()) { "boss" } else { "foe" })
+    setEntityData(id, "kind", foe.name)
+    setEntityData(id, "speed", foe.speed * (1.0 + (room - 1) * 0.03))
+    setEntityData(id, "score", foe.score)
+    setEntityData(id, "vx", 0.0)
+    setEntityData(id, "vy", 0.0)
+    setEntityData(id, "dir", if (rngChance(0.5, "ai")) { 1.0 } else { -1.0 })
+    setEntityData(id, "shootCd", rngRange(1.2, 2.6, "ai"))
+    setEntityData(id, "phase", rngRange(0.0, 6.28, "ai"))
+    setEntityData(id, "bossPhase", 1)
+    if (foe.isBoss()) { bossId = id }
+    return id
+}
+
+// Name-based spawn for tooling/tests and the room director.
+fun spawnFoeByName(kind: String, x: Float, y: Float): Int {
+    val foe = when (kind) {
+        "FLYER" -> Foe.FLYER
+        "SPITTER" -> Foe.SPITTER
+        "BRUTE" -> Foe.BRUTE
+        "WARDEN" -> Foe.WARDEN
+        else -> Foe.WALKER
+    }
+    return spawnFoe(foe, Vec2(x, y))
+}
+
+// ---------------------------------------------------------------------------
+// Player: manual fixed-step platforming with coyote time + jump buffer,
+// the same feel rules as the campaign core, expressed in Rotlang.
+// ---------------------------------------------------------------------------
+
+fun updatePlayer(dt: Float) {
+    if (!entityAlive(playerId)) { return }
+    shootCd = max(0.0, shootCd - dt)
+    invulnTimer = max(0.0, invulnTimer - dt)
+    hurtFlash = max(0.0, hurtFlash - dt)
+    magnetTimer = max(0.0, magnetTimer - dt)
+    rapidTimer = max(0.0, rapidTimer - dt)
+    comboTimer -= dt
+    if (comboTimer <= 0.0) { combo = 0 }
+    coyoteTimer = max(0.0, coyoteTimer - dt)
+    jumpBufferTimer = max(0.0, jumpBufferTimer - dt)
+
+    var move = 0.0
+    if (keyDown("left") || keyDown("a")) { move -= 1.0 }
+    if (keyDown("right") || keyDown("d")) { move += 1.0 }
+    if (move != 0.0) { facing = move }
+    val targetVelX = move * moveSpeed
+    val accel = if (grounded == 1) { 2600.0 } else { 1700.0 }
+    if (velX < targetVelX) {
+        velX = min(targetVelX, velX + accel * dt)
+    } else if (velX > targetVelX) {
+        velX = max(targetVelX, velX - accel * dt)
+    }
+
+    if (keyPressed("space") || keyPressed("w") || keyPressed("up")) {
+        jumpBufferTimer = 0.12
+    }
+    if (jumpBufferTimer > 0.0) {
+        if (grounded == 1 || coyoteTimer > 0.0) {
+            velY = -jumpVelocity
+            grounded = 0
+            coyoteTimer = 0.0
+            jumpBufferTimer = 0.0
+            jumpsLeft = if (featherCharges > 0) { 1 } else { 0 }
+            playSound("jump", 0.6, 1.05)
+            burst(playerId.pos() + Vec2(0.0, playerHalfHeight), 6, "dust", 80.0)
+        } else if (jumpsLeft > 0 && featherCharges > 0) {
+            // Feather double jump: a charge per jump, refilled by pickups.
+            jumpsLeft = 0
+            featherCharges -= 1
+            velY = -jumpVelocity * 0.88
+            jumpBufferTimer = 0.0
+            playSound("double-jump", 0.7, 1.25)
+            burst(playerId.pos(), 12, "feather-particle", 120.0)
+            emitEvent("double-jump", featherCharges)
+        }
+    }
+    // Variable jump height: releasing early cuts the rise.
+    if (!(keyDown("space") || keyDown("w") || keyDown("up")) && velY < -240.0) {
+        velY = -240.0
+    }
+
+    velY = min(980.0, velY + gravity * dt)
+    var x = entityX(playerId) + velX * dt
+    var y = entityY(playerId) + velY * dt
+    x = clamp(x, 30.0, viewWidth - 30.0)
+    val wasGrounded = grounded
+    grounded = 0
+    // Land on the floor or on a platform top while falling.
+    if (y + playerHalfHeight >= floorY) {
+        y = floorY - playerHalfHeight
+        velY = 0.0
+        grounded = 1
+    }
+    for (index in 0 until platformCount()) {
+        val px = platformX(index)
+        val py = platformY(index)
+        val half = platformWidth(index) / 2.0
+        val feetBefore = entityY(playerId) + playerHalfHeight
+        if (velY >= 0.0 && x > px - half && x < px + half &&
+            feetBefore <= py + 6.0 && y + playerHalfHeight >= py) {
+            y = py - playerHalfHeight
+            velY = 0.0
+            grounded = 1
+        }
+    }
+    if (grounded == 1) {
+        coyoteTimer = 0.1
+        jumpsLeft = if (featherCharges > 0) { 1 } else { 0 }
+        if (wasGrounded == 0) {
+            burst(Vec2(x, y + playerHalfHeight), 5, "dust", 70.0)
+        }
+    }
+    setPosition(playerId, x, y)
+    setVelocity(playerId, velX, velY)
+
+    if ((keyDown("f") || keyDown("j")) && shootCd <= 0.0) {
+        shootCd = if (rapidTimer > 0.0) { rapidCooldownSeconds } else { shootCooldownSeconds }
+        shootStar()
+    }
+}
+
+fun shootStar() {
+    val tuning = archetype("starBolt")
+    val origin = playerId.pos() + Vec2(facing * 26.0, -6.0)
+    val id = spawnEntity("bolt", origin.x, origin.y, tuning.size, tuning.size)
+    setSprite(id, tuning.sprite)
+    setEntityData(id, "vx", facing * tuning.speed)
+    setEntityData(id, "vy", -40.0)
+    setEntityData(id, "damage", tuning.damage)
+    setEntityData(id, "life", 1.1)
+    shotsFired += 1
+    playSound("star-shoot", 0.55, rngRange(0.95, 1.12, "audio"))
+}
+
+fun hurtPlayer(amount: Float) {
+    if (invulnTimer > 0.0) { return }
+    if (shieldCharges > 0) {
+        shieldCharges -= 1
+        invulnTimer = invulnerableSeconds
+        floatText(playerId.pos(), tr("SHIELDED", "ESCUDO"), Palette.good)
+        playSound("shield-block", 0.8, 1.2)
+        burst(playerId.pos(), 14, "frost-particle", 140.0)
+        emitEvent("shield-block", shieldCharges)
+        return
+    }
+    health -= amount
+    setHealth(playerId, max(0.0, health))
+    invulnTimer = invulnerableSeconds
+    hurtFlash = 0.32
+    combo = 0
+    shakeScreen()
+    playSound("hero-hurt", 0.85, 0.95)
+    floatText(playerId.pos(), "-" + toString(int(amount)), Palette.danger)
+    emitEvent("hero-hurt", int(health))
+    if (health <= 0.0) {
+        die()
+    }
+}
+
+fun shakeScreen() {
+    if (reducedFlash == 0) { screenShake(5.0) }
+}
+
+fun die() {
+    deaths += 1
+    deathsThisRoom += 1
+    burst(playerId.pos(), 30, "ash-particle", 220.0)
+    playSound("hero-down", 0.95, 0.7)
+    emitEvent("death", deaths)
+    if (room > bestRoom) { bestRoom = room }
+    if (score > bestScore) { bestScore = score }
+    saveGame()
+    sceneGo("gameover")
+    sceneEnter("gameover")
+}
+
+// ---------------------------------------------------------------------------
+// Enemies: walkers patrol platforms, flyers sine-chase, spitters keep
+// range and lob shots, brutes lumber, the Warden phases and summons.
+// Movement is script-integrated (setPosition), same as the player.
+// ---------------------------------------------------------------------------
+
+fun moveEntity(id: Int, dt: Float) {
+    val x = clamp(entityX(id) + id.dataFloat("vx", 0.0) * dt, 26.0, viewWidth - 26.0)
+    val y = clamp(entityY(id) + id.dataFloat("vy", 0.0) * dt, 40.0, floorY - 18.0)
+    setPosition(id, x, y)
+}
+
+fun updateFoes(dt: Float) {
+    for (id in queryEntities("enemy")) {
+        if (!entityAlive(id)) { continue }
+        val kind = id.dataText("kind")
+        val speed = id.dataFloat("speed", 80.0)
+        val toPlayer = playerId.pos() - id.pos()
+        val distance = toPlayer.magnitude()
+        var vx = 0.0
+        var vy = 0.0
+        when (kind) {
+            "FLYER" -> {
+                val phase = id.dataFloat("phase", 0.0) + dt * 3.4
+                setEntityData(id, "phase", phase)
+                val dirX = if (toPlayer.x > 0.0) { 1.0 } else { -1.0 }
+                vx = dirX * speed
+                vy = sin(phase) * 95.0 + clamp(toPlayer.y, -70.0, 70.0) * 0.7
+            }
+            "SPITTER" -> {
+                val dirX = if (toPlayer.x > 0.0) { 1.0 } else { -1.0 }
+                if (distance < 300.0) {
+                    vx = -dirX * speed
+                } else if (distance > 460.0) {
+                    vx = dirX * speed
+                }
+                vy = gravity * 0.12
+                val shootCd = max(0.0, id.dataFloat("shootCd", 0.0) - dt)
+                setEntityData(id, "shootCd", shootCd)
+                if (shootCd <= 0.0 && distance < 560.0) {
+                    setEntityData(id, "shootCd", rngRange(1.9, 2.8, "ai"))
+                    foeShoot(id)
+                }
+            }
+            "WARDEN" -> {
+                val fraction = entityHealth(id) / max(1.0, entityMaxHealth(id))
+                val phase = if (fraction > 0.66) { 1 } else if (fraction > 0.33) { 2 } else { 3 }
+                if (phase != id.dataInt("bossPhase", 1)) {
+                    setEntityData(id, "bossPhase", phase)
+                    banner(tr("The Star Warden enrages!", "El Guardian se enfurece!"))
+                    playSound("boss-enrage", 0.9, 0.7)
+                    shakeScreen()
+                    for (i in 0 until phase) {
+                        spawnFoe(Foe.FLYER, id.pos() + Vec2(rngRange(-140.0, 140.0, "boss"),
+                            rngRange(-90.0, 30.0, "boss")))
+                    }
+                    emitEvent("boss-phase", phase)
+                }
+                val dirX = if (toPlayer.x > 0.0) { 1.0 } else { -1.0 }
+                vx = dirX * speed * (1.0 + phase * 0.22)
+                vy = sin(timeSeconds() * 1.7 + id.dataFloat("phase", 0.0)) * 60.0
+                val shootCd = max(0.0, id.dataFloat("shootCd", 0.0) - dt)
+                setEntityData(id, "shootCd", shootCd)
+                if (shootCd <= 0.0) {
+                    setEntityData(id, "shootCd", 2.6 - phase * 0.45)
+                    foeShoot(id)
+                    if (phase >= 2) { foeShoot(id) }
+                }
+            }
+            else -> {
+                // Walkers and brutes patrol; they turn at platform edges
+                // and chase when the hero shares their level.
+                var dir = id.dataFloat("dir", 1.0)
+                if (distance < 340.0 && abs(toPlayer.y) < 90.0) {
+                    dir = if (toPlayer.x > 0.0) { 1.0 } else { -1.0 }
+                }
+                if (entityX(id) < 70.0) { dir = 1.0 }
+                if (entityX(id) > viewWidth - 70.0) { dir = -1.0 }
+                setEntityData(id, "dir", dir)
+                vx = dir * speed
+                vy = gravity * 0.16
+            }
+        }
+        setEntityData(id, "vx", vx)
+        setEntityData(id, "vy", vy)
+        moveEntity(id, dt)
+        // Contact damage, with the hero's i-frames as the limiter.
+        if (distance < 46.0) {
+            val damage = when (kind) {
+                "BRUTE" -> 22.0
+                "WARDEN" -> 26.0
+                "FLYER" -> 12.0
+                else -> 15.0
+            }
+            hurtPlayer(damage)
+        }
+    }
+}
+
+fun abs(value: Float): Float = if (value < 0.0) { -value } else { value }
+
+fun foeShoot(id: Int) {
+    val toPlayer = playerId.pos() - id.pos()
+    val length = max(1.0, toPlayer.magnitude())
+    val shot = spawnEntity("spit", entityX(id), entityY(id), 13.0, 13.0)
+    setSprite(shot, "ember-spit")
+    setEntityData(shot, "vx", toPlayer.x / length * 330.0)
+    setEntityData(shot, "vy", toPlayer.y / length * 330.0)
+    setEntityData(shot, "damage", 14.0)
+    setEntityData(shot, "life", 2.4)
+    playSound("spit", 0.45, 0.85)
+}
+
+fun damageFoe(id: Int, amount: Float) {
+    if (!id.isAlive()) { return }
+    val remaining = damageEntity(id, amount)
+    shotsHit += 1
+    floatText(id.pos(), toString(int(amount)), Palette.text)
+    burst(id.pos(), 5, "star-particle", 120.0)
+    playSound("hit", 0.55, rngRange(0.92, 1.1, "audio"))
+    if (remaining <= 0.0) {
+        killFoe(id)
+    }
+}
+
+fun killFoe(id: Int) {
+    val kind = id.dataText("kind")
+    val at = id.pos()
+    val baseScore = id.dataInt("score", 50)
+    despawnEntity(id)
+    kills += 1
+    combo += 1
+    comboTimer = comboWindowSeconds
+    if (combo > bestCombo) { bestCombo = combo }
+    val gained = baseScore + combo * 8
+    score += gained
+    floatText(at, "+" + toString(gained), Palette.accent)
+    burst(at, 18, "star-particle", 180.0)
+    playSound("foe-down", 0.75, rngRange(0.9, 1.12, "audio"))
+    emitEvent("kill", kills)
+    if (kind == "WARDEN") {
+        bossId = -1
+        victories += 1
+        banner(tr("The Star Warden falls!", "El Guardian ha caido!"))
+        playArpeggio(1.15)
+        shakeScreen()
+        dropPower(at + Vec2(-50.0, 0.0), Heart)
+        dropPower(at + Vec2(50.0, 0.0), Feather)
+        spawnStar(at.x, at.y - 30.0)
+        spawnStar(at.x - 70.0, at.y - 10.0)
+        spawnStar(at.x + 70.0, at.y - 10.0)
+        checkAchievements()
+    } else if (rngChance(0.16, "loot")) {
+        dropRandomPower(at)
+    } else if (rngChance(0.3, "loot")) {
+        spawnStar(at.x, at.y - 16.0)
+    }
+    checkAchievements()
+}
+
+// ---------------------------------------------------------------------------
+// Power-ups: sealed hierarchy, one apply function, drops from kills.
+// ---------------------------------------------------------------------------
+
+fun powerName(power: Power): String = when (power) {
+    is Feather -> tr("Feather (double jump)", "Pluma (doble salto)")
+    is Shield -> tr("Shield charge", "Carga de escudo")
+    is Magnet -> tr("Star magnet", "Iman de estrellas")
+    is Rapid -> tr("Rapid stars", "Estrellas rapidas")
+    is Heart -> tr("Heart (+35)", "Corazon (+35)")
+    is Bomb -> tr("Star bomb", "Bomba de estrellas")
+}
+
+fun powerKind(power: Power): String = when (power) {
+    is Feather -> "feather"
+    is Shield -> "shield"
+    is Magnet -> "magnet"
+    is Rapid -> "rapid"
+    is Heart -> "heart"
+    is Bomb -> "bomb"
+}
+
+fun powerOf(kind: String): Power = when (kind) {
+    "feather" -> Feather
+    "shield" -> Shield
+    "magnet" -> Magnet
+    "rapid" -> Rapid
+    "heart" -> Heart
+    else -> Bomb
+}
+
+fun dropPower(at: Vec2, power: Power) {
+    val id = spawnEntity("power", at.x, at.y, 28.0, 28.0)
+    setSprite(id, "power-" + powerKind(power))
+    setEntityData(id, "kind", powerKind(power))
+    setEntityData(id, "life", 14.0)
+    setEntityData(id, "bob", rngRange(0.0, 6.28, "loot"))
+}
+
+fun dropRandomPower(at: Vec2) {
+    val power = when (rngInt(6, "loot")) {
+        0 -> Feather
+        1 -> Shield
+        2 -> Magnet
+        3 -> Rapid
+        4 -> Heart
+        else -> Bomb
+    }
+    dropPower(at, power)
+}
+
+fun applyPowerByName(kind: String) {
+    applyPower(powerOf(kind))
+}
+
+fun applyPower(power: Power) {
+    powerupsTaken += 1
+    when (power) {
+        is Feather -> featherCharges += 3
+        is Shield -> shieldCharges += 2
+        is Magnet -> magnetTimer = 16.0
+        is Rapid -> rapidTimer = 14.0
+        is Heart -> {
+            health = min(maxHealth, health + 35.0)
+            setHealth(playerId, health)
+        }
+        is Bomb -> {
+            // Screen-clearing nova: modest damage to everything alive.
+            shakeScreen()
+            burst(playerId.pos(), 42, "star-particle", 300.0)
+            for (foe in queryEntities("enemy")) {
+                if (entityAlive(foe)) { damageFoe(foe, 46.0) }
+            }
+        }
+    }
+    toast(powerName(power))
+    playSound("powerup", 0.85, 1.15)
+    playArpeggio(1.05)
+    emitEvent("powerup", powerupsTaken)
+    checkAchievements()
+}
+
+// ---------------------------------------------------------------------------
+// Projectiles, pickups, objective, room director.
+// ---------------------------------------------------------------------------
+
+fun updateProjectiles(dt: Float) {
+    for (id in queryEntities("bolt")) {
+        val life = id.dataFloat("life", 0.0) - dt
+        setEntityData(id, "life", life)
+        if (life <= 0.0) {
+            despawnEntity(id)
+            continue
+        }
+        setPosition(id, entityX(id) + id.dataFloat("vx", 0.0) * dt,
+            entityY(id) + id.dataFloat("vy", 0.0) * dt)
+        for (foe in queryEntities("enemy")) {
+            if (entityAlive(id) && entityAlive(foe) &&
+                entityDistance(id, foe) < 40.0) {
+                val damage = id.dataFloat("damage", 16.0)
+                despawnEntity(id)
+                damageFoe(foe, damage)
+            }
+        }
+    }
+    for (id in queryEntities("spit")) {
+        val life = id.dataFloat("life", 0.0) - dt
+        setEntityData(id, "life", life)
+        if (life <= 0.0) {
+            despawnEntity(id)
+            continue
+        }
+        setPosition(id, entityX(id) + id.dataFloat("vx", 0.0) * dt,
+            entityY(id) + id.dataFloat("vy", 0.0) * dt)
+        if (entityAlive(id) && entityDistance(id, playerId) < 34.0) {
+            val damage = id.dataFloat("damage", 14.0)
+            despawnEntity(id)
+            hurtPlayer(damage)
+        }
+    }
+}
+
+fun updatePickups(dt: Float) {
+    for (id in queryEntities("star")) {
+        setEntityData(id, "bob", id.dataFloat("bob", 0.0) + dt * 3.4)
+        val distance = entityDistance(id, playerId)
+        if (magnetTimer > 0.0 && distance < magnetRadius && distance > 6.0) {
+            val toPlayer = playerId.pos() - id.pos()
+            val length = max(1.0, toPlayer.magnitude())
+            setPosition(id, entityX(id) + toPlayer.x / length * 300.0 * dt,
+                entityY(id) + toPlayer.y / length * 300.0 * dt)
+        }
+        if (entityAlive(id) && entityDistance(id, playerId) < starRadius + 14.0) {
+            val at = id.pos()
+            despawnEntity(id)
+            starsInRoom += 1
+            starsBanked += 1
+            combo += 1
+            comboTimer = comboWindowSeconds
+            if (combo > bestCombo) { bestCombo = combo }
+            score += 40 + combo * 5
+            floatText(at, tr("STAR ", "ESTRELLA ") + toString(starsInRoom) +
+                "/" + toString(starsNeeded), Palette.star)
+            burst(at, 12, "star-particle", 140.0)
+            playSound("star", 0.8, 1.0 + starsInRoom * 0.07)
+            emitEvent("star", starsBanked)
+            if (starsInRoom >= starsNeeded && doorOpen == 0 &&
+                (!isBossRoom() || bossId <= 0)) {
+                openDoor()
+            }
+            checkAchievements()
+        }
+    }
+    for (id in queryEntities("power")) {
+        val life = id.dataFloat("life", 0.0) - dt
+        setEntityData(id, "life", life)
+        setEntityData(id, "bob", id.dataFloat("bob", 0.0) + dt * 3.0)
+        if (life <= 0.0) {
+            despawnEntity(id)
+            continue
+        }
+        if (entityAlive(id) && entityDistance(id, playerId) < 42.0) {
+            val kind = id.dataText("kind")
+            despawnEntity(id)
+            applyPowerByName(kind)
+        }
+    }
+    for (id in queryEntities("particle")) {
+        val life = id.dataFloat("life", 0.0) - dt
+        setEntityData(id, "life", life)
+        if (life <= 0.0) {
+            despawnEntity(id)
+            continue
+        }
+        setVelocity(id, entityVx(id) * 0.9, entityVy(id) * 0.9 + 240.0 * dt)
+        setPosition(id, entityX(id) + entityVx(id) * dt,
+            entityY(id) + entityVy(id) * dt)
+    }
+    for (id in queryEntities("floattext")) {
+        val life = id.dataFloat("life", 0.0) - dt
+        setEntityData(id, "life", life)
+        if (life <= 0.0) {
+            despawnEntity(id)
+            continue
+        }
+        setPosition(id, entityX(id), entityY(id) - 54.0 * dt)
+    }
+}
+
+fun openDoor() {
+    doorOpen = 1
+    setSprite(doorId, "star-door-open")
+    banner(tr("The star door opens!", "La puerta de estrellas se abre!"))
+    playSound("door-open", 0.9, 1.0)
+    playArpeggio(1.1)
+    burst(doorId.pos(), 26, "star-particle", 190.0)
+    emitEvent("door-open", room)
+}
+
+fun updateObjective() {
+    if (doorOpen == 1) {
+        targetX = entityX(doorId)
+        targetY = entityY(doorId)
+        return
+    }
+    if (isBossRoom() && bossId > 0 && entityAlive(bossId) &&
+        starsInRoom >= starsNeeded) {
+        targetX = entityX(bossId)
+        targetY = entityY(bossId)
+        return
+    }
+    var nearest = -1
+    var nearestDistance = 99999.0
+    for (id in queryEntities("star")) {
+        val distance = entityDistance(id, playerId)
+        if (distance < nearestDistance) {
+            nearestDistance = distance
+            nearest = id
+        }
+    }
+    if (nearest > 0) {
+        targetX = entityX(nearest)
+        targetY = entityY(nearest)
+    } else {
+        targetX = entityX(doorId)
+        targetY = entityY(doorId)
+        if (doorOpen == 0 && (!isBossRoom() || bossId <= 0)) {
+            // Stars ran dry (magnet/bomb chaos): the door forgives.
+            openDoor()
+        }
+    }
+}
+
+fun updateRoomDirector(dt: Float) {
+    roomTimer += dt
+    bannerTimer = max(0.0, bannerTimer - dt)
+    toastTimer = max(0.0, toastTimer - dt)
+    spawnTimer -= dt
+    val cap = 4 + int(room / 2)
+    if (spawnTimer <= 0.0 && entityCount("enemy") < cap && doorOpen == 0) {
+        spawnTimer = max(2.2, 5.5 - room * 0.22)
+        spawnFoe(kindForRoom(), spawnPoint())
+        emitEvent("director-spawn", entityCount("enemy"))
+    }
+    if (doorOpen == 1 && entityDistance(playerId, doorId) < doorRadius) {
+        nextRoom()
+    }
+}
+
+fun nextRoom() {
+    if (deathsThisRoom == 0) {
+        score += 250
+        toast(tr("Flawless room +250", "Sala perfecta +250"))
+        if (achNoDeathRoom == 0) {
+            achNoDeathRoom = unlockAchievement(achNoDeathRoom,
+                tr("Flawless", "Perfecta"))
+        }
+    }
+    score += max(0, 600 - int(roomTimer) * 4)
+    room += 1
+    if (room > bestRoom) { bestRoom = room }
+    health = min(maxHealth, health + 18.0)
+    playSound("room-clear", 0.9, 1.1)
+    playArpeggio(1.2)
+    emitEvent("room-clear", room)
+    checkAchievements()
+    buildRoom()
+    saveGame()
+}
+
+// --- Achievements -----------------------------------------------------------
+
+fun unlockAchievement(flag: Int, name: String): Int {
+    if (flag == 1) { return 1 }
+    achievementsUnlocked += 1
+    toast(tr("Achievement: ", "Logro: ") + name)
+    playSound("achievement", 0.9, 1.2)
+    emitEvent("achievement", achievementsUnlocked)
+    return 1
+}
+
+fun checkAchievements() {
+    if (room >= 2) {
+        achFirstRoom = unlockAchievement(achFirstRoom, tr("First Descent", "Primer descenso"))
+    }
+    if (room >= 10) {
+        achRoomTen = unlockAchievement(achRoomTen, tr("Deep Diver", "Buceador profundo"))
+    }
+    if (starsBanked >= 50) {
+        achStarFifty = unlockAchievement(achStarFifty, tr("Star Hoard", "Tesoro de estrellas"))
+    }
+    if (bestCombo >= 10) {
+        achComboTen = unlockAchievement(achComboTen, tr("Combo Star", "Estrella del combo"))
+    }
+    if (victories >= 1) {
+        achBossDown = unlockAchievement(achBossDown, tr("Warden Down", "Guardian caido"))
+    }
+    if (score >= 10000) {
+        achScoreTenK = unlockAchievement(achScoreTenK, tr("Ten Thousand", "Diez mil"))
+    }
+    if (powerupsTaken >= 10) {
+        achPowerTen = unlockAchievement(achPowerTen, tr("Power Collector", "Coleccionista"))
+    }
+}
+
+// --- Save / load (v2; v1 saves migrate with defaults) ------------------------
+
+fun saveGame(): String {
+    saveSetVersion(2)
+    saveSet("bestScore", bestScore)
+    saveSet("bestRoom", bestRoom)
+    saveSet("starsBanked", starsBanked)
+    saveSet("kills", kills)
+    saveSet("gamesPlayed", gamesPlayed)
+    saveSet("victories", victories)
+    saveSet("achievementsUnlocked", achievementsUnlocked)
+    saveSet("achFirstRoom", achFirstRoom)
+    saveSet("achRoomTen", achRoomTen)
+    saveSet("achStarFifty", achStarFifty)
+    saveSet("achComboTen", achComboTen)
+    saveSet("achBossDown", achBossDown)
+    saveSet("achScoreTenK", achScoreTenK)
+    saveSet("achPowerTen", achPowerTen)
+    saveSet("achNoDeathRoom", achNoDeathRoom)
+    saveSet("language", language)
+    saveSet("reducedFlash", reducedFlash)
+    saveSet("masterVolume", masterVolumeSetting)
+    persistSet("bestScore", bestScore)
+    persistSet("bestRoom", bestRoom)
+    return saveExport()
+}
+
+fun loadGame(text: String): Bool {
+    if (!saveImport(text)) { return false }
+    migratedFromVersion = if (saveHas("achievementsUnlocked")) { 2 } else { 1 }
+    if (migratedFromVersion < 2) {
+        emitEvent("save-migrated", migratedFromVersion)
+    }
+    bestScore = int(saveGet("bestScore", 0))
+    bestRoom = int(saveGet("bestRoom", 0))
+    starsBanked = int(saveGet("starsBanked", 0))
+    kills = int(saveGet("kills", 0))
+    gamesPlayed = int(saveGet("gamesPlayed", 0))
+    victories = int(saveGet("victories", 0))
+    achievementsUnlocked = int(saveGet("achievementsUnlocked", 0))
+    achFirstRoom = int(saveGet("achFirstRoom", 0))
+    achRoomTen = int(saveGet("achRoomTen", 0))
+    achStarFifty = int(saveGet("achStarFifty", 0))
+    achComboTen = int(saveGet("achComboTen", 0))
+    achBossDown = int(saveGet("achBossDown", 0))
+    achScoreTenK = int(saveGet("achScoreTenK", 0))
+    achPowerTen = int(saveGet("achPowerTen", 0))
+    achNoDeathRoom = int(saveGet("achNoDeathRoom", 0))
+    language = int(saveGet("language", 0))
+    reducedFlash = int(saveGet("reducedFlash", 0))
+    masterVolumeSetting = float(saveGet("masterVolume", 0.8))
+    setMasterVolume(masterVolumeSetting)
+    emitEvent("loaded", bestRoom)
+    return true
+}
+
+fun startGame() {
+    room = 1
+    score = 0
+    starsBanked = 0
+    kills = 0
+    combo = 0
+    bestCombo = 0
+    health = maxHealth
+    featherCharges = 0
+    shieldCharges = 0
+    magnetTimer = 0.0
+    rapidTimer = 0.0
+    gamesPlayed += 1
+    buildRoom()
+    sceneGo("game")
+    sceneEnter("game")
+    emitEvent("game-start", gamesPlayed)
+}
+
+// ---------------------------------------------------------------------------
+// Drawing: procedural parallax + platforms + entities + HUD, all data.
+// ---------------------------------------------------------------------------
+
+fun drawBackground() {
+    drawRect(0.0, 0.0, viewWidth, viewHeight, Palette.background, 0)
+    // Deterministic starfield; depth from the room number so descending
+    // literally changes the sky.
+    for (i in 0 until 70) {
+        val x = (i * 173 + room * 37) % 1280
+        val y = (i * 97 + room * 53) % 620
+        val twinkle = 0.6 + 0.4 * sin(timeSeconds() * 2.0 + i * 1.7)
+        drawCircle(x * 1.0, y * 1.0, 2.2 * twinkle, "#88ffd24d", 1)
+    }
+    for (i in 0 until 5) {
+        val x = (i * 311 + room * 91) % 1280
+        drawCircle(x * 1.0, 120.0 + i * 46.0, 54.0, "#1a9d7bff", 1)
+    }
+    drawRect(0.0, floorY, viewWidth, viewHeight - floorY, "#241c38", 2)
+    drawRect(0.0, floorY, viewWidth, 5.0, Palette.platformTop, 3)
+    for (index in 0 until platformCount()) {
+        val x = platformX(index) - platformWidth(index) / 2.0
+        drawRect(x, platformY(index), platformWidth(index), 18.0,
+            Palette.platform, 3)
+        drawRect(x, platformY(index), platformWidth(index), 5.0,
+            Palette.platformTop, 4)
+    }
+}
+
+fun drawEntitiesLayer() {
+    for (id in queryEntities("star")) {
+        val bob = sin(id.dataFloat("bob", 0.0)) * 6.0
+        drawCircle(entityX(id), entityY(id) + bob, 13.0, Palette.star, 8)
+        drawCircle(entityX(id), entityY(id) + bob, 6.0, "#fff3c4", 9)
+    }
+    for (id in queryEntities("power")) {
+        val bob = sin(id.dataFloat("bob", 0.0)) * 5.0
+        drawCircle(entityX(id), entityY(id) + bob, 17.0, "#334da3ff", 8)
+        drawText(entityX(id) - 7.0, entityY(id) + bob + 6.0, "?", 20.0,
+            Palette.text, 9)
+    }
+    drawEntities(10)
+    for (id in queryEntities("enemy")) {
+        val fraction = entityHealth(id) / max(1.0, entityMaxHealth(id))
+        if (fraction < 1.0) {
+            drawBar(entityX(id) - 24.0, entityY(id) - 34.0, 48.0, 6.0,
+                fraction, Palette.danger, "#2a2340", 12)
+        }
+        if (hasTag(id, "boss")) {
+            drawCircle(entityX(id), entityY(id), 62.0, "#33ff5a33", 7)
+        }
+    }
+    if (shieldCharges > 0) {
+        drawCircle(entityX(playerId), entityY(playerId), 38.0, "#335aff8a", 11)
+    }
+    if (magnetTimer > 0.0) {
+        drawCircle(entityX(playerId), entityY(playerId), magnetRadius,
+            "#114da3ff", 6)
+    }
+    // Objective marker: the same target the autopilot steers by.
+    val bob = sin(timeSeconds() * 4.2) * 7.0
+    drawCircle(targetX, targetY - 46.0 + bob, 9.0, Palette.accent, 15)
+    drawText(targetX - 6.0, targetY - 38.0 + bob, "!", 20.0,
+        Palette.background, 16)
+    for (id in queryEntities("floattext")) {
+        drawText(entityX(id) - 16.0, entityY(id), id.dataText("text"), 17.0,
+            id.dataText("color"), 20)
+    }
+    if (hurtFlash > 0.0 && reducedFlash == 0) {
+        drawRect(0.0, 0.0, viewWidth, viewHeight, "#2aff2222", 18)
+    }
+}
+
+fun drawHud() {
+    drawRect(16.0, 16.0, 380.0, 118.0, Palette.panel, 20)
+    drawRect(16.0, 16.0, 380.0, 4.0, Palette.accent, 21)
+    drawText(32.0, 48.0, tr("ROOM ", "SALA ") + toString(room) + " — " +
+        roomThemeName(), 19.0, Palette.accent, 21)
+    drawBar(32.0, 60.0, 348.0, 14.0, health / maxHealth,
+        if (health < 30.0) { Palette.danger } else { Palette.good },
+        "#2a2340", 21)
+    drawText(32.0, 100.0, tr("Stars ", "Estrellas ") + toString(starsInRoom) +
+        "/" + toString(starsNeeded) + "   " + tr("Score ", "Puntos ") +
+        toString(score), 18.0, Palette.text, 21)
+    if (combo >= 2) {
+        drawText(32.0, 126.0, "COMBO x" + toString(combo), 17.0,
+            Palette.accent, 21)
+    }
+    var buffs = ""
+    if (featherCharges > 0) {
+        buffs = buffs + tr("Feather x", "Pluma x") + toString(featherCharges) + "  "
+    }
+    if (shieldCharges > 0) {
+        buffs = buffs + tr("Shield x", "Escudo x") + toString(shieldCharges) + "  "
+    }
+    if (magnetTimer > 0.0) {
+        buffs = buffs + tr("Magnet ", "Iman ") + toString(int(magnetTimer)) + "  "
+    }
+    if (rapidTimer > 0.0) {
+        buffs = buffs + tr("Rapid ", "Rapido ") + toString(int(rapidTimer))
+    }
+    if (buffs != "") {
+        drawText(880.0, 44.0, buffs, 17.0, Palette.good, 21)
+    }
+    if (bossId > 0 && entityAlive(bossId)) {
+        drawText(500.0, 44.0, tr("STAR WARDEN", "GUARDIAN DE ESTRELLAS"),
+            21.0, Palette.danger, 21)
+        drawBar(390.0, 54.0, 500.0, 15.0,
+            entityHealth(bossId) / max(1.0, entityMaxHealth(bossId)),
+            Palette.danger, "#2a2340", 21)
+    }
+    if (bannerTimer > 0.0) {
+        drawRect(340.0, 150.0, 600.0, 52.0, Palette.panel, 30)
+        drawText(380.0, 185.0, bannerText, 24.0, Palette.accent, 31)
+    }
+    if (toastTimer > 0.0) {
+        drawRect(440.0, 640.0, 400.0, 44.0, Palette.panel, 30)
+        drawText(470.0, 668.0, toastText, 18.0, Palette.good, 31)
+    }
+    drawText(16.0, 706.0, tr("Arrows move · SPACE jump · F stars · P pause",
+        "Flechas mover · ESPACIO saltar · F estrellas · P pausa"),
+        15.0, Palette.muted, 21)
+}
+
+// ---------------------------------------------------------------------------
+// Scenes.
+// ---------------------------------------------------------------------------
+
+scene menu {
+    enter {
+        clearEntities("")
+        bestScore = int(persistGet("bestScore", bestScore))
+        bestRoom = int(persistGet("bestRoom", bestRoom))
+        playMusic("menu-theme", 0.5)
+        cameraSet(viewWidth / 2.0, viewHeight / 2.0, 1.0)
+    }
+    tick {
+        if (keyPressed("enter") || keyPressed("space")) { startGame() }
+        if (keyPressed("l")) {
+            language = if (language == 1) { 0 } else { 1 }
+            emitEvent("language", language)
+        }
+        if (keyPressed("m")) {
+            masterVolumeSetting = if (masterVolumeSetting > 0.0) { 0.0 } else { 0.8 }
+            setMasterVolume(masterVolumeSetting)
+        }
+        if (keyPressed("f")) {
+            reducedFlash = if (reducedFlash == 1) { 0 } else { 1 }
+            emitEvent("reduced-flash", reducedFlash)
+        }
+    }
+    draw {
+        drawBackground()
+        drawText(340.0, 190.0, "PUZZLE ENDLESS", 72.0, Palette.accent, 10)
+        drawText(400.0, 240.0,
+            tr("Descend room by room. Bank stars. Mind the Warden.",
+                "Desciende sala a sala. Junta estrellas. Cuidado con el Guardian."),
+            22.0, Palette.muted, 10)
+        drawText(470.0, 340.0, tr("ENTER — descend", "ENTER — descender"),
+            27.0, Palette.text, 10)
+        drawText(400.0, 400.0,
+            tr("Arrows/A,D move · SPACE jump · F shoot stars",
+                "Flechas/A,D mover · ESPACIO saltar · F disparar"),
+            20.0, Palette.text, 10)
+        drawText(400.0, 440.0,
+            tr("L language · F reduced flash · M mute",
+                "L idioma · F destellos · M silencio"),
+            19.0, Palette.muted, 10)
+        if (bestRoom > 0) {
+            drawText(430.0, 530.0, tr("Best room ", "Mejor sala ") +
+                toString(bestRoom) + "   " + tr("Best score ", "Mejor puntaje ") +
+                toString(bestScore), 21.0, Palette.accent, 10)
+        }
+        drawText(430.0, 580.0, toString(achievementsUnlocked) + "/8 " +
+            tr("achievements", "logros"), 19.0, Palette.muted, 10)
+    }
+}
+
+scene game {
+    enter {
+        setGravity(0.0, 0.0)
+        setWorldBounds(0.0, 0.0, viewWidth, viewHeight)
+        timerSet("autosave", 30.0, true)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p")) {
+            scenePush("pause")
+            sceneEnter("pause")
+            return
+        }
+        updatePlayer(dt)
+        updateFoes(dt)
+        updateProjectiles(dt)
+        updatePickups(dt)
+        updateObjective()
+        updateRoomDirector(dt)
+        if (timerFired("autosave")) {
+            saveGame()
+            emitEvent("autosave", tickCount())
+        }
+        cameraFollow(entityX(playerId), entityY(playerId), 0.05)
+    }
+    draw {
+        drawBackground()
+        drawEntitiesLayer()
+        drawHud()
+    }
+}
+
+scene pause {
+    enter {
+        playSound("pause", 0.6, 1.0)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p") || keyPressed("enter")) {
+            scenePop()
+            playSound("resume", 0.6, 1.1)
+        }
+        if (keyPressed("q")) {
+            saveGame()
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+        if (keyPressed("l")) {
+            language = if (language == 1) { 0 } else { 1 }
+        }
+    }
+    draw {
+        drawBackground()
+        drawEntitiesLayer()
+        drawHud()
+        drawRect(0.0, 0.0, viewWidth, viewHeight, "#aa000000", 40)
+        drawRect(390.0, 220.0, 500.0, 280.0, Palette.panel, 41)
+        drawText(560.0, 300.0, tr("PAUSED", "PAUSA"), 44.0, Palette.text, 42)
+        drawText(470.0, 370.0, tr("ESC/P — resume", "ESC/P — seguir"),
+            22.0, Palette.accent, 42)
+        drawText(470.0, 412.0, tr("L — language    Q — save & menu",
+            "L — idioma    Q — guardar y menu"), 20.0, Palette.text, 42)
+        drawText(470.0, 462.0, tr("Room ", "Sala ") + toString(room) +
+            "   " + tr("Score ", "Puntos ") + toString(score),
+            20.0, Palette.muted, 42)
+    }
+}
+
+scene gameover {
+    enter {
+        playMusic("defeat-theme", 0.55)
+    }
+    tick {
+        if (keyPressed("enter") || keyPressed("space")) { startGame() }
+        if (keyPressed("escape")) {
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawBackground()
+        drawRect(290.0, 170.0, 700.0, 400.0, Palette.panel, 40)
+        drawText(430.0, 270.0, tr("THE STARS DIM", "LAS ESTRELLAS SE APAGAN"),
+            46.0, Palette.danger, 41)
+        drawText(430.0, 340.0, tr("Reached room ", "Llegaste a la sala ") +
+            toString(room) + "   " + tr("Score ", "Puntos ") + toString(score),
+            24.0, Palette.text, 41)
+        drawText(430.0, 388.0, tr("Stars ", "Estrellas ") +
+            toString(starsBanked) + "   " + tr("Kills ", "Muertes ") +
+            toString(kills) + "   " + tr("Best combo x", "Mejor combo x") +
+            toString(bestCombo), 22.0, Palette.muted, 41)
+        drawText(430.0, 480.0, tr("ENTER — descend again   ESC — menu",
+            "ENTER — descender de nuevo   ESC — menu"), 21.0, Palette.accent, 41)
+    }
+}
+
+// Entry points the Kotlin shell calls.
+fun boot() {
+    saveSetVersion(2)
+    sceneGo("menu")
+    sceneEnter("menu")
+}
+
+fun onTick(dt: Float) {
+    sceneTick(sceneName(), dt)
+    sceneDraw(sceneName())
+}
+
+fun summary(): String {
+    return "scene=" + sceneName() +
+        " room=" + toString(room) +
+        " score=" + toString(score) +
+        " stars=" + toString(starsInRoom) + "/" + toString(starsNeeded) +
+        " banked=" + toString(starsBanked) +
+        " kills=" + toString(kills) +
+        " enemies=" + toString(entityCount("enemy")) +
+        " hp=" + toString(int(health)) +
+        " door=" + toString(doorOpen) +
+        " combo=" + toString(combo)
+}
