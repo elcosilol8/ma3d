@@ -52,6 +52,7 @@ public enum class Builtin {
     FLOAT,
     PUSH,
     TYPE_OF,
+    HASH_CODE,
     ASSERT,
     ERROR,
     RANGE,
@@ -220,6 +221,14 @@ public object Builtins {
                 summary = "New list with an element appended",
             ),
             BuiltinSignature(Builtin.TYPE_OF, "typeOf", listOf(ANY), STRING, category = "core", summary = "Runtime type name"),
+            BuiltinSignature(
+                Builtin.HASH_CODE,
+                "hashCode",
+                listOf(ANY),
+                INT,
+                category = "core",
+                summary = "Stable structural hash (data class hashCode)",
+            ),
             BuiltinSignature(
                 Builtin.ASSERT,
                 "assert",
@@ -948,6 +957,7 @@ internal fun executeBuiltin(
             }
         Builtin.PUSH -> RotValue.ListValue(asList(args[0], name()) + args[1])
         Builtin.TYPE_OF -> RotValue.StringValue(args[0].typeName)
+        Builtin.HASH_CODE -> RotValue.IntValue(RotValues.stableHash(args[0]))
         Builtin.ASSERT -> {
             val condition =
                 args[0] as? RotValue.BoolValue

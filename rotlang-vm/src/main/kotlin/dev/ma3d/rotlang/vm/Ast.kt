@@ -105,6 +105,8 @@ public sealed interface Expr {
         public val callee: Expr,
         public val arguments: List<Expr>,
         override val span: SourceSpan,
+        /** Parallel named-argument names (null = positional); used by copy/method dispatch. */
+        public val argumentNames: List<String?> = emptyList(),
     ) : Expr
 
     public data class Index(
@@ -156,8 +158,9 @@ public sealed interface Expr {
     ) : Expr
 
     /**
-     * Anonymous function `fn(x: Int) => x * 2` or `fn(x) { return x }`.
-     * Captures enclosing locals/globals by value at creation time.
+     * Anonymous function: Kotlin-style `{ x: Int -> x * 2 }` (implicit `it`
+     * and receiver alias `this` when no parameters are declared), or the
+     * legacy `fn(x) => x` form. Captures enclosing locals/globals by value.
      */
     public data class Lambda(
         public val parameters: List<Parameter>,
@@ -356,7 +359,12 @@ public data class Parameter(
     public val defaultValue: Expr? = null,
 )
 
-/** Top-level `fn` declaration. Functions are hoisted: callable before their textual position. */
+/**
+ * Top-level `fun` declaration (legacy `fn` accepted). Functions are hoisted:
+ * callable before their textual position. Extension functions carry their
+ * [receiverType] and take the receiver as an implicit first parameter named
+ * `this`; [infix]/[operator] record the Kotlin-style modifiers.
+ */
 public data class FunctionDecl(
     public val name: String,
     public val parameters: List<Parameter>,
@@ -366,6 +374,50 @@ public data class FunctionDecl(
     public val typeParameters: List<String> = emptyList(),
     public val richReturnType: TypeExpr? = null,
     public val exported: Boolean = false,
+    public val receiverType: String? = null,
+    public val infix: Boolean = false,
+    public val operator: Boolean = false,
+)
+
+/** Kind of a Kotlin-style type declaration. */
+public enum class TypeDeclKind { DATA_CLASS, SEALED_CLASS, SEALED_INTERFACE, ENUM_CLASS, OBJECT, SCENE, ARCHETYPE }
+
+/** One field of a data class / enum constructor property. */
+public data class TypeField(
+    public val name: String,
+    public val mutable: Boolean,
+    public val richType: TypeExpr?,
+    public val span: SourceSpan,
+    /** Default value (data/enum) or initializer (object/archetype), when present. */
+    public val defaultValue: Expr? = null,
+    /** False for body properties of a data class (not constructor parameters). */
+    public val constructorField: Boolean = true,
+)
+
+/**
+ * Metadata for a `data class` / `sealed class` / `enum class` / `object`
+ * declaration. Values are tagged maps at runtime (`{type: "Player", ...}`);
+ * this metadata lets the checker know the type names, sealed variants (for
+ * exhaustive `when`) and enum entries, and lets tooling render declarations.
+ */
+public data class TypeDecl(
+    public val name: String,
+    public val kind: TypeDeclKind,
+    public val fields: List<TypeField> = emptyList(),
+    /** Sealed parent name for variants, when declared with `: Parent`. */
+    public val supertype: String? = null,
+    /** Variant type names for sealed declarations. */
+    public val variants: List<String> = emptyList(),
+    /** Entry names for enum declarations, in declaration order. */
+    public val enumEntries: List<String> = emptyList(),
+    public val typeParameters: List<String> = emptyList(),
+    public val span: SourceSpan,
+    /** Member functions declared in the body (methods / scene sections). */
+    public val methods: List<FunctionDecl> = emptyList(),
+    /** Companion-object functions, when a companion was declared. */
+    public val companionMethods: List<FunctionDecl> = emptyList(),
+    /** Literal constructor arguments per enum entry, parallel to [enumEntries]. */
+    public val enumEntryValues: List<Map<String, RotValue>> = emptyList(),
 )
 
 /**
@@ -389,4 +441,6 @@ public data class Program(
     public val functions: List<FunctionDecl>,
     public val body: List<Stmt>,
     public val imports: List<ImportDecl> = emptyList(),
+    /** Kotlin-style type declarations (data/sealed/enum/object) in the program. */
+    public val types: List<TypeDecl> = emptyList(),
 )

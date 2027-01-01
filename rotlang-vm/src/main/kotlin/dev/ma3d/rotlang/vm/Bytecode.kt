@@ -113,7 +113,7 @@ public data class CompiledFunction(
     public fun disassemble(): String {
         val builder = StringBuilder()
         builder
-            .append("fn ")
+            .append("fun ")
             .append(name)
             .append(" (locals=")
             .append(localCount)
