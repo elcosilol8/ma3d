@@ -397,14 +397,19 @@ public object ParticleComputeShader {
         val floatType = module.typeFloat()
         val uintType = module.typeInt(signed = false)
         val vec4Type = module.typeVector(floatType, 4)
-        // struct Particle { vec4 positionLife; vec4 velocitySize; }
-        val particleStruct = module.typeStruct(listOf(vec4Type, vec4Type))
-        module.decorate(particleStruct, SpirvEnum.DECORATION_BLOCK)
-        module.memberDecorate(particleStruct, 0, SpirvEnum.DECORATION_OFFSET, 0)
-        module.memberDecorate(particleStruct, 1, SpirvEnum.DECORATION_OFFSET, 16)
-        val particleArray = module.typeRuntimeArray(particleStruct)
-        module.decorate(particleArray, SpirvDecoration.ARRAY_STRIDE, ParticleBufferLayout.STRIDE_BYTES)
-        // struct ParticleBuffer { Particle particles[]; }
+        // Flattened storage: struct ParticleBuffer { vec4 data[]; } where
+        // particle i occupies data[2i] (positionLife) and data[2i+1]
+        // (velocitySize) — byte-identical to ParticleBufferLayout. The
+        // previous form nested a struct Particle decorated Block inside
+        // the buffer Block; Block is only legal on the outermost struct
+        // of a buffer variable, and Mesa/lavapipe rejects the nested
+        // decoration at pipeline creation with VK_ERROR_UNKNOWN (-13)
+        // while accepting the same module shape for graphics. Flattening
+        // removes the nested struct entirely, so no driver has to
+        // interpret nested-block layout. VulkanShaders.validate now
+        // rejects nested Block decorations in unit tests.
+        val particleArray = module.typeRuntimeArray(vec4Type)
+        module.decorate(particleArray, SpirvDecoration.ARRAY_STRIDE, 16)
         val bufferStruct = module.typeStruct(listOf(particleArray))
         module.decorate(bufferStruct, SpirvEnum.DECORATION_BLOCK)
         module.memberDecorate(bufferStruct, 0, SpirvEnum.DECORATION_OFFSET, 0)
@@ -459,13 +464,18 @@ public object ParticleComputeShader {
         function.selectionMerge(mergeLabel)
         function.branchConditional(inRange, bodyLabel, mergeLabel)
         function.emitLabel(bodyLabel)
-        // particle = particles[index]
-        val particlePtrType = module.typePointer(SpirvEnum.STORAGE_BUFFER, particleStruct)
-        val particlePtr =
-            function.accessChain(particlePtrType, bufferVariable, listOf(module.constantInt(0), index))
-        val particle = function.load(particleStruct, particlePtr)
-        val positionLife = function.extract(vec4Type, particle, 0)
-        val velocitySize = function.extract(vec4Type, particle, 1)
+        // positionLife = data[2*index], velocitySize = data[2*index+1]
+        val vec4PtrType = module.typePointer(SpirvEnum.STORAGE_BUFFER, vec4Type)
+        val baseIndex =
+            function.binary(SpirvOp.I_MUL, uintType, index, module.constantUint(2))
+        val positionPtr =
+            function.accessChain(vec4PtrType, bufferVariable, listOf(module.constantInt(0), baseIndex))
+        val velocityIndex =
+            function.binary(SpirvOp.I_ADD, uintType, baseIndex, module.constantUint(1))
+        val velocityPtr =
+            function.accessChain(vec4PtrType, bufferVariable, listOf(module.constantInt(0), velocityIndex))
+        val positionLife = function.load(vec4Type, positionPtr)
+        val velocitySize = function.load(vec4Type, velocityPtr)
         val life = function.extract(floatType, positionLife, 3)
         val alive =
             function.binary(
@@ -531,9 +541,8 @@ public object ParticleComputeShader {
                     size,
                 ),
             )
-        val updated =
-            function.construct(particleStruct, listOf(newPositionLife, newVelocitySize))
-        function.store(particlePtr, updated)
+        function.store(positionPtr, newPositionLife)
+        function.store(velocityPtr, newVelocitySize)
         function.branch(doneLabel)
         function.emitLabel(doneLabel)
         function.branch(mergeLabel)
@@ -568,6 +577,7 @@ public object VulkanParticleCompute {
         dt: Float,
         drag: Float,
         gravity: Vec3,
+        apiVersion: VulkanVersion? = null,
     ): Array<Particle> {
         require(particles.isNotEmpty()) { "particle array must not be empty" }
         val bytes = ParticleBufferLayout.pack(particles)
@@ -588,7 +598,7 @@ public object VulkanParticleCompute {
                 VulkanShaderModule.create(
                     backend,
                     ShaderStage.COMPUTE,
-                    ParticleComputeShader.integrate(backend.features.apiVersion),
+                    ParticleComputeShader.integrate(apiVersion ?: backend.features.apiVersion),
                     label = "particle-integrate",
                 )
             val desc = descriptorLayout()
@@ -652,4 +662,106 @@ public object VulkanParticleCompute {
             backend.destroyBuffer(buffer)
         }
     }
+
+    /**
+     * Ladder form of [integrateOnce]: tries the flattened module at the
+     * device SPIR-V level, then at SPIR-V 1.0, recording every attempt.
+     * Only creation-stage rejections (shader module / pipeline) fall
+     * through to the next candidate; dispatch/readback failures are
+     * engine bugs and propagate. When every candidate is rejected at
+     * creation the caller gets the full record — never a silent skip
+     * and never a CPU result dressed up as GPU output. Callers that
+     * want the CPU reference as an explicit fallback use
+     * [integrateCpuReference] and label it as such.
+     */
+    public fun integrateWithLadder(
+        backend: VulkanBackend,
+        particles: Array<Particle>,
+        dt: Float,
+        drag: Float,
+        gravity: Vec3,
+    ): ParticleComputeOutcome {
+        val attempts = mutableListOf<ParticleComputeAttempt>()
+        val versions =
+            listOf(backend.features.apiVersion, VulkanVersion(1, 0, 0)).distinct()
+        for (version in versions) {
+            try {
+                val result = integrateOnce(backend, particles, dt, drag, gravity, version)
+                attempts +=
+                    ParticleComputeAttempt(version, ComputeStage.SUCCEEDED, 0, "dispatch+readback ok")
+                return ParticleComputeOutcome(result, attempts, usedCpuFallback = false)
+            } catch (failure: VulkanCallException) {
+                val stage = ComputeLadder.stageForOperation(failure.operation)
+                attempts +=
+                    ParticleComputeAttempt(
+                        version,
+                        stage,
+                        failure.result,
+                        failure.message ?: failure.operation,
+                    )
+                if (stage != ComputeStage.SHADER_MODULE && stage != ComputeStage.PIPELINE_CREATION) {
+                    throw failure
+                }
+            }
+        }
+        throw ParticleComputeUnavailableException(attempts)
+    }
+
+    /**
+     * CPU reference for one integrate step, mirroring the shader math
+     * exactly (life -= dt; velocity = (velocity + gravity*dt) *
+     * dragFactor; position += velocity*dt; dead particles untouched).
+     * This is the declared fallback and the test oracle — it is never
+     * substituted silently for a GPU dispatch.
+     */
+    public fun integrateCpuReference(
+        particles: Array<Particle>,
+        dt: Float,
+        drag: Float,
+        gravity: Vec3,
+    ): Array<Particle> {
+        val dragFactor = max(0f, 1f - drag * dt)
+        return Array(particles.size) { index ->
+            val particle = particles[index]
+            if (particle.life <= 0f) {
+                particle
+            } else {
+                val velocity = (particle.velocity + gravity * dt) * dragFactor
+                particle.copy(
+                    position = particle.position + velocity * dt,
+                    velocity = velocity,
+                    life = particle.life - dt,
+                )
+            }
+        }
+    }
 }
+
+/** One particle-compute ladder attempt. */
+public data class ParticleComputeAttempt(
+    public val apiVersion: VulkanVersion,
+    public val stage: ComputeStage,
+    public val result: Int,
+    public val detail: String,
+) {
+    public fun describe(): String = "particle-compute spirvApi=$apiVersion stage=$stage result=$result $detail"
+}
+
+/** Successful particle dispatch plus the attempts that led to it. */
+public class ParticleComputeOutcome(
+    public val particles: Array<Particle>,
+    public val attempts: List<ParticleComputeAttempt>,
+    public val usedCpuFallback: Boolean,
+) {
+    public fun describe(): String =
+        attempts.joinToString(separator = "\n") { it.describe() } +
+            "\nusedCpuFallback=$usedCpuFallback particles=${particles.size}"
+}
+
+/** Every ladder candidate was rejected at creation; carries the record. */
+public class ParticleComputeUnavailableException(
+    public val attempts: List<ParticleComputeAttempt>,
+) : RuntimeException(
+        "particle compute rejected at creation on every candidate:\n" +
+            attempts.joinToString(separator = "\n") { it.describe() },
+    )
