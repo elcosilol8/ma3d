@@ -10,13 +10,23 @@ the root engine build: it needs the Android SDK and Google Maven.
 ## What is here
 
 - `MainActivity : GameActivity` — surface callbacks
-  (`onSurfaceCreated/Changed/Destroyed/RedrawNeeded`), lifecycle,
-  Choreographer frame loop, touch → gesture translation, gamepad
-  buttons/sticks/triggers/hat, immersive mode, keep-screen-on,
-  preferred refresh rate. No native library is declared yet
-  (`android.app.lib_name` absent): the runtime is Kotlin; adding the
-  meta-data plus the renderer `.so` is the only change when the native
-  GPU presenter lands.
+  (`surfaceCreated/Changed/Destroyed/RedrawNeeded`, the
+  `SurfaceHolder.Callback2` methods), lifecycle, Choreographer frame
+  loop, touch → gesture translation, gamepad buttons/sticks/triggers/
+  hat, immersive mode, keep-screen-on, preferred refresh rate. Two
+  artifact quirks matter: the Java class is
+  `com.google.androidgamesdk.GameActivity` (no `androidx.games.*`
+  class exists), and it extends `AppCompatActivity` while the
+  games-activity POM declares no dependencies, so
+  `androidx.appcompat:appcompat:1.7.0` is an explicit dependency and
+  the manifest theme is `Theme.AppCompat.NoActionBar`.
+- `app/src/main/cpp` — GameActivity cannot run without a native
+  library: its `onCreate` loads `libmain.so` (`android.app.lib_name`)
+  and calls `initializeNativeCode`, throwing `UnsatisfiedLinkError`
+  when it is missing. A minimal `android_main` pumps glue events for
+  the activity lifetime, linked against the prefab
+  `game-activity_static` module inside the AAR; the engine logic is
+  Kotlin until the native GPU presenter grows in the same library.
 - `AndroidRuntime` — pure state machine joining activity lifecycle and
   surface lifecycle; rendering only while RESUMED with a live surface.
 - `FrameClock` — fixed-timestep accumulator (60 Hz default) with a
@@ -38,30 +48,29 @@ launches, gets a renderable surface and survives pause/recreate.
 ## Build & test
 
 Requires JDK 17+ (21 supported) and the Android SDK (`ANDROID_HOME`),
-compileSdk/targetSdk 34, minSdk 24:
+compileSdk/targetSdk 34, minSdk 24, NDK 26.3.11579264 and CMake
+3.22.1 (both pinned in `app/build.gradle.kts`; AGP downloads them when
+the SDK does not have them):
 
 ```sh
 cd android-app
-./gradlew :app:assembleDebug            # APK
-./gradlew :app:testDebugUnitTest        # JVM unit tests
-./gradlew :app:connectedDebugAndroidTest # emulator/device tests
+../gradlew :app:assembleDebug            # APK
+../gradlew :app:testDebugUnitTest        # JVM unit tests
+../gradlew :app:connectedDebugAndroidTest # emulator/device tests
 ```
 
 (`ma3d doctor` from the toolchain reports whether the SDK is set up.)
 
 ## Integrator requests (shared files, not touched by this lane)
 
-1. **Version catalog** (`gradle/libs.versions.toml`): add
-   `games-activity = "3.0.5"` and
-   `androidx-games-activity = { module = "androidx.games:games-activity", version.ref = "games-activity" }`
-   (plus `androidx-test-*`/`junit` entries if the catalog should cover
-   android-app), per Emanuel's rule that every library is catalogued.
-   The dependency is declared directly in `app/build.gradle.kts` until
-   then, since android-app does not consume the root catalog.
-2. **local-maven prefetch**: `androidx.games:games-activity:3.0.5`
-   (and its transitive `androidx.activity`/`androidx.core` deps) is
-   not in `~/workspace/local-maven`, so this module cannot resolve
-   offline in the current VM; prefetch it like the other deps
+1. **Version catalog** (`gradle/libs.versions.toml`): games-activity
+   and appcompat are catalogued; the dependencies are still declared
+   directly in `app/build.gradle.kts`, since android-app does not
+   consume the root catalog.
+2. **local-maven prefetch**: `androidx.games:games-activity:3.0.5`,
+   `androidx.appcompat:appcompat:1.7.0` (and their transitive deps)
+   are not in `~/workspace/local-maven`, so this module cannot resolve
+   offline in the current VM; prefetch them like the other deps
    (ADR-0003) to make `assembleDebug` work offline.
 3. **CI emulator job**: run `:app:assembleDebug`,
    `:app:testDebugUnitTest` and `:app:connectedDebugAndroidTest` on an

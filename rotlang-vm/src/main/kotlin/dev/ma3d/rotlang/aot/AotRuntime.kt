@@ -226,7 +226,9 @@ internal object AotRuntime {
         }
 
         /// Stamps source position onto a runtime-error map that lacks one.
-        pub fn rot_at(result: R, line: i64, column: i64) -> R {
+        /// Generic over the Ok type so non-Value results (e.g. the
+        /// `Vec<Value>` of `rot_iter_items` in for loops) stamp too.
+        pub fn rot_at<T>(result: Result<T, Thrown>, line: i64, column: i64) -> Result<T, Thrown> {
             match result {
                 Err(Thrown(Value::Map(entries))) => {
                     let is_error_map = entries.iter().any(|(k, _)| &**k == "kind")

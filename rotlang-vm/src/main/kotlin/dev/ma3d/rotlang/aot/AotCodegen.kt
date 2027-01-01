@@ -235,11 +235,20 @@ internal class AotCodegen(
         return binding
     }
 
+    // Cell reads/writes go through a temp so no RefCell borrow is alive
+    // while the surrounding expression runs: `*cell.borrow_mut() =
+    // cell.borrow()...` panics ("already borrowed") because the RefMut
+    // temporary outlives the RHS, and a bare `cell.borrow().clone()`
+    // (even inside a block) keeps a shared borrow for the whole
+    // statement, which panics if a call in the same expression mutates
+    // the captured variable. Binding the clone to a `let` first drops
+    // the Ref at the end of that inner statement.
     private fun readBinding(binding: Binding): String =
         when (binding.kind) {
             BindingKind.LOCAL -> "${binding.rustName}.clone()"
-            BindingKind.BOXED -> "${binding.rustName}.borrow().clone()"
-            BindingKind.CAPTURE -> "__caps[${binding.captureIndex}].borrow().clone()"
+            BindingKind.BOXED -> "{ let __value = ${binding.rustName}.borrow().clone(); __value }"
+            BindingKind.CAPTURE ->
+                "{ let __value = __caps[${binding.captureIndex}].borrow().clone(); __value }"
         }
 
     private fun writeBinding(
@@ -248,8 +257,10 @@ internal class AotCodegen(
     ): String =
         when (binding.kind) {
             BindingKind.LOCAL -> "${binding.rustName} = $valueExpr;"
-            BindingKind.BOXED -> "*${binding.rustName}.borrow_mut() = $valueExpr;"
-            BindingKind.CAPTURE -> "*__caps[${binding.captureIndex}].borrow_mut() = $valueExpr;"
+            BindingKind.BOXED ->
+                "{ let __value = $valueExpr; *${binding.rustName}.borrow_mut() = __value; }"
+            BindingKind.CAPTURE ->
+                "{ let __value = $valueExpr; *__caps[${binding.captureIndex}].borrow_mut() = __value; }"
         }
 
     private fun emitBlock(

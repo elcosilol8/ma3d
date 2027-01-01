@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Ma3d Android runtime on AndroidX Jetpack GameActivity (ADR-0009).
-         No android.app.lib_name meta-data: the runtime is Kotlin today;
-         add it together with the native renderer .so when it lands. -->
+         GameActivity loads the native library named by the
+         android.app.lib_name meta-data below (libmain.so, built from
+         src/main/cpp) and throws UnsatisfiedLinkError without it; the
+         engine logic itself is Kotlin until the native renderer lands
+         in the same library. -->
     <uses-feature
         android:name="android.hardware.touchscreen"
         android:required="false" />
@@ -15,13 +18,18 @@
         android:appCategory="game"
         android:isGame="true"
         android:resizeableActivity="true"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/Theme.AppCompat.NoActionBar">
+        <!-- GameActivity extends AppCompatActivity, which refuses to
+             launch under a non-AppCompat theme. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density|smallestScreenSize"
             android:screenOrientation="sensorLandscape"
             android:windowSoftInputMode="stateHidden|adjustResize">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="main" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

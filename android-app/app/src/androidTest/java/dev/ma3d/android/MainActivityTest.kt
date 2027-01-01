@@ -1,8 +1,8 @@
 package dev.ma3d.android
 
-import androidx.games.activity.GameActivity
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.google.androidgamesdk.GameActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
