@@ -33,3 +33,5 @@ public actual fun monotonicNanos(): Long =
         clock_gettime(CLOCK_MONOTONIC, ts.ptr)
         ts.tv_sec * 1_000_000_000L + ts.tv_nsec
     }
+
+public actual fun platformKind(): PlatformKind = PlatformKind.LINUX_NATIVE
