@@ -58,6 +58,11 @@ buildscript {
 }
 
 plugins {
+    // apply false: puts AGP on the classpath with version metadata so
+    // the KMP plugin can infer the AGP version when the Android gate
+    // applies it below; the plugin itself is only applied with
+    // -Pma3d.kmp.androidTargets=true (CI android job, SDK present).
+    alias(libs.plugins.android.library) apply false
     alias(libs.plugins.kotlin.multiplatform)
 }
 
