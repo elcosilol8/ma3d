@@ -42,8 +42,8 @@ public class GestureRecognizer(
     public fun onEvent(
         event: TouchEvent,
         timeMs: Long,
-    ): Gesture? {
-        return when (event.action) {
+    ): Gesture? =
+        when (event.action) {
             TouchAction.DOWN -> {
                 downs[event.pointerId] = PointerDown(event.x, event.y, timeMs)
                 longPressFired = false
@@ -52,65 +52,74 @@ public class GestureRecognizer(
                 }
                 null
             }
-            TouchAction.MOVE -> {
-                if (downs.size == 2) {
-                    val distance = currentPinchDistance(event)
-                    if (lastPinchDistance > 0f && distance > 0f) {
-                        val scale = distance / lastPinchDistance
-                        lastPinchDistance = distance
-                        if (abs(scale - 1f) > 0.01f) {
-                            return Gesture(GestureKind.PINCH, event.x, event.y, scale)
-                        }
-                    }
-                } else if (downs.size == 1 && !longPressFired) {
-                    val down = downs.values.first()
-                    val moved =
-                        sqrt(
-                            (event.x - down.x) * (event.x - down.x) +
-                                (event.y - down.y) * (event.y - down.y),
-                        )
-                    if (timeMs - down.timeMs >= longPressMs && moved < swipeMinDistancePx / 2) {
-                        longPressFired = true
-                        return Gesture(GestureKind.LONG_PRESS, event.x, event.y)
-                    }
-                }
-                null
-            }
-            TouchAction.UP -> {
-                val down = downs.remove(event.pointerId)
-                if (downs.isEmpty()) lastPinchDistance = -1f
-                if (down == null || longPressFired) return null
-                val dx = event.x - down.x
-                val dy = event.y - down.y
-                val distance = sqrt(dx * dx + dy * dy)
-                val duration = timeMs - down.timeMs
-                when {
-                    distance >= swipeMinDistancePx -> {
-                        val kind =
-                            if (abs(dx) > abs(dy)) {
-                                if (dx > 0) GestureKind.SWIPE_RIGHT else GestureKind.SWIPE_LEFT
-                            } else {
-                                if (dy > 0) GestureKind.SWIPE_DOWN else GestureKind.SWIPE_UP
-                            }
-                        Gesture(kind, event.x, event.y)
-                    }
-                    duration <= tapMaxDurationMs -> {
-                        if (timeMs - lastTapTimeMs <= doubleTapWindowMs) {
-                            lastTapTimeMs = -10_000L
-                            Gesture(GestureKind.DOUBLE_TAP, event.x, event.y)
-                        } else {
-                            lastTapTimeMs = timeMs
-                            Gesture(GestureKind.TAP, event.x, event.y)
-                        }
-                    }
-                    else -> null
-                }
-            }
+            TouchAction.MOVE -> onMove(event, timeMs)
+            TouchAction.UP -> onUp(event, timeMs)
             TouchAction.CANCEL -> {
                 downs.remove(event.pointerId)
                 if (downs.isEmpty()) lastPinchDistance = -1f
                 null
             }
+        }
+
+    private fun onMove(
+        event: TouchEvent,
+        timeMs: Long,
+    ): Gesture? {
+        if (downs.size == 2) {
+            val distance = currentPinchDistance(event)
+            if (lastPinchDistance > 0f && distance > 0f) {
+                val scale = distance / lastPinchDistance
+                lastPinchDistance = distance
+                if (abs(scale - 1f) > 0.01f) {
+                    return Gesture(GestureKind.PINCH, event.x, event.y, scale)
+                }
+            }
+        } else if (downs.size == 1 && !longPressFired) {
+            val down = downs.values.first()
+            val moved =
+                sqrt(
+                    (event.x - down.x) * (event.x - down.x) +
+                        (event.y - down.y) * (event.y - down.y),
+                )
+            if (timeMs - down.timeMs >= longPressMs && moved < swipeMinDistancePx / 2) {
+                longPressFired = true
+                return Gesture(GestureKind.LONG_PRESS, event.x, event.y)
+            }
+        }
+        return null
+    }
+
+    private fun onUp(
+        event: TouchEvent,
+        timeMs: Long,
+    ): Gesture? {
+        val down = downs.remove(event.pointerId)
+        if (downs.isEmpty()) lastPinchDistance = -1f
+        if (down == null || longPressFired) return null
+        val dx = event.x - down.x
+        val dy = event.y - down.y
+        val distance = sqrt(dx * dx + dy * dy)
+        val duration = timeMs - down.timeMs
+        return when {
+            distance >= swipeMinDistancePx -> {
+                val kind =
+                    if (abs(dx) > abs(dy)) {
+                        if (dx > 0) GestureKind.SWIPE_RIGHT else GestureKind.SWIPE_LEFT
+                    } else {
+                        if (dy > 0) GestureKind.SWIPE_DOWN else GestureKind.SWIPE_UP
+                    }
+                Gesture(kind, event.x, event.y)
+            }
+            duration <= tapMaxDurationMs -> {
+                if (timeMs - lastTapTimeMs <= doubleTapWindowMs) {
+                    lastTapTimeMs = -10_000L
+                    Gesture(GestureKind.DOUBLE_TAP, event.x, event.y)
+                } else {
+                    lastTapTimeMs = timeMs
+                    Gesture(GestureKind.TAP, event.x, event.y)
+                }
+            }
+            else -> null
         }
     }
 
