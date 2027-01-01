@@ -1,10 +1,12 @@
 package dev.ma3d.cli
 
 import dev.ma3d.assets.ContentHash
+import dev.ma3d.rotlang.HostRegistry
 import dev.ma3d.rotlang.aot.AotEntry
 import dev.ma3d.rotlang.aot.AotOptions
 import dev.ma3d.rotlang.aot.AotResult
 import dev.ma3d.rotlang.aot.RotlangAot
+import dev.ma3d.rotlang.stdlib.RotlangStdlib
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -270,7 +272,16 @@ public class AotExportEngine(
                 val result =
                     RotlangAot.generate(
                         request.sourceText,
-                        AotOptions(entry = request.entry, crateName = request.crateName),
+                        AotOptions(
+                            entry = request.entry,
+                            crateName = request.crateName,
+                            // Full engine host table: native calls reach the
+                            // Kotlin registry through the registered callback.
+                            hostFunctions =
+                                HostRegistry()
+                                    .also { RotlangStdlib.registerAll(it) }
+                                    .signatures(),
+                        ),
                     )
             ) {
                 is AotResult.Failed -> {
@@ -452,7 +463,10 @@ public class AotExportEngine(
             - Artifact: `$artifact`
             - C ABI: `include/${request.crateName}.h`
               (`ma3d_rot_init`, `ma3d_rot_call_main`, `ma3d_rot_last_error`,
-              `ma3d_rot_abi_version`; single-threaded, results cross as text)
+              `ma3d_rot_abi_version`, `ma3d_rot_register_host`;
+              single-threaded, main results cross as rendered text,
+              host calls cross as typed tagged JSON to the Kotlin
+              registry registered via AotNativeLibrary.registerHost)
 
             Rebuild without the toolchain:
 

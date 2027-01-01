@@ -1,6 +1,8 @@
 package dev.ma3d.rotlang.aot
 
 import dev.ma3d.rotlang.HostRegistry
+import dev.ma3d.rotlang.HostSignature
+import dev.ma3d.rotlang.RotValue
 import dev.ma3d.rotlang.vm.CompileResult
 import dev.ma3d.rotlang.vm.ParseResult
 import dev.ma3d.rotlang.vm.Program
@@ -55,9 +57,8 @@ import dev.ma3d.rotlang.vm.SourceSpan
  *   `RotRegex` semantics (step budget included).
  *
  * ## Not supported yet (reported as diagnostics, never silently miscompiled)
- * - `import` (needs the module linker to run before AOT), host functions
- *   (the Kotlin host registry has no Rust counterpart yet; see FFI notes),
- *   named arguments on closure calls, and suspend functions/lambdas plus
+ * - `import` (needs the module linker to run before AOT), named
+ *   arguments on closure calls, and suspend functions/lambdas plus
  *   the coroutine intrinsics (the deterministic scheduler has no Rust
  *   counterpart yet; coroutine code uses the bytecode export).
  *
@@ -88,11 +89,14 @@ import dev.ma3d.rotlang.vm.SourceSpan
  *   limits of the VM (instruction budget, call depth) do not exist in AOT:
  *   deep recursion uses the native stack, as in any AOT export.
  * - **Interop**: a small C ABI (`ma3d_rot_init`, `ma3d_rot_call_main`,
- *   `ma3d_rot_last_error`, `ma3d_rot_abi_version`) plus a generated C
- *   header. Kotlin reaches it via JNI (hand-written shim or the `jni`
- *   crate), JNA, or Panama FFM; see [AotFfi] for the evaluated options.
- *   Rich value marshaling (lists/maps/closures across the boundary) is
- *   deliberately not in the prototype ABI: results cross as rendered text.
+ *   `ma3d_rot_last_error`, `ma3d_rot_abi_version`,
+ *   `ma3d_rot_register_host`) plus a generated C header and a raw-JNI
+ *   shim; Kotlin loads the library with [AotNativeLibrary] (desktop)
+ *   or the Android twin in platform-android. Host functions declared
+ *   in [AotOptions.hostFunctions] compile to `rot_host_call(id, args)`
+ *   and reach the real Kotlin registry through the registered
+ *   callback with typed tagged-JSON marshaling; see [AotHostBridge].
+ *   Results of `main()` still cross as rendered text.
  * - **Determinism**: generation is a pure function of the parsed program:
  *   declaration order is preserved, lambda numbering follows traversal
  *   order, no timestamps, no hash-map iteration. Same source in, byte-
@@ -121,10 +125,17 @@ public data class AotOptions(
     public val emitCargoToml: Boolean = true,
     public val emitCHeader: Boolean = true,
     /**
+     * Host functions the program may call (normally every signature in
+     * the engine registry: input/ECS/audio/net/UI/...). Sorted by name
+     * and assigned stable ids at codegen; calls compile to the host
+     * bridge callback registered at load time. See [AotHostBridge].
+     */
+    public val hostFunctions: List<HostSignature> = emptyList(),
+    /**
      * Run the full VM pipeline (lexer/parser/checker/optimizer) first so
-     * invalid programs are rejected with checker diagnostics. Host
-     * functions are unknown to that check and therefore rejected: the AOT
-     * prototype has no host bridge yet.
+     * invalid programs are rejected with checker diagnostics. Declared
+     * [hostFunctions] are registered as stubs for that check, so host
+     * calls validate against their real signatures.
      */
     public val validateWithVmCompiler: Boolean = true,
 ) {
@@ -155,6 +166,8 @@ public data class AotOutput(
     public val functions: List<String>,
     /** Top-level global names, in declaration order. */
     public val globals: List<String>,
+    /** Host table baked into the generated Rust, sorted by name; index = host id. */
+    public val hostFunctions: List<HostSignature> = emptyList(),
     /** Non-fatal notes (partial paths, semantic divergences to be aware of). */
     public val warnings: List<String>,
 )
@@ -183,7 +196,7 @@ public object RotlangAot {
     public val subsetSummary: String =
         "Functions, val/var, control flow, strings, lists/maps, closures, match, " +
             "try/catch/throw, generators, json/regex and ${supportedBuiltins.size} " +
-            "builtins; no imports, host functions, or suspend/coroutines yet."
+            "builtins and declared host functions via the registered callback; no imports or suspend/coroutines yet."
 
     /** Generates Rust for Rotlang [source]; see the package docs for the subset. */
     public fun generate(
@@ -191,14 +204,20 @@ public object RotlangAot {
         options: AotOptions = AotOptions(),
     ): AotResult {
         if (options.validateWithVmCompiler) {
-            when (val compiled = Rotlang.compile(source, HostRegistry())) {
+            val validationRegistry = HostRegistry()
+            for (signature in options.hostFunctions) {
+                if (!validationRegistry.isRegistered(signature.name)) {
+                    validationRegistry.register(signature) { defaultHostValue(signature.returnTypeName) }
+                }
+            }
+            when (val compiled = Rotlang.compile(source, validationRegistry)) {
                 is CompileResult.Ok -> Unit
                 is CompileResult.Failed ->
                     return AotResult.Failed(
                         compiled.errors.map { error ->
                             AotDiagnostic(
                                 error.message +
-                                    " (AOT validation runs the VM checker with no host functions registered)",
+                                    " (AOT validation runs the VM checker with the declared host functions)",
                                 error.span,
                             )
                         },
@@ -223,4 +242,16 @@ public object RotlangAot {
         program: Program,
         options: AotOptions = AotOptions(),
     ): AotResult = AotCodegen(program, options).generate()
+
+    private fun defaultHostValue(typeName: String): RotValue =
+        when (typeName) {
+            "Int" -> RotValue.IntValue(0)
+            "Float" -> RotValue.FloatValue(0.0)
+            "Bool" -> RotValue.BoolValue(false)
+            "String" -> RotValue.StringValue("")
+            "List" -> RotValue.ListValue(emptyList())
+            "Map" -> RotValue.MapValue(emptyMap())
+            "Null" -> RotValue.NullValue
+            else -> RotValue.UnitValue
+        }
 }

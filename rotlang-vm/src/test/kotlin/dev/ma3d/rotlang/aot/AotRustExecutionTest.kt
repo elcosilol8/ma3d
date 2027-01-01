@@ -29,6 +29,7 @@ class AotRustExecutionTest {
                 System.getenv("MA3D_RUSTC"),
                 "rustc",
                 System.getProperty("user.home") + "/.cargo/bin/rustc",
+                System.getenv("HOME")?.plus("/.cargo/bin/rustc"),
             )
         for (candidate in candidates) {
             val found =
