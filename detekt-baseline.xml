@@ -8,27 +8,21 @@
     <ID>CyclomaticComplexMethod:Bytecode.kt$Compiler.FunctionCompiler$private fun compileExpr(expr: Expr)</ID>
     <ID>CyclomaticComplexMethod:Bytecode.kt$Compiler.FunctionCompiler$private fun compileStatement(statement: Stmt)</ID>
     <ID>CyclomaticComplexMethod:CharacterController.kt$CharacterController$public fun step( input: CharacterInput, dt: Float, colliders: List&lt;StaticCollider&gt;, )</ID>
-    <ID>CyclomaticComplexMethod:Checker.kt$Checker$private fun checkBinary( expr: Expr.Binary, scopes: List&lt;Scope&gt;, ): TypeExpr</ID>
     <ID>CyclomaticComplexMethod:Checker.kt$Checker$private fun checkCall( expr: Expr.Call, scopes: List&lt;Scope&gt;, ): TypeExpr</ID>
     <ID>CyclomaticComplexMethod:Checker.kt$Checker$private fun checkExpr( expr: Expr, scopes: List&lt;Scope&gt;, ): TypeExpr</ID>
-    <ID>CyclomaticComplexMethod:Checker.kt$Checker$private fun checkLambda( expr: Expr.Lambda, scopes: List&lt;Scope&gt;, ): TypeExpr</ID>
     <ID>CyclomaticComplexMethod:Checker.kt$Checker$private fun checkStatement( statement: Stmt, scopes: List&lt;Scope&gt;, )</ID>
     <ID>CyclomaticComplexMethod:Checker.kt$Checker$private fun collectFunctions()</ID>
     <ID>CyclomaticComplexMethod:Checker.kt$Checker$private fun freeVariables( statements: List&lt;Stmt&gt;, bound: Set&lt;String&gt;, ): Set&lt;String&gt;</ID>
     <ID>CyclomaticComplexMethod:Compression.kt$Deflate$public fun inflate( data: ByteArray, expectedSize: Int = -1, ): ByteArray</ID>
     <ID>CyclomaticComplexMethod:DeviceModels.kt$GestureRecognizer$public fun onEvent( event: TouchEvent, timeMs: Long, ): Gesture?</ID>
-    <ID>CyclomaticComplexMethod:Easing.kt$Easing$public fun apply( kind: EaseKind, t: Double, ): Double</ID>
-    <ID>CyclomaticComplexMethod:Encodings.kt$Encodings$public fun isValidUtf8(bytes: ByteArray): Boolean</ID>
     <ID>CyclomaticComplexMethod:Fonts.kt$TrueTypeFont.Companion$public fun parse(bytes: ByteArray): TrueTypeFont</ID>
     <ID>CyclomaticComplexMethod:Formats.kt$ObjImporterFull$public fun parse(text: String): ObjModel</ID>
     <ID>CyclomaticComplexMethod:Formats.kt$PlyImporter$public fun parse(bytes: ByteArray): AttributedMesh</ID>
     <ID>CyclomaticComplexMethod:Formats.kt$WavCodec$public fun decode(bytes: ByteArray): WavData</ID>
     <ID>CyclomaticComplexMethod:Games.kt$PlatformerGame$public fun step( dt: Float, moveAxis: Float, jumpPressed: Boolean, jumpHeldNow: Boolean, )</ID>
     <ID>CyclomaticComplexMethod:Games.kt$TowerDefenseGame$public fun step(dt: Float)</ID>
-    <ID>CyclomaticComplexMethod:GizmoAndWorkflow.kt$KeyboardWorkflow$public fun handle(chord: KeyChord): String?</ID>
     <ID>CyclomaticComplexMethod:Gltf.kt$GltfLoader$private fun buildDocument( root: JsonValue.JsonObject, binaryChunk: ByteArray?, externalBuffers: Map&lt;String, ByteArray&gt;, ): GltfDocument</ID>
     <ID>CyclomaticComplexMethod:Gltf.kt$GltfLoader$private fun decodeAccessor( accessor: JsonValue.JsonObject, bufferViews: List&lt;BufferView&gt;, buffers: List&lt;ByteArray&gt;, ): GltfDocument.AccessorData</ID>
-    <ID>CyclomaticComplexMethod:Json.kt$Json.Parser$private fun parseNumber(): JsonValue.JsonNumber</ID>
     <ID>CyclomaticComplexMethod:KotlinTranspiler.kt$KotlinTranspiler.Printer$private fun expr( expr: Expr, level: Int, ): String</ID>
     <ID>CyclomaticComplexMethod:KotlinTranspiler.kt$KotlinTranspiler.Printer$private fun statement( statement: Stmt, level: Int, ): String</ID>
     <ID>CyclomaticComplexMethod:Lexer.kt$Lexer$private fun lexNumber()</ID>
@@ -42,16 +36,12 @@
     <ID>CyclomaticComplexMethod:Optimizer.kt$RotlangOptimizer.AstOptimizer$private fun foldArithmetic( op: BinaryOp, left: RotValue, right: RotValue, ): RotValue?</ID>
     <ID>CyclomaticComplexMethod:Optimizer.kt$RotlangOptimizer.AstOptimizer$private fun foldBinary(expr: Expr.Binary): RotValue?</ID>
     <ID>CyclomaticComplexMethod:Optimizer.kt$RotlangOptimizer.AstOptimizer$private fun optimizeExpr(expr: Expr): Expr</ID>
-    <ID>CyclomaticComplexMethod:Package.kt$FormatSniff$public fun sniff(bytes: ByteArray): Format</ID>
     <ID>CyclomaticComplexMethod:Package.kt$Glob$private fun matchHere( pattern: String, pIndex: Int, path: String, sIndex: Int, ): Boolean</ID>
     <ID>CyclomaticComplexMethod:PackageManager.kt$PackageManifest.Companion$public fun parse(text: String): Pair&lt;PackageManifest?, List&lt;String&gt;&gt;</ID>
     <ID>CyclomaticComplexMethod:Parser.kt$Parser$private fun parseSinglePattern(): Pattern</ID>
     <ID>CyclomaticComplexMethod:Parser.kt$Parser$private fun parseStatement(): Stmt</ID>
     <ID>CyclomaticComplexMethod:RotRegex.kt$RotRegex.PatternParser$private fun parseClass(): Node</ID>
-    <ID>CyclomaticComplexMethod:RotValues.kt$RotValues$public fun compare( left: RotValue, right: RotValue, ): Int</ID>
-    <ID>CyclomaticComplexMethod:SceneCodec.kt$SceneCodec$private fun tokenize( line: String, lineNumber: Int, ): List&lt;Token&gt;</ID>
     <ID>CyclomaticComplexMethod:SceneCodec.kt$SceneCodec$public fun decode(text: String): Scene</ID>
-    <ID>CyclomaticComplexMethod:SemVer.kt$VersionRange.Companion$private fun parseComparator(token: String): List&lt;Comparator&gt;?</ID>
     <ID>CyclomaticComplexMethod:Timeline.kt$MaterialGraph$public fun evaluate(context: ShadingContext = ShadingContext()): MaterialOutputs</ID>
     <ID>CyclomaticComplexMethod:Types.kt$TypeParser$private fun parsePrimary(): TypeExpr?</ID>
     <ID>CyclomaticComplexMethod:Types.kt$public fun isAssignableRich( actual: TypeExpr, expected: TypeExpr, ): Boolean</ID>
@@ -62,7 +52,6 @@
     <ID>LongMethod:Builtins.kt$internal fun executeBuiltin( builtin: Builtin, args: List&lt;RotValue&gt;, output: MutableList&lt;String&gt;, ): RotValue</ID>
     <ID>LongMethod:Checker.kt$Checker$private fun checkCall( expr: Expr.Call, scopes: List&lt;Scope&gt;, ): TypeExpr</ID>
     <ID>LongMethod:Checker.kt$Checker$private fun checkExpr( expr: Expr, scopes: List&lt;Scope&gt;, ): TypeExpr</ID>
-    <ID>LongMethod:Checker.kt$Checker$private fun checkLambda( expr: Expr.Lambda, scopes: List&lt;Scope&gt;, ): TypeExpr</ID>
     <ID>LongMethod:Checker.kt$Checker$private fun checkStatement( statement: Stmt, scopes: List&lt;Scope&gt;, )</ID>
     <ID>LongMethod:Fonts.kt$TrueTypeFont$private fun readGlyph( offset: Int, depth: Int, ): List&lt;List&lt;GlyphPoint&gt;&gt;</ID>
     <ID>LongMethod:Fonts.kt$TrueTypeFont.Companion$public fun parse(bytes: ByteArray): TrueTypeFont</ID>
@@ -75,19 +64,12 @@
     <ID>LongMethod:SceneCodec.kt$SceneCodec$public fun decode(text: String): Scene</ID>
     <ID>LongMethod:TestingLib.kt$internal fun registerDataLib( registry: HostRegistry, randomSeed: Long, ): List&lt;dev.ma3d.rotlang.HostFunctionDoc&gt;</ID>
     <ID>LongMethod:Vm.kt$RotVm.Execution$private fun executeInstruction( frame: Frame, instr: Instr, ): RotValue?</ID>
-    <ID>LongParameterList:Constraints.kt$JointMath$( a: RigidBody3D, b: RigidBody3D, anchorA: Vec3, anchorB: Vec3, direction: Vec3, targetSpeed: Float, positionError: Float, dt: Float, maxImpulse: Float = Float.POSITIVE_INFINITY, beta: Float = BETA, )</ID>
     <ID>LongParameterList:Fonts.kt$TrueTypeFont$( private val bytes: ByteArray, private val tables: Map&lt;String, Pair&lt;Int, Int&gt;&gt;, public val unitsPerEm: Int, public val glyphCount: Int, public val ascender: Int, public val descender: Int, public val lineGap: Int, private val advanceWidths: IntArray, private val leftSideBearings: IntArray, private val cmapFormat4Offset: Int, private val cmapFormat12Offset: Int, private val locaOffsets: IntArray, public val familyName: String?, public val fullName: String?, )</ID>
     <ID>LongParameterList:Gltf.kt$GltfDocument$( public val assetVersion: String, public val meshes: List&lt;List&lt;GltfPrimitive&gt;&gt;, public val meshNames: List&lt;String&gt;, public val nodes: List&lt;GltfNode&gt;, public val sceneRoots: List&lt;Int&gt;, public val materials: List&lt;GltfMaterial&gt;, public val animations: List&lt;GltfAnimation&gt;, public val imageCount: Int, public val textureCount: Int, public val skinCount: Int, public val cameraCount: Int, private val accessorData: List&lt;AccessorData&gt;, )</ID>
     <ID>LongParameterList:RigidBody3D.kt$RigidBody3D$( public val id: Int, position: Vec3, public val mass: Float, public val inertia: InertiaTensor, orientation: Quat = Quat.IDENTITY, velocity: Vec3 = Vec3.ZERO, angularVelocity: Vec3 = Vec3.ZERO, public val motionType: BodyMotionType = BodyMotionType.DYNAMIC, public val linearDamping: Float = 0f, public val angularDamping: Float = 0f, public val gravityScale: Float = 1f, public val restitution: Float = 0f, public val friction: Float = 0.5f, /** Bitmask of collision layers this body belongs to (see Queries.kt filters). */ public val layerMask: Int = 1, )</ID>
-    <ID>LongParameterList:SoftBody.kt$SoftBody.Companion$( columns: Int, rows: Int, spacing: Float, origin: Vec3 = Vec3.ZERO, particleMass: Float = 1f, structuralStiffness: Float = 1f, shearStiffness: Float = 0.9f, bendStiffness: Float = 0.5f, pinTopRow: Boolean = true, gravity: Vec3 = Vec3(0f, -9.81f, 0f), )</ID>
     <ID>NestedBlockDepth:Compression.kt$Deflate$public fun inflate( data: ByteArray, expectedSize: Int = -1, ): ByteArray</ID>
-    <ID>NestedBlockDepth:Images.kt$ImageOps$public fun applyPalette( texture: TextureData, palette: List&lt;IntArray&gt;, dither: Boolean = false, ): TextureData</ID>
-    <ID>NestedBlockDepth:SceneCodec.kt$SceneCodec$private fun tokenize( line: String, lineNumber: Int, ): List&lt;Token&gt;</ID>
-    <ID>NestedBlockDepth:SoftBody.kt$SoftBody.Companion$public fun jellyCube( resolution: Int, size: Float, centre: Vec3 = Vec3.ZERO, particleMass: Float = 1f, stiffness: Float = 0.9f, gravity: Vec3 = Vec3(0f, -9.81f, 0f), ): SoftBody</ID>
     <ID>TooManyFunctions:Builtins.kt$dev.ma3d.rotlang.vm.Builtins.kt</ID>
     <ID>TooManyFunctions:EditorSession.kt$EditorSession</ID>
-    <ID>TooManyFunctions:ExpansionGameplayTest.kt$ExpansionGameplayTest</ID>
-    <ID>TooManyFunctions:ExpansionPhysicsTest.kt$ExpansionPhysicsTest</ID>
     <ID>TooManyFunctions:LinearAlgebra.kt$Matrix</ID>
     <ID>TooManyFunctions:MathLib.kt$RotMath</ID>
     <ID>TooManyFunctions:Parser.kt$Parser</ID>
