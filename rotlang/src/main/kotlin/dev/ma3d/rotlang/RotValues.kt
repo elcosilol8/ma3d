@@ -86,42 +86,60 @@ public object RotValues {
         return when {
             left is RotValue.BoolValue && right is RotValue.BoolValue ->
                 left.value.compareTo(right.value)
-            isNumber(left) && isNumber(right) -> {
-                val a = asDouble(left) ?: 0.0
-                val b = asDouble(right) ?: 0.0
-                when {
-                    a.isNaN() && b.isNaN() -> 0
-                    a.isNaN() -> 1
-                    b.isNaN() -> -1
-                    else -> a.compareTo(b)
-                }
-            }
+            isNumber(left) && isNumber(right) -> compareNumbers(left, right)
             left is RotValue.StringValue && right is RotValue.StringValue ->
                 left.value.compareTo(right.value)
-            left is RotValue.ListValue && right is RotValue.ListValue -> {
-                val common = minOf(left.values.size, right.values.size)
-                for (i in 0 until common) {
-                    val c = compare(left.values[i], right.values[i])
-                    if (c != 0) return c
-                }
-                left.values.size.compareTo(right.values.size)
-            }
-            left is RotValue.MapValue && right is RotValue.MapValue -> {
-                val aKeys = left.entries.keys.sorted()
-                val bKeys = right.entries.keys.sorted()
-                val common = minOf(aKeys.size, bKeys.size)
-                for (i in 0 until common) {
-                    val kc = aKeys[i].compareTo(bKeys[i])
-                    if (kc != 0) return kc
-                    val vc = compare(left.entries.getValue(aKeys[i]), right.entries.getValue(bKeys[i]))
-                    if (vc != 0) return vc
-                }
-                aKeys.size.compareTo(bKeys.size)
-            }
+            left is RotValue.ListValue && right is RotValue.ListValue ->
+                compareLists(left.values, right.values)
+            left is RotValue.MapValue && right is RotValue.MapValue ->
+                compareMaps(left.entries, right.entries)
             left is RotValue.FunctionValue && right is RotValue.FunctionValue ->
                 left.functionName.compareTo(right.functionName)
             else -> 0
         }
+    }
+
+    /** Numeric compare across Int/Float; NaN sorts after every number. */
+    private fun compareNumbers(
+        left: RotValue,
+        right: RotValue,
+    ): Int {
+        val a = asDouble(left) ?: 0.0
+        val b = asDouble(right) ?: 0.0
+        return when {
+            a.isNaN() && b.isNaN() -> 0
+            a.isNaN() -> 1
+            b.isNaN() -> -1
+            else -> a.compareTo(b)
+        }
+    }
+
+    private fun compareLists(
+        left: List<RotValue>,
+        right: List<RotValue>,
+    ): Int {
+        val common = minOf(left.size, right.size)
+        for (i in 0 until common) {
+            val c = compare(left[i], right[i])
+            if (c != 0) return c
+        }
+        return left.size.compareTo(right.size)
+    }
+
+    private fun compareMaps(
+        left: Map<String, RotValue>,
+        right: Map<String, RotValue>,
+    ): Int {
+        val aKeys = left.keys.sorted()
+        val bKeys = right.keys.sorted()
+        val common = minOf(aKeys.size, bKeys.size)
+        for (i in 0 until common) {
+            val kc = aKeys[i].compareTo(bKeys[i])
+            if (kc != 0) return kc
+            val vc = compare(left.getValue(aKeys[i]), right.getValue(bKeys[i]))
+            if (vc != 0) return vc
+        }
+        return aKeys.size.compareTo(bKeys.size)
     }
 
     private fun rank(value: RotValue): Int =
