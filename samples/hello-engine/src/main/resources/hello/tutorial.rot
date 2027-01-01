@@ -1,0 +1,543 @@
+// Hello, Rotlang — the living tutorial.
+//
+// hello-engine's Kotlin half shows the engine core (ECS, scene graph,
+// headless renderer). This file is the other half of Ma3d: gameplay is
+// written in Rotlang, Kotlin-style with its own identity, against a flat
+// deterministic host API. Read it top to bottom; every chapter is real,
+// running code that the tests drive headlessly, not pseudocode:
+//
+//   1. Tuning as `val`, state as `var` (hot reload semantics)
+//   2. Types: enum / data / sealed / object, extensions, operators
+//   3. Archetypes and receiver-lambda entity DSLs
+//   4. Input by action, fixed-step update, seeded RNG streams
+//   5. Scenes declared in Rotlang (menu / game / pause)
+//   6. HUD as a draw list (testable without a GPU)
+//   7. Save data with versioning and migration
+//   8. Events, audio cues, camera — all data the shell renders
+//
+// Controls: arrows/WASD move, SPACE collect burst, ENTER start,
+// P/ESC pause, L language (EN/ES), M mute.
+
+// ---------------------------------------------------------------------------
+// Chapter 1 — tuning vs state.
+//
+// `val` is tuning: edit it and hot-reload, the new value applies while
+// the run continues. `var` is state: it survives hot reload, is what
+// save/rollback snapshot, and is the only thing gameplay mutates.
+// ---------------------------------------------------------------------------
+
+val worldWidth = 960.0
+val worldHeight = 640.0
+val heroSpeed = 260.0
+val heroSize = 30.0
+val orbCount = 8
+val orbRadius = 34.0
+val burstCooldownSeconds = 1.1
+val burstRadius = 150.0
+val roundSeconds = 75.0
+
+var heroId = -1
+var score = 0
+var orbsCollected = 0
+var roundsPlayed = 0
+var bestScore = 0
+var timeLeft = 75.0
+var combo = 0
+var comboTimer = 0.0
+var bestCombo = 0
+var burstCd = 0.0
+var facingX = 1.0
+var facingY = 0.0
+var language = 0
+var masterVolumeSetting = 0.8
+var migratedFromVersion = 0
+var bannerText = ""
+var bannerTimer = 0.0
+
+// ---------------------------------------------------------------------------
+// Chapter 2 — types. Rotlang reads Kotlin-inspired: enum entries carry
+// tuning, sealed hierarchies model rewards exhaustively, data classes
+// are values, `object` is a singleton namespace, and extension +
+// operator functions let entity ids and vectors read like objects.
+// ---------------------------------------------------------------------------
+
+enum class Orb(val points: Int, val sprite: String, val size: Float) {
+    EMBER(10, "orb-ember", 22.0),
+    FROST(15, "orb-frost", 22.0),
+    GOLD(40, "orb-gold", 26.0),
+    VOID(0, "orb-void", 24.0);
+
+    fun isHazard(): Bool = this == Orb.VOID
+}
+
+sealed class Reward {
+    data class Points(val amount: Int) : Reward
+    data class Time(val seconds: Float) : Reward
+    object ComboKeep : Reward
+}
+
+data class Vec2(val x: Float, val y: Float)
+
+operator fun Vec2.plus(other: Vec2): Vec2 = Vec2(x + other.x, y + other.y)
+operator fun Vec2.minus(other: Vec2): Vec2 = Vec2(x - other.x, y - other.y)
+operator fun Vec2.times(scale: Float): Vec2 = Vec2(x * scale, y * scale)
+
+fun Vec2.magnitude(): Float = sqrt(x * x + y * y)
+
+fun Vec2.normalized(): Vec2 {
+    val len = this.magnitude()
+    if (len < 0.0001) { return Vec2(1.0, 0.0) }
+    return Vec2(x / len, y / len)
+}
+
+object Palette {
+    val background: String = "#101018"
+    val panel: String = "#cc1b1628"
+    val text: String = "#f4ead8"
+    val muted: String = "#a99bc4"
+    val accent: String = "#ffd24d"
+    val good: String = "#5aff8a"
+    val danger: String = "#ff5a5a"
+}
+
+fun Int.pos(): Vec2 = Vec2(entityX(this), entityY(this))
+
+fun Int.dataText(key: String): String {
+    val value = entityData(this, key)
+    if (value == null) { return "" }
+    return toString(value)
+}
+
+infix fun Int.distanceTo(other: Int): Float = entityDistance(this, other)
+
+fun tr(english: String, spanish: String): String =
+    if (language == 1) { spanish } else { english }
+
+// ---------------------------------------------------------------------------
+// Chapter 3 — archetypes + DSLs. `archetype` declares spawn tuning once;
+// receiver lambdas configure the fresh entity at the call site, so
+// spawning reads like a builder instead of a setter pile.
+// ---------------------------------------------------------------------------
+
+archetype hero { hp = 100.0; speed = 260.0; sprite = "hero"; size = 30.0 }
+archetype spark { speed = 180.0; sprite = "spark"; size = 7.0 }
+
+fun orb(kind: Orb, at: Vec2, build: Int.() -> Any): Int {
+    val id = spawnEntity("orb", at.x, at.y, kind.size, kind.size)
+    setSprite(id, kind.sprite)
+    setTag(id, kind.name)
+    setEntityData(id, "kind", kind.name)
+    setEntityData(id, "points", kind.points)
+    setEntityData(id, "bob", rngRange(0.0, 6.28, "decor"))
+    build(id)
+    return id
+}
+
+fun randomOrbKind(): Orb {
+    val roll = rngFloat("spawn")
+    return when {
+        roll < 0.12 -> Orb.GOLD
+        roll < 0.30 -> Orb.VOID
+        roll < 0.58 -> Orb.FROST
+        else -> Orb.EMBER
+    }
+}
+
+fun randomPoint(): Vec2 = Vec2(
+    rngRange(70.0, worldWidth - 70.0, "spawn"),
+    rngRange(110.0, worldHeight - 70.0, "spawn"),
+)
+
+fun spawnOrb() {
+    orb(randomOrbKind(), randomPoint()) {
+        // The DSL block runs with the new entity as receiver.
+        setEntityData(this, "bornTick", tickCount())
+    }
+}
+
+fun burst(at: Vec2, count: Int, sprite: String) {
+    for (i in 0 until count) {
+        if (entityCount("particle") > 160) { return }
+        val tuning = archetype("spark")
+        val id = spawnEntity("particle", at.x, at.y, tuning.size, tuning.size)
+        setSprite(id, sprite)
+        val angle = rngRange(0.0, 6.283, "fx")
+        val velocity = rngRange(50.0, 190.0, "fx")
+        setVelocity(id, cos(angle) * velocity, sin(angle) * velocity)
+        setEntityData(id, "life", rngRange(0.3, 0.8, "fx"))
+    }
+}
+
+fun floatText(at: Vec2, text: String, color: String) {
+    val id = spawnEntity("floattext", at.x, at.y - 26.0, 8.0, 8.0)
+    setEntityData(id, "text", text)
+    setEntityData(id, "color", color)
+    setEntityData(id, "life", 0.95)
+    setVelocity(id, 0.0, -52.0)
+}
+
+fun banner(text: String) {
+    bannerText = text
+    bannerTimer = 2.6
+    emitEvent("banner", text)
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 4 — gameplay. Input is read by key name here; a shipping game
+// maps actions to keys in settings (see Emberfall's settings scene).
+// All randomness comes from named seeded streams ("spawn", "fx", ...),
+// so the same seed + inputs replay bit-for-bit.
+// ---------------------------------------------------------------------------
+
+fun rewardFor(kind: Orb): Reward = when (kind) {
+    Orb.GOLD -> Points(40)
+    Orb.FROST -> Time(3.0)
+    Orb.VOID -> Points(-25)
+    else -> Points(10)
+}
+
+fun applyReward(reward: Reward) {
+    when (reward) {
+        is Points -> {
+            score += reward.amount
+            if (score < 0) { score = 0 }
+        }
+        is Time -> {
+            timeLeft += reward.seconds
+            floatText(heroId.pos(), "+3s", Palette.good)
+        }
+        is ComboKeep -> {
+            comboTimer = 3.0
+        }
+    }
+}
+
+fun collectOrb(id: Int) {
+    val kindName = id.dataText("kind")
+    val at = id.pos()
+    despawnEntity(id)
+    orbsCollected += 1
+    if (kindName == "VOID") {
+        combo = 0
+        banner(tr("Void orb! Combo lost", "Orbe vacio! Combo perdido"))
+        playSound("void", 0.85, 0.7)
+        burst(at, 18, "ash-particle")
+        applyReward(Points(-25))
+    } else {
+        combo += 1
+        comboTimer = 2.6
+        if (combo > bestCombo) { bestCombo = combo }
+        val kind = when (kindName) {
+            "GOLD" -> Orb.GOLD
+            "FROST" -> Orb.FROST
+            else -> Orb.EMBER
+        }
+        val gained = kind.points + combo * 2
+        applyReward(Points(gained))
+        if (kind == Orb.FROST) { applyReward(Time(3.0)) }
+        floatText(at, "+" + toString(gained), Palette.accent)
+        playSound("orb", 0.75, 1.0 + combo * 0.04)
+        burst(at, 12, "ember-particle")
+    }
+    emitEvent("orb", orbsCollected)
+    spawnOrb()
+}
+
+fun updateHero(dt: Float) {
+    var moveX = 0.0
+    var moveY = 0.0
+    if (keyDown("left") || keyDown("a")) { moveX -= 1.0 }
+    if (keyDown("right") || keyDown("d")) { moveX += 1.0 }
+    if (keyDown("up") || keyDown("w")) { moveY -= 1.0 }
+    if (keyDown("down") || keyDown("s")) { moveY += 1.0 }
+    val move = Vec2(moveX, moveY)
+    if (move.magnitude() > 0.01) {
+        val facing = move.normalized()
+        facingX = facing.x
+        facingY = facing.y
+        setVelocity(heroId, facing.x * heroSpeed, facing.y * heroSpeed)
+    } else {
+        setVelocity(heroId, 0.0, 0.0)
+    }
+    burstCd = max(0.0, burstCd - dt)
+    if (keyPressed("space") && burstCd <= 0.0) {
+        // Collect burst: vacuum every orb in radius, void included.
+        // Powerful, risky, and exactly the kind of rule that belongs
+        // in gameplay code rather than in the engine.
+        burstCd = burstCooldownSeconds
+        playSound("burst", 0.85, 1.1)
+        burst(heroId.pos(), 26, "ember-particle")
+        emitEvent("burst", combo)
+        for (id in queryEntities("orb")) {
+            if (entityAlive(id) && entityDistance(heroId, id) < burstRadius) {
+                collectOrb(id)
+            }
+        }
+    }
+}
+
+fun updateOrbs(dt: Float) {
+    for (id in queryEntities("orb")) {
+        val bob = entityData(id, "bob")
+        setEntityData(id, "bob", float(bob ?: 0.0) + dt * 3.2)
+        if (entityAlive(id) && entityDistance(heroId, id) < orbRadius) {
+            collectOrb(id)
+        }
+    }
+    for (id in queryEntities("particle")) {
+        val life = float(entityData(id, "life") ?: 0.0) - dt
+        setEntityData(id, "life", life)
+        if (life <= 0.0) {
+            despawnEntity(id)
+        } else {
+            setVelocity(id, entityVx(id) * 0.9, entityVy(id) * 0.9)
+        }
+    }
+    for (id in queryEntities("floattext")) {
+        val life = float(entityData(id, "life") ?: 0.0) - dt
+        setEntityData(id, "life", life)
+        if (life <= 0.0) { despawnEntity(id) }
+    }
+}
+
+fun startRound() {
+    clearEntities("")
+    score = 0
+    orbsCollected = 0
+    combo = 0
+    bestCombo = 0
+    timeLeft = roundSeconds
+    burstCd = 0.0
+    roundsPlayed += 1
+    val tuning = archetype("hero")
+    heroId = spawnEntity("hero", worldWidth / 2.0, worldHeight / 2.0,
+        tuning.size, tuning.size)
+    setSprite(heroId, tuning.sprite)
+    setTag(heroId, "hero")
+    for (i in 0 until orbCount) { spawnOrb() }
+    sceneGo("game")
+    sceneEnter("game")
+    banner(tr("Collect orbs — avoid the void!", "Junta orbes — evita el vacio!"))
+    emitEvent("round-start", roundsPlayed)
+}
+
+fun endRound() {
+    if (score > bestScore) { bestScore = score }
+    playSound("round-end", 0.9, 1.0)
+    emitEvent("round-end", score)
+    saveGame()
+    sceneGo("results")
+    sceneEnter("results")
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 6 — HUD as data. Drawing appends commands to a list the shell
+// renders (GPU in a real app, assertions in tests). No pixels here.
+// ---------------------------------------------------------------------------
+
+fun drawWorld() {
+    drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
+    for (i in 0 until 40) {
+        val x = (i * 173) % 960
+        val y = (i * 97) % 640
+        drawCircle(x * 1.0, y * 1.0, 2.5, "#55ffb347", 1)
+    }
+    drawEntities(5)
+    for (id in queryEntities("orb")) {
+        val bob = sin(float(entityData(id, "bob") ?: 0.0)) * 5.0
+        drawCircle(entityX(id), entityY(id) + bob, 15.0, "#33ffd24d", 4)
+    }
+    for (id in queryEntities("floattext")) {
+        drawText(entityX(id) - 14.0, entityY(id), id.dataText("text"), 17.0,
+            id.dataText("color"), 20)
+    }
+}
+
+fun drawHud() {
+    drawRect(16.0, 16.0, 340.0, 92.0, Palette.panel, 20)
+    drawText(32.0, 48.0, tr("SCORE ", "PUNTOS ") + toString(score), 22.0,
+        Palette.accent, 21)
+    drawText(32.0, 78.0, tr("Orbs ", "Orbes ") + toString(orbsCollected) +
+        "   COMBO x" + toString(combo), 17.0, Palette.text, 21)
+    drawBar(32.0, 88.0, 308.0, 10.0, clamp(timeLeft / roundSeconds, 0.0, 1.0),
+        if (timeLeft < 12.0) { Palette.danger } else { Palette.good },
+        "#2a2340", 21)
+    if (bannerTimer > 0.0) {
+        drawRect(280.0, 120.0, 400.0, 46.0, Palette.panel, 30)
+        drawText(310.0, 150.0, bannerText, 20.0, Palette.accent, 31)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 5 — scenes. Declared in Rotlang with enter/tick/draw blocks;
+// the shell just forwards ticks. `scenePush`/`scenePop` give pause and
+// help overlays without losing the game underneath.
+// ---------------------------------------------------------------------------
+
+scene menu {
+    enter {
+        clearEntities("")
+        bestScore = int(persistGet("bestScore", bestScore))
+        playMusic("menu-theme", 0.45)
+        cameraSet(worldWidth / 2.0, worldHeight / 2.0, 1.0)
+    }
+    tick {
+        if (keyPressed("enter") || keyPressed("space")) { startRound() }
+        if (keyPressed("l")) {
+            language = if (language == 1) { 0 } else { 1 }
+            emitEvent("language", language)
+        }
+        if (keyPressed("m")) {
+            masterVolumeSetting = if (masterVolumeSetting > 0.0) { 0.0 } else { 0.8 }
+            setMasterVolume(masterVolumeSetting)
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
+        drawText(300.0, 200.0, "HELLO, ROTLANG", 56.0, Palette.accent, 10)
+        drawText(300.0, 252.0,
+            tr("A living tutorial in one file", "Un tutorial vivo en un archivo"),
+            22.0, Palette.muted, 10)
+        drawText(340.0, 350.0, tr("ENTER — play", "ENTER — jugar"), 26.0,
+            Palette.text, 10)
+        drawText(300.0, 410.0,
+            tr("Arrows/WASD move · SPACE burst · L language · M mute",
+                "Flechas/WASD mover · ESPACIO explosion · L idioma · M silencio"),
+            18.0, Palette.text, 10)
+        if (bestScore > 0) {
+            drawText(340.0, 490.0, tr("Best score ", "Mejor puntaje ") +
+                toString(bestScore), 20.0, Palette.accent, 10)
+        }
+    }
+}
+
+scene game {
+    enter {
+        setGravity(0.0, 0.0)
+        setWorldBounds(0.0, 0.0, worldWidth, worldHeight)
+        playMusic("tutorial-theme", 0.5)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p")) {
+            scenePush("pause")
+            sceneEnter("pause")
+            return
+        }
+        timeLeft -= dt
+        bannerTimer = max(0.0, bannerTimer - dt)
+        comboTimer -= dt
+        if (comboTimer <= 0.0) { combo = 0 }
+        updateHero(dt)
+        physicsStep(dt)
+        updateOrbs(dt)
+        cameraFollow(entityX(heroId), entityY(heroId), 0.06)
+        if (timeLeft <= 0.0) { endRound() }
+    }
+    draw {
+        drawWorld()
+        drawHud()
+    }
+}
+
+scene pause {
+    enter {
+        playSound("pause", 0.6, 1.0)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("p") || keyPressed("enter")) {
+            scenePop()
+        }
+        if (keyPressed("q")) {
+            saveGame()
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawWorld()
+        drawHud()
+        drawRect(280.0, 200.0, 400.0, 220.0, Palette.panel, 40)
+        drawText(410.0, 280.0, tr("PAUSED", "PAUSA"), 40.0, Palette.text, 41)
+        drawText(350.0, 350.0, tr("ESC — resume    Q — menu",
+            "ESC — seguir    Q — menu"), 19.0, Palette.accent, 41)
+    }
+}
+
+scene results {
+    enter {
+        playMusic("results-theme", 0.55)
+    }
+    tick {
+        if (keyPressed("enter") || keyPressed("space")) { startRound() }
+        if (keyPressed("escape")) {
+            sceneGo("menu")
+            sceneEnter("menu")
+        }
+    }
+    draw {
+        drawRect(0.0, 0.0, worldWidth, worldHeight, Palette.background, 0)
+        drawRect(230.0, 150.0, 500.0, 320.0, Palette.panel, 40)
+        drawText(340.0, 240.0, tr("TIME UP", "FIN DEL TIEMPO"), 44.0,
+            Palette.accent, 41)
+        drawText(340.0, 310.0, tr("Score ", "Puntos ") + toString(score) +
+            "   " + tr("Orbs ", "Orbes ") + toString(orbsCollected),
+            23.0, Palette.text, 41)
+        drawText(340.0, 352.0, tr("Best combo x", "Mejor combo x") +
+            toString(bestCombo) + "   " + tr("Best ", "Mejor ") +
+            toString(bestScore), 20.0, Palette.muted, 41)
+        drawText(300.0, 430.0, tr("ENTER — again    ESC — menu",
+            "ENTER — otra vez    ESC — menu"), 19.0, Palette.accent, 41)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 7 — save data. Versioned key/value; loading an older save
+// fills defaults for new keys, which is the migration. Try it in tests.
+// ---------------------------------------------------------------------------
+
+fun saveGame(): String {
+    saveSetVersion(2)
+    saveSet("bestScore", bestScore)
+    saveSet("roundsPlayed", roundsPlayed)
+    saveSet("language", language)
+    saveSet("masterVolume", masterVolumeSetting)
+    persistSet("bestScore", bestScore)
+    return saveExport()
+}
+
+fun loadGame(text: String): Bool {
+    if (!saveImport(text)) { return false }
+    // saveVersion() is the declared schema; detect the file's era by its keys.
+    migratedFromVersion = if (saveHas("roundsPlayed")) { 2 } else { 1 }
+    if (migratedFromVersion < 2) {
+        emitEvent("save-migrated", migratedFromVersion)
+    }
+    bestScore = int(saveGet("bestScore", 0))
+    roundsPlayed = int(saveGet("roundsPlayed", 0))
+    language = int(saveGet("language", 0))
+    masterVolumeSetting = float(saveGet("masterVolume", 0.8))
+    setMasterVolume(masterVolumeSetting)
+    emitEvent("loaded", bestScore)
+    return true
+}
+
+// Entry points the Kotlin shell calls. Everything else is script-internal.
+fun boot() {
+    saveSetVersion(2)
+    sceneGo("menu")
+    sceneEnter("menu")
+}
+
+fun onTick(dt: Float) {
+    sceneTick(sceneName(), dt)
+    sceneDraw(sceneName())
+}
+
+fun summary(): String {
+    return "scene=" + sceneName() +
+        " score=" + toString(score) +
+        " orbs=" + toString(orbsCollected) +
+        " combo=" + toString(combo) +
+        " time=" + toString(int(timeLeft)) +
+        " best=" + toString(bestScore)
+}
