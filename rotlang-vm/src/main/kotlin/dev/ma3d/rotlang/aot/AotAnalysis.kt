@@ -181,10 +181,15 @@ internal object AotAnalysis {
         lambda: Expr.Lambda,
         globals: Set<String>,
         functions: Set<String>,
+        hostNames: Set<String> = emptySet(),
     ): List<String> {
         val parameters = lambda.parameters.map { it.name }.toSet()
-        return (freeVariables(lambda.body, parameters) - globals - functions - AotRuntime.supportedBuiltins)
-            .sorted()
+        // Builtins, host functions and coroutine intrinsics resolve by
+        // name at the call site, never through a captured cell.
+        return (
+            freeVariables(lambda.body, parameters) - globals - functions -
+                hostNames - AotRuntime.supportedBuiltins - SuspendIntrinsics.ALL.map { it.name }.toSet()
+        ).sorted()
     }
 
     /** Runtime `is` names for a type expression (unions yield several). */
@@ -198,15 +203,103 @@ internal object AotAnalysis {
             is TypeExpr.Variable -> listOf("Any")
         }
 
+    /**
+     * True when the program needs the coroutine scheduler runtime: any
+     * suspend declaration/lambda or unshadowed coroutine intrinsic call.
+     * [hostNames] shadow intrinsics, as do user functions and builtins.
+     */
+    @Suppress("CyclomaticComplexMethod") // exhaustive AST walk
+    public fun usesCoroutines(
+        program: Program,
+        hostNames: Set<String>,
+    ): Boolean {
+        if (program.functions.any { it.suspend }) return true
+        val functionNames = program.functions.map { it.name }.toSet()
+        lateinit var stmtUses: (Stmt) -> Boolean
+
+        fun exprUses(expr: Expr): Boolean =
+            when (expr) {
+                is Expr.Lambda -> expr.suspend || expr.body.any { stmtUses(it) }
+                is Expr.Call ->
+                    (
+                        SuspendIntrinsics.isIntrinsic(expr.name) &&
+                            expr.name !in functionNames &&
+                            expr.name !in hostNames &&
+                            expr.name !in AotRuntime.supportedBuiltins
+                    ) ||
+                        expr.arguments.any { exprUses(it) }
+                is Expr.CallValue -> exprUses(expr.callee) || expr.arguments.any { exprUses(it) }
+                is Expr.ListLiteral -> expr.elements.any { exprUses(it) }
+                is Expr.Spread -> exprUses(expr.expr)
+                is Expr.MapLiteral ->
+                    expr.entries.any { entry ->
+                        (entry.keyExpr?.let { exprUses(it) } ?: false) || exprUses(entry.value)
+                    }
+                is Expr.Range -> exprUses(expr.start) || exprUses(expr.end)
+                is Expr.Unary -> exprUses(expr.operand)
+                is Expr.Binary -> exprUses(expr.left) || exprUses(expr.right)
+                is Expr.Index -> exprUses(expr.target) || exprUses(expr.index)
+                is Expr.SafeIndex -> exprUses(expr.target) || exprUses(expr.index)
+                is Expr.Field -> exprUses(expr.target)
+                is Expr.SafeField -> exprUses(expr.target)
+                is Expr.Ternary ->
+                    exprUses(expr.condition) || exprUses(expr.thenExpr) || exprUses(expr.elseExpr)
+                is Expr.Elvis -> exprUses(expr.left) || exprUses(expr.right)
+                is Expr.IsType -> exprUses(expr.target)
+                is Expr.Match ->
+                    exprUses(expr.subject) ||
+                        expr.branches.any { branch ->
+                            (branch.guard?.let { exprUses(it) } ?: false) ||
+                                (branch.value?.let { exprUses(it) } ?: false) ||
+                                branch.body.any { stmtUses(it) }
+                        }
+                is Expr.Literal, is Expr.Variable -> false
+            }
+        stmtUses = { statement ->
+            when (statement) {
+                is Stmt.Declare -> exprUses(statement.initializer)
+                is Stmt.Assign -> exprUses(statement.value)
+                is Stmt.AssignIndex -> exprUses(statement.index) || exprUses(statement.value)
+                is Stmt.AssignField -> exprUses(statement.value)
+                is Stmt.Expression -> exprUses(statement.expr)
+                is Stmt.If ->
+                    exprUses(statement.condition) ||
+                        statement.thenBody.any { stmtUses(it) } ||
+                        statement.elseBody.any { stmtUses(it) }
+                is Stmt.While ->
+                    exprUses(statement.condition) || statement.body.any { stmtUses(it) }
+                is Stmt.DoWhile ->
+                    statement.body.any { stmtUses(it) } || exprUses(statement.condition)
+                is Stmt.For ->
+                    exprUses(statement.iterable) || statement.body.any { stmtUses(it) }
+                is Stmt.Return -> statement.value?.let { exprUses(it) } ?: false
+                is Stmt.Block -> statement.body.any { stmtUses(it) }
+                is Stmt.TryCatch ->
+                    statement.body.any { stmtUses(it) } ||
+                        statement.catchBody.any { stmtUses(it) }
+                is Stmt.Throw -> exprUses(statement.value)
+                is Stmt.Yield -> exprUses(statement.value)
+                is Stmt.Match ->
+                    exprUses(statement.subject) ||
+                        statement.branches.any { branch ->
+                            (branch.guard?.let { exprUses(it) } ?: false) ||
+                                branch.body.any { stmtUses(it) }
+                        }
+                is Stmt.Break, is Stmt.Continue -> false
+            }
+        }
+        return program.body.any { stmtUses(it) } ||
+            program.functions.any { function -> function.body.any { stmtUses(it) } }
+    }
+
     /** Whole-program subset validation; codegen adds call-site diagnostics. */
-    @Suppress("CyclomaticComplexMethod") // exhaustive AOT subset dispatch over AST node kinds
     public fun validate(program: Program): List<AotDiagnostic> {
         val diagnostics = mutableListOf<AotDiagnostic>()
         for (import in program.imports) {
             diagnostics +=
                 AotDiagnostic(
-                    "import of '${import.module}' is not supported by the AOT prototype yet; " +
-                        "link modules before AOT or use the bytecode export",
+                    "import of '${import.module}' reached the AOT backend unlinked; " +
+                        "use RotlangAot.generateLinked with a module source",
                     import.span,
                 )
         }
@@ -222,155 +315,11 @@ internal object AotAnalysis {
             // Generic type parameters are erased, exactly as in the VM.
         }
 
-        // Suspend functions/lambdas and coroutine intrinsics need the
-        // deterministic scheduler, which has no Rust counterpart yet:
-        // report them instead of silently miscompiling. Generators
-        // (`yield`) are supported: the VM collects eagerly, and so does
-        // the generated Rust.
-        val functionNames = program.functions.map { it.name }.toSet()
-        for (function in program.functions) {
-            if (function.suspend) {
-                diagnostics +=
-                    AotDiagnostic(
-                        "suspend function '${function.name}' is not supported by the AOT " +
-                            "backend yet (no coroutine scheduler in the Rust runtime); " +
-                            "use the bytecode export for coroutine code",
-                        function.span,
-                    )
-            }
-        }
-
-        lateinit var checkSuspendStmt: (Stmt) -> Unit
-
-        fun checkSuspendExpr(expr: Expr) {
-            when (expr) {
-                is Expr.Lambda -> {
-                    if (expr.suspend) {
-                        diagnostics +=
-                            AotDiagnostic(
-                                "suspend lambda is not supported by the AOT backend yet " +
-                                    "(no coroutine scheduler in the Rust runtime)",
-                                expr.span,
-                            )
-                    }
-                    expr.body.forEach { checkSuspendStmt(it) }
-                }
-                is Expr.Call -> {
-                    if (SuspendIntrinsics.isIntrinsic(expr.name) &&
-                        expr.name !in functionNames
-                    ) {
-                        diagnostics +=
-                            AotDiagnostic(
-                                "coroutine intrinsic '${expr.name}' is not supported by " +
-                                    "the AOT backend yet (no coroutine scheduler in the " +
-                                    "Rust runtime)",
-                                expr.span,
-                            )
-                    }
-                    expr.arguments.forEach { checkSuspendExpr(it) }
-                }
-                is Expr.CallValue -> {
-                    checkSuspendExpr(expr.callee)
-                    expr.arguments.forEach { checkSuspendExpr(it) }
-                }
-                is Expr.ListLiteral -> expr.elements.forEach { checkSuspendExpr(it) }
-                is Expr.Spread -> checkSuspendExpr(expr.expr)
-                is Expr.MapLiteral ->
-                    expr.entries.forEach { entry ->
-                        entry.keyExpr?.let { checkSuspendExpr(it) }
-                        checkSuspendExpr(entry.value)
-                    }
-                is Expr.Range -> {
-                    checkSuspendExpr(expr.start)
-                    checkSuspendExpr(expr.end)
-                }
-                is Expr.Unary -> checkSuspendExpr(expr.operand)
-                is Expr.Binary -> {
-                    checkSuspendExpr(expr.left)
-                    checkSuspendExpr(expr.right)
-                }
-                is Expr.Index -> {
-                    checkSuspendExpr(expr.target)
-                    checkSuspendExpr(expr.index)
-                }
-                is Expr.SafeIndex -> {
-                    checkSuspendExpr(expr.target)
-                    checkSuspendExpr(expr.index)
-                }
-                is Expr.Field -> checkSuspendExpr(expr.target)
-                is Expr.SafeField -> checkSuspendExpr(expr.target)
-                is Expr.Ternary -> {
-                    checkSuspendExpr(expr.condition)
-                    checkSuspendExpr(expr.thenExpr)
-                    checkSuspendExpr(expr.elseExpr)
-                }
-                is Expr.Elvis -> {
-                    checkSuspendExpr(expr.left)
-                    checkSuspendExpr(expr.right)
-                }
-                is Expr.IsType -> checkSuspendExpr(expr.target)
-                is Expr.Match -> {
-                    checkSuspendExpr(expr.subject)
-                    for (branch in expr.branches) {
-                        branch.guard?.let { checkSuspendExpr(it) }
-                        branch.value?.let { checkSuspendExpr(it) }
-                        branch.body.forEach { checkSuspendStmt(it) }
-                    }
-                }
-                is Expr.Literal, is Expr.Variable -> Unit
-            }
-        }
-
-        checkSuspendStmt = { statement ->
-            when (statement) {
-                is Stmt.Declare -> checkSuspendExpr(statement.initializer)
-                is Stmt.Assign -> checkSuspendExpr(statement.value)
-                is Stmt.AssignIndex -> {
-                    checkSuspendExpr(statement.index)
-                    checkSuspendExpr(statement.value)
-                }
-                is Stmt.AssignField -> checkSuspendExpr(statement.value)
-                is Stmt.Expression -> checkSuspendExpr(statement.expr)
-                is Stmt.If -> {
-                    checkSuspendExpr(statement.condition)
-                    statement.thenBody.forEach { checkSuspendStmt(it) }
-                    statement.elseBody.forEach { checkSuspendStmt(it) }
-                }
-                is Stmt.While -> {
-                    checkSuspendExpr(statement.condition)
-                    statement.body.forEach { checkSuspendStmt(it) }
-                }
-                is Stmt.DoWhile -> {
-                    statement.body.forEach { checkSuspendStmt(it) }
-                    checkSuspendExpr(statement.condition)
-                }
-                is Stmt.For -> {
-                    checkSuspendExpr(statement.iterable)
-                    statement.body.forEach { checkSuspendStmt(it) }
-                }
-                is Stmt.Return -> statement.value?.let { checkSuspendExpr(it) }
-                is Stmt.Block -> statement.body.forEach { checkSuspendStmt(it) }
-                is Stmt.TryCatch -> {
-                    statement.body.forEach { checkSuspendStmt(it) }
-                    statement.catchBody.forEach { checkSuspendStmt(it) }
-                }
-                is Stmt.Throw -> checkSuspendExpr(statement.value)
-                is Stmt.Yield -> checkSuspendExpr(statement.value)
-                is Stmt.Match -> {
-                    checkSuspendExpr(statement.subject)
-                    for (branch in statement.branches) {
-                        branch.guard?.let { checkSuspendExpr(it) }
-                        branch.value?.let { checkSuspendExpr(it) }
-                        branch.body.forEach { checkSuspendStmt(it) }
-                    }
-                }
-                is Stmt.Break, is Stmt.Continue -> Unit
-            }
-        }
-        program.body.forEach { checkSuspendStmt(it) }
-        for (function in program.functions) {
-            function.body.forEach { checkSuspendStmt(it) }
-        }
+        // Suspend functions/lambdas and coroutine intrinsics compile to
+        // state machines driven by the Rust scheduler port; see
+        // AotSuspend and AotCoroutineRuntime. Generators (`yield`) are
+        // supported eagerly, as in the VM, but never inside suspend
+        // bodies (the checker rejects that combination too).
         return diagnostics
     }
 
