@@ -4,18 +4,18 @@ package dev.ma3d.rotlang.aot
  * Native interop artifacts for the AOT backend: `Cargo.toml`, the C header,
  * and the `extern "C"` shim appended to every generated Rust file.
  *
- * ## How Kotlin reaches the native library (evaluated, none installed)
- * - **C ABI + Panama FFM (JDK 22+)**: no extra dependency, downcalls to
- *   the four functions below. Best fit for desktop JVM; Android has no FFM.
- * - **C ABI + JNA**: mature, Apache-2.0/LGPL dual license; reflection-based
- *   mapping, some per-call overhead, Android support exists but is heavier.
- * - **JNI via the `jni` crate** (MIT/Apache-2.0): generate a Rust shim with
- *   `Java_dev_ma3d_...` exports and call from Kotlin `external fun`. The
- *   right choice for Android (GameActivity) and for rich marshaling later.
- * - **Hand-written JNI** against `jni.h` types: no crate, but the function
- *   table plumbing is exactly the unsafe code the Rust choice avoids.
- * Recommendation: keep this C ABI as the stable boundary; add a `jni`-crate
- * shim generated behind an option when Android AOT export lands.
+ * ## How Kotlin reaches the native library (implemented, wave 6)
+ * The generated Rust also carries a raw-JNI shim (no `jni` crate, no
+ * JNA, no Panama preview API): `Java_dev_ma3d_rotlang_aot_...` exports
+ * for the desktop loader (`dev.ma3d.rotlang.aot.AotNativeLibrary`,
+ * `System.load` + `external fun`) and
+ * `Java_dev_ma3d_platformandroid_...` exports for the Android loader
+ * (`dev.ma3d.platformandroid.AotNativeLibrary`, `System.loadLibrary`
+ * from `jniLibs`). The shim only needs `NewStringUTF` from the JNIEnv
+ * function table (index 167, stable JNI ABI, verified against jni.h),
+ * so the same generated source builds for desktop and Android.
+ * Panama FFM (JDK 22+) and JNA were evaluated and not needed; the C
+ * ABI below remains the stable boundary for non-JVM hosts.
  *
  * ## Gradle/Rust build integration (evaluated, none installed)
  * - **Gobley** (Gradle plugin for Rust + Kotlin Multiplatform, Apache-2.0):
@@ -101,6 +101,19 @@ public object AotFfi {
                byte count needed (excluding the NUL terminator). */
             int32_t ma3d_rot_last_error(char *buffer, size_t capacity);
 
+            /* Host bridge callback: (host id, tagged-JSON args, reply
+               buffer, user data) -> bytes needed for the reply envelope
+               {"ok":tagged} or {"error":message}. Host ids index the
+               export-time host table sorted by name. */
+            typedef int32_t (*ma3d_rot_host_callback)(
+                int32_t host_id, const unsigned char *args_json, size_t args_len,
+                unsigned char *reply_buffer, size_t reply_capacity, void *user_data);
+
+            /* Registers the host callback (NULL clears it). Returns 0.
+               Register before ma3d_rot_init when the initializer calls
+               host functions. Kotlin loaders do this via JNI. */
+            int32_t ma3d_rot_register_host(ma3d_rot_host_callback callback, void *user_data);
+
             #ifdef __cplusplus
             }
             #endif
@@ -110,7 +123,11 @@ public object AotFfi {
     }
 
     /** Rust source of the `extern "C"` shim; [hasMain] gates `call_main`. */
-    internal fun ffiSource(hasMain: Boolean): String {
+    @Suppress("LongMethod") // generated Rust source builder (C ABI + JNI shim in one template)
+    internal fun ffiSource(
+        hasMain: Boolean,
+        hostNames: List<String> = emptyList(),
+    ): String {
         val callMainBody =
             if (hasMain) {
                 """
@@ -184,6 +201,579 @@ public object AotFfi {
                 ROT_LAST_ERROR.with(|cell| rot_ffi_write(&cell.borrow(), buffer, capacity))
             }
 
+
+            // ---- JNI shim: Kotlin loaders (desktop JVM + Android/ART) ----
+            // Raw JNI ABI, no jni crate: the only JNIEnv entry used is
+            // NewStringUTF (function-table index 167, stable since JNI 1.2).
+            // Kotlin side: dev.ma3d.rotlang.aot.AotNativeLibrary (desktop,
+            // System.load) and dev.ma3d.platformandroid.AotNativeLibrary
+            // (Android, System.loadLibrary from jniLibs). callMain replies
+            // are "<status>:<rendered result or error text>".
+
+            type RotJniEnv = *mut *const usize;
+
+            fn rot_jni_modified_utf8(text: &str) -> Vec<u8> {
+                let mut out = Vec::with_capacity(text.len() + 1);
+                let mut units = [0u16; 2];
+                for ch in text.chars() {
+                    for unit in ch.encode_utf16(&mut units) {
+                        let unit = *unit as u32;
+                        if unit == 0 {
+                            out.extend_from_slice(&[0xC0, 0x80]);
+                        } else if unit < 0x80 {
+                            out.push(unit as u8);
+                        } else if unit < 0x800 {
+                            out.push(0xC0 | (unit >> 6) as u8);
+                            out.push(0x80 | (unit & 0x3F) as u8);
+                        } else {
+                            out.push(0xE0 | (unit >> 12) as u8);
+                            out.push(0x80 | ((unit >> 6) & 0x3F) as u8);
+                            out.push(0x80 | (unit & 0x3F) as u8);
+                        }
+                    }
+                }
+                out.push(0);
+                out
+            }
+
+            /// # Safety
+            /// `env` must be a valid JNIEnv pointer from the JVM/ART.
+            unsafe fn rot_jni_new_string(env: RotJniEnv, text: &str) -> *mut std::ffi::c_void {
+                let bytes = rot_jni_modified_utf8(text);
+                let table = *env;
+                let slot = *table.add(167);
+                let new_string_utf: extern "C" fn(RotJniEnv, *const u8) -> *mut std::ffi::c_void =
+                    std::mem::transmute(slot);
+                new_string_utf(env, bytes.as_ptr())
+            }
+
+            fn rot_last_error_text() -> String {
+                let mut buffer = vec![0u8; 65536];
+                let needed = unsafe { ma3d_rot_last_error(buffer.as_mut_ptr(), buffer.len()) };
+                let len = if needed < 0 {
+                    0
+                } else {
+                    (needed as usize).min(buffer.len())
+                };
+                String::from_utf8_lossy(&buffer[..len]).into_owned()
+            }
+
+            fn rot_jni_call_main_encoded() -> String {
+                let mut buffer = vec![0u8; 1 << 20];
+                let status = unsafe { ma3d_rot_call_main(buffer.as_mut_ptr(), buffer.len()) };
+                if status == 0 {
+                    let end = buffer.iter().position(|&byte| byte == 0).unwrap_or(buffer.len());
+                    format!("0:{}", String::from_utf8_lossy(&buffer[..end]))
+                } else {
+                    format!("{}:{}", status, rot_last_error_text())
+                }
+            }
+
+            #[no_mangle]
+            pub extern "C" fn Java_dev_ma3d_rotlang_aot_AotNativeLibrary_nativeAbiVersion(
+                _env: RotJniEnv,
+                _receiver: *mut std::ffi::c_void,
+            ) -> i32 {
+                ma3d_rot_abi_version()
+            }
+
+            #[no_mangle]
+            pub extern "C" fn Java_dev_ma3d_rotlang_aot_AotNativeLibrary_nativeInit(
+                _env: RotJniEnv,
+                _receiver: *mut std::ffi::c_void,
+            ) -> i32 {
+                ma3d_rot_init()
+            }
+
+            /// # Safety
+            /// `env` must be a valid JNIEnv pointer from the JVM/ART.
+            #[no_mangle]
+            pub unsafe extern "C" fn Java_dev_ma3d_rotlang_aot_AotNativeLibrary_nativeCallMain(
+                env: RotJniEnv,
+                _receiver: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void {
+                rot_jni_new_string(env, &rot_jni_call_main_encoded())
+            }
+
+            /// # Safety
+            /// `env` must be a valid JNIEnv pointer from the JVM/ART.
+            #[no_mangle]
+            pub unsafe extern "C" fn Java_dev_ma3d_rotlang_aot_AotNativeLibrary_nativeLastError(
+                env: RotJniEnv,
+                _receiver: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void {
+                rot_jni_new_string(env, &rot_last_error_text())
+            }
+
+            #[no_mangle]
+            pub extern "C" fn Java_dev_ma3d_platformandroid_AotNativeLibrary_nativeAbiVersion(
+                _env: RotJniEnv,
+                _receiver: *mut std::ffi::c_void,
+            ) -> i32 {
+                ma3d_rot_abi_version()
+            }
+
+            #[no_mangle]
+            pub extern "C" fn Java_dev_ma3d_platformandroid_AotNativeLibrary_nativeInit(
+                _env: RotJniEnv,
+                _receiver: *mut std::ffi::c_void,
+            ) -> i32 {
+                ma3d_rot_init()
+            }
+
+            /// # Safety
+            /// `env` must be a valid JNIEnv pointer from the JVM/ART.
+            #[no_mangle]
+            pub unsafe extern "C" fn Java_dev_ma3d_platformandroid_AotNativeLibrary_nativeCallMain(
+                env: RotJniEnv,
+                _receiver: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void {
+                rot_jni_new_string(env, &rot_jni_call_main_encoded())
+            }
+
+            /// # Safety
+            /// `env` must be a valid JNIEnv pointer from the JVM/ART.
+            #[no_mangle]
+            pub unsafe extern "C" fn Java_dev_ma3d_platformandroid_AotNativeLibrary_nativeLastError(
+                env: RotJniEnv,
+                _receiver: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void {
+                rot_jni_new_string(env, &rot_last_error_text())
+            }
+
+            """.trimIndent() + "\n" + hostBridgeSource(hostNames)
+    }
+
+    /**
+     * Rust host bridge: callback table + typed marshaling + JNI trampoline.
+     * [hostNames] is the export-time host table (sorted); index = host id.
+     * See AotHostBridge for the protocol design.
+     */
+    @Suppress("LongMethod") // generated Rust source builder (host bridge template)
+    private fun hostBridgeSource(hostNames: List<String>): String {
+        val names = hostNames.joinToString(", ") { "\"" + it.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" }
+        return """
+            // ---- Host bridge: engine host functions from native code ----
+            // One registered callback serves the whole host table (id =
+            // index into ROT_HOST_NAMES, sorted at export time). Arguments
+            // and results cross as tagged JSON: {"t":type,"v":payload};
+            // the reply envelope is {"ok":tagged} or {"error":message}.
+
+            /// Host table baked in at export time; index = host id.
+            pub static ROT_HOST_NAMES: &[&str] = &[$names];
+
+            /// Callback signature: (host id, args JSON ptr/len, reply
+            /// buffer ptr/capacity, user data) -> bytes needed for reply
+            /// (negative = bridge failure). Write the reply envelope JSON
+            /// into the buffer when it fits; return its full length.
+            pub type RotHostCallback = extern "C" fn(
+                i32,
+                *const u8,
+                usize,
+                *mut u8,
+                usize,
+                *mut std::ffi::c_void,
+            ) -> i32;
+
+            thread_local! {
+                static ROT_HOST_CALLBACK: std::cell::Cell<Option<(RotHostCallback, usize)>> =
+                    std::cell::Cell::new(None);
+            }
+
+            /// Registers the host callback (null clears it). Returns 0.
+            /// The JNI loaders register a trampoline into Kotlin; C hosts
+            /// register their own function. Register before ma3d_rot_init
+            /// when the initializer itself calls host functions.
+            #[no_mangle]
+            pub extern "C" fn ma3d_rot_register_host(
+                callback: Option<RotHostCallback>,
+                user_data: *mut std::ffi::c_void,
+            ) -> i32 {
+                ROT_HOST_CALLBACK.with(|cell| {
+                    cell.set(callback.map(|cb| (cb, user_data as usize)));
+                });
+                0
+            }
+
+            fn rot_host_name(id: i32) -> &'static str {
+                ROT_HOST_NAMES.get(id as usize).copied().unwrap_or("<unknown host>")
+            }
+
+            fn rot_encode_tagged(value: &Value, out: &mut String) -> Result<(), String> {
+                match value {
+                    Value::Int(number) => {
+                        out.push_str(&format!("{{\"t\":\"Int\",\"v\":{}}}", number));
+                    }
+                    Value::Float(number) => {
+                        let text = if number.is_nan() {
+                            "NaN".to_string()
+                        } else if *number == f64::INFINITY {
+                            "inf".to_string()
+                        } else if *number == f64::NEG_INFINITY {
+                            "-inf".to_string()
+                        } else {
+                            format!("{}", number)
+                        };
+                        out.push_str(&format!("{{\"t\":\"Float\",\"v\":{}}}", rot_json_quote(&text)));
+                    }
+                    Value::Bool(flag) => {
+                        out.push_str(&format!("{{\"t\":\"Bool\",\"v\":{}}}", flag));
+                    }
+                    Value::Str(text) => {
+                        out.push_str(&format!("{{\"t\":\"String\",\"v\":{}}}", rot_json_quote(text)));
+                    }
+                    Value::Unit => out.push_str("{\"t\":\"Unit\",\"v\":null}"),
+                    Value::Null => out.push_str("{\"t\":\"Null\",\"v\":null}"),
+                    Value::List(items) => {
+                        out.push_str("{\"t\":\"List\",\"v\":[");
+                        for (index, item) in items.iter().enumerate() {
+                            if index > 0 {
+                                out.push(',');
+                            }
+                            rot_encode_tagged(item, out)?;
+                        }
+                        out.push_str("]}");
+                    }
+                    Value::Map(entries) => {
+                        out.push_str("{\"t\":\"Map\",\"v\":{");
+                        for (index, (key, entry)) in entries.iter().enumerate() {
+                            if index > 0 {
+                                out.push(',');
+                            }
+                            out.push_str(&rot_json_quote(key));
+                            out.push(':');
+                            rot_encode_tagged(entry, out)?;
+                        }
+                        out.push_str("}}");
+                    }
+                    Value::Fn(_) => {
+                        return Err(
+                            "Function values cannot cross the AOT host bridge".to_string()
+                        );
+                    }
+                }
+                Ok(())
+            }
+
+            fn rot_host_map_get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+                if let Value::Map(entries) = value {
+                    entries.iter().find(|(k, _)| &**k == key).map(|(_, v)| v)
+                } else {
+                    None
+                }
+            }
+
+            fn rot_decode_tagged(value: &Value) -> Result<Value, String> {
+                let tag = match rot_host_map_get(value, "t") {
+                    Some(Value::Str(text)) => text.to_string(),
+                    _ => return Err("malformed tagged host value".to_string()),
+                };
+                let payload = rot_host_map_get(value, "v")
+                    .ok_or_else(|| "malformed tagged host value".to_string())?;
+                match (tag.as_str(), payload) {
+                    ("Int", Value::Int(number)) => Ok(Value::Int(*number)),
+                    ("Float", Value::Str(text)) => text
+                        .parse::<f64>()
+                        .map(Value::Float)
+                        .map_err(|_| format!("malformed host Float payload '{}'", text)),
+                    ("Bool", Value::Bool(flag)) => Ok(Value::Bool(*flag)),
+                    ("String", Value::Str(text)) => Ok(Value::Str(text.clone())),
+                    ("Unit", _) => Ok(Value::Unit),
+                    ("Null", _) => Ok(Value::Null),
+                    ("List", Value::List(items)) => {
+                        let mut decoded = Vec::with_capacity(items.len());
+                        for item in items.iter() {
+                            decoded.push(rot_decode_tagged(item)?);
+                        }
+                        Ok(rot_list(decoded))
+                    }
+                    ("Map", Value::Map(entries)) => {
+                        let mut decoded = Vec::with_capacity(entries.len());
+                        for (key, entry) in entries.iter() {
+                            decoded.push((key.clone(), rot_decode_tagged(entry)?));
+                        }
+                        Ok(rot_map(decoded))
+                    }
+                    _ => Err(format!("malformed tagged host value of type '{}'", tag)),
+                }
+            }
+
+            /// Calls host function [id] through the registered callback.
+            pub fn rot_host_call(id: i32, args: &[Value]) -> R {
+                let name = rot_host_name(id);
+                let registered = ROT_HOST_CALLBACK.with(|cell| cell.get());
+                let (callback, user_data) = match registered {
+                    Some(pair) => pair,
+                    None => {
+                        return Err(rot_error(
+                            "host",
+                            format!(
+                                "host function '{}' called but no host callback is registered; \
+                                 register one before init (AotNativeLibrary.registerHost)",
+                                name
+                            ),
+                        ));
+                    }
+                };
+                let mut args_json = String::from("[");
+                for (index, arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        args_json.push(',');
+                    }
+                    if let Err(message) = rot_encode_tagged(arg, &mut args_json) {
+                        return Err(rot_error("host", format!("host function '{}': {}", name, message)));
+                    }
+                }
+                args_json.push(']');
+                let mut capacity = 65536usize;
+                let reply = loop {
+                    let mut buffer = vec![0u8; capacity];
+                    let needed = callback(
+                        id,
+                        args_json.as_ptr(),
+                        args_json.len(),
+                        buffer.as_mut_ptr(),
+                        buffer.len(),
+                        user_data as *mut std::ffi::c_void,
+                    );
+                    if needed < 0 {
+                        return Err(rot_error(
+                            "host",
+                            format!("host bridge failure calling '{}'", name),
+                        ));
+                    }
+                    if (needed as usize) <= buffer.len() {
+                        buffer.truncate(needed as usize);
+                        break String::from_utf8_lossy(&buffer).into_owned();
+                    }
+                    if needed as usize > 64 * 1024 * 1024 {
+                        return Err(rot_error(
+                            "host",
+                            format!("host function '{}' reply exceeds 64 MiB", name),
+                        ));
+                    }
+                    capacity = needed as usize;
+                };
+                let envelope = rot_json_parse(&reply).map_err(|message| {
+                    rot_error("host", format!("host function '{}': malformed reply: {}", name, message))
+                })?;
+                if let Some(error) = rot_host_map_get(&envelope, "error") {
+                    let message = match error {
+                        Value::Str(text) => text.to_string(),
+                        other => rot_render(other),
+                    };
+                    return Err(rot_error("host", message));
+                }
+                match rot_host_map_get(&envelope, "ok") {
+                    Some(tagged) => rot_decode_tagged(tagged)
+                        .map_err(|message| rot_error("host", format!("host function '{}': {}", name, message))),
+                    None => Err(rot_error(
+                        "host",
+                        format!("host function '{}': reply has neither ok nor error", name),
+                    )),
+                }
+            }
+
+            // ---- JNI host trampoline: native -> Kotlin hostDispatch ----
+            // JNI_OnLoad stores the JavaVM; nativeRegisterHost stores a
+            // global ref to the loader instance plus its hostDispatch
+            // method id, and registers the trampoline as the host
+            // callback. Table indices are the stable JNI ABI (jni.h):
+            // GetObjectClass 31, GetMethodID 33, CallObjectMethodA 36,
+            // NewGlobalRef 21, NewStringUTF 167, GetStringUTFChars 169,
+            // ReleaseStringUTFChars 170, ExceptionCheck 228,
+            // ExceptionClear 17; JavaVM GetEnv 6, AttachCurrentThread 4.
+
+            static ROT_JAVA_VM: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            static ROT_HOST_TARGET: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            static ROT_HOST_METHOD: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+
+            /// Called by the JVM/ART when the library is loaded.
+            ///
+            /// # Safety
+            /// `vm` must be the JavaVM pointer passed by the JVM/ART.
+            #[no_mangle]
+            pub unsafe extern "C" fn JNI_OnLoad(
+                vm: *mut std::ffi::c_void,
+                _reserved: *mut std::ffi::c_void,
+            ) -> i32 {
+                ROT_JAVA_VM.store(vm as usize, std::sync::atomic::Ordering::SeqCst);
+                0x0001_0006 // JNI_VERSION_1_6
+            }
+
+            unsafe fn rot_jni_table_fn(env: RotJniEnv, index: usize) -> usize {
+                *(*env).add(index)
+            }
+
+            unsafe fn rot_jni_env() -> Option<RotJniEnv> {
+                let vm = ROT_JAVA_VM.load(std::sync::atomic::Ordering::SeqCst)
+                    as *mut *const usize;
+                if vm.is_null() {
+                    return None;
+                }
+                let table = *vm;
+                let get_env: extern "C" fn(*mut *const usize, *mut RotJniEnv, i32) -> i32 =
+                    std::mem::transmute(*table.add(6));
+                let mut env: RotJniEnv = std::ptr::null_mut();
+                if get_env(vm, &mut env, 0x0001_0006) == 0 && !env.is_null() {
+                    return Some(env);
+                }
+                let attach: extern "C" fn(
+                    *mut *const usize,
+                    *mut RotJniEnv,
+                    *mut std::ffi::c_void,
+                ) -> i32 = std::mem::transmute(*table.add(4));
+                if attach(vm, &mut env, std::ptr::null_mut()) == 0 && !env.is_null() {
+                    return Some(env);
+                }
+                None
+            }
+
+            extern "C" fn rot_jni_host_trampoline(
+                id: i32,
+                args_ptr: *const u8,
+                args_len: usize,
+                out_ptr: *mut u8,
+                out_capacity: usize,
+                _user_data: *mut std::ffi::c_void,
+            ) -> i32 {
+                let reply = unsafe { rot_jni_dispatch_host(id, args_ptr, args_len) };
+                let bytes = reply.as_bytes();
+                let writable = bytes.len().min(out_capacity);
+                if writable > 0 && !out_ptr.is_null() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, writable);
+                    }
+                }
+                bytes.len() as i32
+            }
+
+            unsafe fn rot_jni_dispatch_host(id: i32, args_ptr: *const u8, args_len: usize) -> String {
+                let failure = |message: &str| {
+                    format!("{{\"error\":{}}}", rot_json_quote(message))
+                };
+                let env = match rot_jni_env() {
+                    Some(env) => env,
+                    None => return failure("host bridge: no JNIEnv available"),
+                };
+                let target = ROT_HOST_TARGET.load(std::sync::atomic::Ordering::SeqCst)
+                    as *mut std::ffi::c_void;
+                let method = ROT_HOST_METHOD.load(std::sync::atomic::Ordering::SeqCst)
+                    as *mut std::ffi::c_void;
+                if target.is_null() || method.is_null() {
+                    return failure("host bridge: Kotlin host target not registered");
+                }
+                let args_text = if args_ptr.is_null() {
+                    "[]".to_string()
+                } else {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(args_ptr, args_len))
+                        .into_owned()
+                };
+                let args_string = rot_jni_new_string(env, &args_text);
+                // jvalue array: jint id (low 4 bytes of slot 0), jobject.
+                let mut jargs: [usize; 2] = [id as u32 as usize, args_string as usize];
+                let call: extern "C" fn(
+                    RotJniEnv,
+                    *mut std::ffi::c_void,
+                    *mut std::ffi::c_void,
+                    *mut usize,
+                ) -> *mut std::ffi::c_void =
+                    std::mem::transmute(rot_jni_table_fn(env, 36));
+                let result = call(env, target, method, jargs.as_mut_ptr());
+                let exception_check: extern "C" fn(RotJniEnv) -> u8 =
+                    std::mem::transmute(rot_jni_table_fn(env, 228));
+                if exception_check(env) != 0 {
+                    let exception_clear: extern "C" fn(RotJniEnv) =
+                        std::mem::transmute(rot_jni_table_fn(env, 17));
+                    exception_clear(env);
+                    return failure("host bridge: Kotlin hostDispatch threw");
+                }
+                if result.is_null() {
+                    return failure("host bridge: Kotlin hostDispatch returned null");
+                }
+                let get_chars: extern "C" fn(
+                    RotJniEnv,
+                    *mut std::ffi::c_void,
+                    *mut u8,
+                ) -> *const u8 = std::mem::transmute(rot_jni_table_fn(env, 169));
+                let chars = get_chars(env, result, std::ptr::null_mut());
+                if chars.is_null() {
+                    return failure("host bridge: could not read Kotlin reply");
+                }
+                let mut len = 0usize;
+                while *chars.add(len) != 0 {
+                    len += 1;
+                }
+                // NewStringUTF/GetStringUTFChars use modified UTF-8; the
+                // reply JSON is ASCII-escaped by the Kotlin encoder except
+                // for raw string payloads, which round-trip for the BMP.
+                let text = String::from_utf8_lossy(std::slice::from_raw_parts(chars, len))
+                    .into_owned();
+                let release: extern "C" fn(RotJniEnv, *mut std::ffi::c_void, *const u8) =
+                    std::mem::transmute(rot_jni_table_fn(env, 170));
+                release(env, result, chars);
+                text
+            }
+
+            unsafe fn rot_jni_register_host_target(
+                env: RotJniEnv,
+                receiver: *mut std::ffi::c_void,
+            ) -> i32 {
+                let get_class: extern "C" fn(RotJniEnv, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+                    std::mem::transmute(rot_jni_table_fn(env, 31));
+                let class = get_class(env, receiver);
+                if class.is_null() {
+                    return 1;
+                }
+                let get_method: extern "C" fn(
+                    RotJniEnv,
+                    *mut std::ffi::c_void,
+                    *const u8,
+                    *const u8,
+                ) -> *mut std::ffi::c_void =
+                    std::mem::transmute(rot_jni_table_fn(env, 33));
+                let method = get_method(
+                    env,
+                    class,
+                    b"hostDispatch\0".as_ptr(),
+                    b"(ILjava/lang/String;)Ljava/lang/String;\0".as_ptr(),
+                );
+                if method.is_null() {
+                    return 2;
+                }
+                let new_global: extern "C" fn(RotJniEnv, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+                    std::mem::transmute(rot_jni_table_fn(env, 21));
+                let global = new_global(env, receiver);
+                if global.is_null() {
+                    return 3;
+                }
+                ROT_HOST_TARGET.store(global as usize, std::sync::atomic::Ordering::SeqCst);
+                ROT_HOST_METHOD.store(method as usize, std::sync::atomic::Ordering::SeqCst);
+                ma3d_rot_register_host(Some(rot_jni_host_trampoline), std::ptr::null_mut())
+            }
+
+            /// # Safety
+            /// `env` must be a valid JNIEnv pointer from the JVM/ART.
+            #[no_mangle]
+            pub unsafe extern "C" fn Java_dev_ma3d_rotlang_aot_AotNativeLibrary_nativeRegisterHost(
+                env: RotJniEnv,
+                receiver: *mut std::ffi::c_void,
+            ) -> i32 {
+                rot_jni_register_host_target(env, receiver)
+            }
+
+            /// # Safety
+            /// `env` must be a valid JNIEnv pointer from the JVM/ART.
+            #[no_mangle]
+            pub unsafe extern "C" fn Java_dev_ma3d_platformandroid_AotNativeLibrary_nativeRegisterHost(
+                env: RotJniEnv,
+                receiver: *mut std::ffi::c_void,
+            ) -> i32 {
+                rot_jni_register_host_target(env, receiver)
+            }
             """.trimIndent() + "\n"
     }
 }
