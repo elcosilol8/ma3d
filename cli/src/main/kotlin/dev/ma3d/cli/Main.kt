@@ -82,6 +82,9 @@ public object Ma3dCli {
             "lock" -> ProjectCommands.lockProject(commandArgs, workingDir, json)
             "migrate" -> ProjectCommands.migrateProject(commandArgs, workingDir, json)
             "info" -> ProjectCommands.infoProject(commandArgs, workingDir, json)
+            "registry" -> Wave6Commands.registry(commandArgs, workingDir, json)
+            "migrate-api" -> Wave6Commands.migrateApi(commandArgs, workingDir, json)
+            "fuzz" -> Wave6Commands.fuzz(commandArgs, json)
             "rot" -> RotlangCommands.run(commandArgs, workingDir, stdin)
             "fmt", "test", "docs", "examples", "repl", "disasm", "transpile" ->
                 RotlangCommands.run(rest, workingDir, stdin)

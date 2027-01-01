@@ -177,6 +177,8 @@ public class LspSession(
             "callHierarchy/outgoingCalls" -> outgoingCalls(id, params)
             "textDocument/documentLink" -> documentLinks(id, params)
             "textDocument/selectionRange" -> selectionRanges(id, params)
+            "textDocument/codeLens" -> codeLenses(id, params)
+            "workspace/symbol" -> workspaceSymbols(id, params)
             else -> null
         }
 
@@ -248,6 +250,7 @@ public class LspSession(
             "documentRangeFormattingProvider" to JsonValue.Bool(true),
             "foldingRangeProvider" to JsonValue.Bool(true),
             "inlayHintProvider" to JsonValue.Bool(true),
+            "codeLensProvider" to jsonObj("resolveProvider" to JsonValue.Bool(false)),
             "callHierarchyProvider" to JsonValue.Bool(true),
             "documentLinkProvider" to jsonObj("resolveProvider" to JsonValue.Bool(false)),
             "selectionRangeProvider" to JsonValue.Bool(true),
@@ -404,6 +407,79 @@ public class LspSession(
                 }
         return listOf(resultResponse(id ?: JsonValue.Null, JsonValue.Arr(hints)))
     }
+
+    /** Code lenses (references/run/test) from the wave-6 semantic model. */
+    private fun codeLenses(
+        id: JsonValue?,
+        params: JsonValue,
+    ): List<String> {
+        val uri =
+            params.member("textDocument")?.member("uri")?.asString()
+                ?: return listOf(errorResponse(id ?: JsonValue.Null, INVALID_PARAMS, "Missing textDocument.uri"))
+        val text = store.get(uri)?.text ?: return listOf(resultResponse(id ?: JsonValue.Null, JsonValue.Arr(emptyList())))
+        val lenses =
+            CodeLenses.lenses(text).map { lens ->
+                jsonObj(
+                    "range" to sourceRangeJson(lens.range),
+                    "command" to
+                        jsonObj(
+                            "title" to JsonValue.Str(lens.title),
+                            "command" to JsonValue.Str(lens.command),
+                            "arguments" to jsonStrings(lens.arguments),
+                        ),
+                )
+            }
+        return listOf(resultResponse(id ?: JsonValue.Null, JsonValue.Arr(lenses)))
+    }
+
+    /** Fuzzy workspace symbol search over open documents (wave-6 model). */
+    private fun workspaceSymbols(
+        id: JsonValue?,
+        params: JsonValue,
+    ): List<String> {
+        val query = params.member("query")?.asString() ?: ""
+        val files = store.uris().mapNotNull { uri -> store.get(uri)?.text?.let { uri to it } }.toMap()
+        val symbols =
+            WorkspaceSymbols.search(files, query).map { symbol ->
+                val entries =
+                    mutableListOf(
+                        "name" to JsonValue.Str(symbol.name),
+                        "kind" to JsonValue.Num(symbolKindNumber(symbol.kind).toLong()),
+                        "location" to
+                            jsonObj(
+                                "uri" to JsonValue.Str(symbol.uri),
+                                "range" to sourceRangeJson(symbol.range),
+                            ),
+                    )
+                symbol.containerName?.let { entries += "containerName" to JsonValue.Str(it) }
+                JsonValue.Obj(entries)
+            }
+        return listOf(resultResponse(id ?: JsonValue.Null, JsonValue.Arr(symbols)))
+    }
+
+    private fun sourceRangeJson(range: SourceRange): JsonValue =
+        jsonObj(
+            "start" to
+                jsonObj(
+                    "line" to JsonValue.Num(range.start.line.toLong()),
+                    "character" to JsonValue.Num(range.start.character.toLong()),
+                ),
+            "end" to
+                jsonObj(
+                    "line" to JsonValue.Num(range.end.line.toLong()),
+                    "character" to JsonValue.Num(range.end.character.toLong()),
+                ),
+        )
+
+    private fun symbolKindNumber(kind: String): Int =
+        when (kind) {
+            "class" -> 5
+            "interface" -> 11
+            "object" -> 19
+            "enum" -> 10
+            "function" -> 12
+            else -> 13
+        }
 
     private fun documentHighlights(
         id: JsonValue?,
