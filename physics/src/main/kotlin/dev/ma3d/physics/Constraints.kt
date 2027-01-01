@@ -73,36 +73,42 @@ internal object JointMath {
         return body.inverseMass + direction.dot(angular)
     }
 
+    /** Inputs for [solvePointAxis]: bodies, anchors, axis and bias terms. */
+    public data class PointAxisInput(
+        public val a: RigidBody3D,
+        public val b: RigidBody3D,
+        public val anchorA: Vec3,
+        public val anchorB: Vec3,
+        public val direction: Vec3,
+        public val targetSpeed: Float,
+        public val positionError: Float,
+        public val dt: Float,
+        public val maxImpulse: Float = Float.POSITIVE_INFINITY,
+        public val beta: Float = BETA,
+    )
+
     /**
      * Solves one scalar point constraint: drives the relative point velocity
-     * along [direction] (unit) toward [targetSpeed] while correcting
-     * [positionError] (signed, same convention: positive error needs the
-     * relative velocity to decrease). Returns the impulse magnitude applied.
+     * along the input direction (unit) toward its target speed while
+     * correcting its position error (signed, same convention: positive error
+     * needs the relative velocity to decrease). Returns the impulse
+     * magnitude applied.
      */
-    public fun solvePointAxis(
-        a: RigidBody3D,
-        b: RigidBody3D,
-        anchorA: Vec3,
-        anchorB: Vec3,
-        direction: Vec3,
-        targetSpeed: Float,
-        positionError: Float,
-        dt: Float,
-        maxImpulse: Float = Float.POSITIVE_INFINITY,
-        beta: Float = BETA,
-    ): Float {
+    public fun solvePointAxis(input: PointAxisInput): Float {
         val denom =
-            inverseEffectiveMass(a, anchorA, direction) +
-                inverseEffectiveMass(b, anchorB, direction)
+            inverseEffectiveMass(input.a, input.anchorA, input.direction) +
+                inverseEffectiveMass(input.b, input.anchorB, input.direction)
         if (denom <= 0f) return 0f
-        val relativeSpeed = (b.pointVelocity(anchorB) - a.pointVelocity(anchorA)).dot(direction)
-        val bias = beta * positionError / dt
-        var lambda = -(relativeSpeed - targetSpeed + bias) / denom
-        if (lambda > maxImpulse) lambda = maxImpulse
-        if (lambda < -maxImpulse) lambda = -maxImpulse
-        val impulse = direction * lambda
-        b.applyImpulseAtPoint(impulse, anchorB)
-        a.applyImpulseAtPoint(-impulse, anchorA)
+        val relativeSpeed =
+            (input.b.pointVelocity(input.anchorB) - input.a.pointVelocity(input.anchorA))
+                .dot(input.direction)
+        val bias = input.beta * input.positionError / input.dt
+        var lambda = -(relativeSpeed - input.targetSpeed + bias) / denom
+        if (lambda > input.maxImpulse) lambda = input.maxImpulse
+        if (lambda < -input.maxImpulse) lambda = -input.maxImpulse
+        val impulse = input.direction * lambda
+        input.b.applyImpulseAtPoint(impulse, input.anchorB)
+        input.a.applyImpulseAtPoint(-impulse, input.anchorA)
         return abs(lambda)
     }
 
@@ -305,15 +311,17 @@ public class DistanceJoint(
             }
         val impulse =
             JointMath.solvePointAxis(
-                bodyA,
-                bodyB,
-                anchorA,
-                anchorB,
-                direction,
-                targetSpeed = 0f,
-                positionError = positionError * stiffness,
-                dt = dt,
-                beta = JointMath.BETA * stiffness,
+                JointMath.PointAxisInput(
+                    bodyA,
+                    bodyB,
+                    anchorA,
+                    anchorB,
+                    direction,
+                    targetSpeed = 0f,
+                    positionError = positionError * stiffness,
+                    dt = dt,
+                    beta = JointMath.BETA * stiffness,
+                ),
             )
         recordImpulse(impulse)
     }
@@ -367,14 +375,16 @@ public class BallSocketJoint(
         for (i in 0..2) {
             total +=
                 JointMath.solvePointAxis(
-                    bodyA,
-                    bodyB,
-                    anchorA,
-                    anchorB,
-                    axes[i],
-                    0f,
-                    errors[i],
-                    dt,
+                    JointMath.PointAxisInput(
+                        bodyA,
+                        bodyB,
+                        anchorA,
+                        anchorB,
+                        axes[i],
+                        0f,
+                        errors[i],
+                        dt,
+                    ),
                 )
         }
         recordImpulse(total)
@@ -464,14 +474,16 @@ public class HingeJoint(
         for (i in 0..2) {
             total +=
                 JointMath.solvePointAxis(
-                    bodyA,
-                    bodyB,
-                    anchorA,
-                    anchorB,
-                    axes[i],
-                    0f,
-                    errors[i],
-                    dt,
+                    JointMath.PointAxisInput(
+                        bodyA,
+                        bodyB,
+                        anchorA,
+                        anchorB,
+                        axes[i],
+                        0f,
+                        errors[i],
+                        dt,
+                    ),
                 )
         }
         // 2) Axis alignment: kill relative angular velocity perpendicular to
@@ -628,14 +640,16 @@ public class SliderJoint(
         for (perp in listOf(u, v)) {
             total +=
                 JointMath.solvePointAxis(
-                    bodyA,
-                    bodyB,
-                    anchorA,
-                    anchorB,
-                    perp,
-                    0f,
-                    delta.dot(perp),
-                    dt,
+                    JointMath.PointAxisInput(
+                        bodyA,
+                        bodyB,
+                        anchorA,
+                        anchorB,
+                        perp,
+                        0f,
+                        delta.dot(perp),
+                        dt,
+                    ),
                 )
         }
         // Lock relative orientation.
@@ -652,39 +666,45 @@ public class SliderJoint(
             hasLimits && t < minTranslation ->
                 total +=
                     JointMath.solvePointAxis(
-                        bodyA,
-                        bodyB,
-                        anchorA,
-                        anchorB,
-                        axis,
-                        0f,
-                        t - minTranslation,
-                        dt,
+                        JointMath.PointAxisInput(
+                            bodyA,
+                            bodyB,
+                            anchorA,
+                            anchorB,
+                            axis,
+                            0f,
+                            t - minTranslation,
+                            dt,
+                        ),
                     )
             hasLimits && t > maxTranslation ->
                 total +=
                     JointMath.solvePointAxis(
-                        bodyA,
-                        bodyB,
-                        anchorA,
-                        anchorB,
-                        axis,
-                        0f,
-                        t - maxTranslation,
-                        dt,
+                        JointMath.PointAxisInput(
+                            bodyA,
+                            bodyB,
+                            anchorA,
+                            anchorB,
+                            axis,
+                            0f,
+                            t - maxTranslation,
+                            dt,
+                        ),
                     )
             motorMaxImpulse > 0f ->
                 total +=
                     JointMath.solvePointAxis(
-                        bodyA,
-                        bodyB,
-                        anchorA,
-                        anchorB,
-                        axis,
-                        motorTargetSpeed,
-                        0f,
-                        dt,
-                        maxImpulse = motorMaxImpulse,
+                        JointMath.PointAxisInput(
+                            bodyA,
+                            bodyB,
+                            anchorA,
+                            anchorB,
+                            axis,
+                            motorTargetSpeed,
+                            0f,
+                            dt,
+                            maxImpulse = motorMaxImpulse,
+                        ),
                     )
         }
         recordImpulse(total)
@@ -732,15 +752,17 @@ public class FixedJoint(
         for (i in 0..2) {
             total +=
                 JointMath.solvePointAxis(
-                    bodyA,
-                    bodyB,
-                    anchorA,
-                    anchorB,
-                    axes[i],
-                    0f,
-                    errors[i] * strength,
-                    dt,
-                    beta = JointMath.BETA * strength,
+                    JointMath.PointAxisInput(
+                        bodyA,
+                        bodyB,
+                        anchorA,
+                        anchorB,
+                        axes[i],
+                        0f,
+                        errors[i] * strength,
+                        dt,
+                        beta = JointMath.BETA * strength,
+                    ),
                 )
         }
         total +=
@@ -807,14 +829,16 @@ public class ConeTwistJoint(
         for (i in 0..2) {
             total +=
                 JointMath.solvePointAxis(
-                    bodyA,
-                    bodyB,
-                    anchorA,
-                    anchorB,
-                    axes[i],
-                    0f,
-                    errors[i],
-                    dt,
+                    JointMath.PointAxisInput(
+                        bodyA,
+                        bodyB,
+                        anchorA,
+                        anchorB,
+                        axes[i],
+                        0f,
+                        errors[i],
+                        dt,
+                    ),
                 )
         }
         val swing = swingAngle()
