@@ -762,9 +762,21 @@ public object KotlinTranspiler {
                 "float" -> asDouble(args[0])
                 "bool" -> args[0] != null && args[0] != false
                 "abs" -> if (args[0] is Double) Math.abs(asDouble(args[0])) else Math.abs(asLong(args[0]))
-                "min" -> numeric(args[0], args[1]) { a, b -> Math.min(a, b) }
-                "max" -> numeric(args[0], args[1]) { a, b -> Math.max(a, b) }
-                "clamp" -> numeric(args[0], args[1]) { a, lo -> Math.max(lo, Math.min(a, asDouble(args[2]))) }
+                "min" -> if (args[0] is Long && args[1] is Long) {
+                    Math.min(args[0] as Long, args[1] as Long)
+                } else {
+                    Math.min(asDouble(args[0]), asDouble(args[1]))
+                }
+                "max" -> if (args[0] is Long && args[1] is Long) {
+                    Math.max(args[0] as Long, args[1] as Long)
+                } else {
+                    Math.max(asDouble(args[0]), asDouble(args[1]))
+                }
+                "clamp" -> if (args.all { it is Long }) {
+                    (args[0] as Long).coerceIn(args[1] as Long, args[2] as Long)
+                } else {
+                    asDouble(args[0]).coerceIn(asDouble(args[1]), asDouble(args[2]))
+                }
                 "sqrt" -> Math.sqrt(asDouble(args[0]))
                 "floor" -> Math.floor(asDouble(args[0])).toLong()
                 "ceil" -> Math.ceil(asDouble(args[0])).toLong()
