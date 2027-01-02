@@ -42,3 +42,53 @@ cargo build --release -p ma3d-native --manifest-path native/Cargo.toml
 CI corre fmt/clippy/tests en Ubuntu, Windows y macOS, buildea las
 ABI de Android y carga la librería desde los bindings Kotlin como
 test JNI de ida y vuelta.
+
+## Por qué Rust, por qué Kotlin queda
+
+El reparto sigue al trabajo, no a la moda. El núcleo caliente es
+código numérico denso, sensible a caché y determinista — iteración
+de arquetipos, broadphase/narrowphase, robo de jobs, DSP, codecs —
+donde Rust da velocidad nativa con seguridad de memoria y sin
+pausas de GC, y donde el export AOT ya compila Rotlang a Rust, así
+un solo lenguaje nativo sirve para ambos. Kotlin se queda con todo
+lo que gana del ecosistema JVM y la iteración rápida: Studio (UI
+Compose), el toolchain, el plugin Gradle, el LSP y la superficie de
+API host que llama el código de juego. El desarrollador nunca elige
+entre ellos: la lógica de juego es Rotlang, punto — no hay segundo
+camino de extensiones, ni API de plugins C++, ni gameplay en Kotlin.
+
+## El contrato de frontera
+
+- **Por lotes, nunca por entidad.** Los cruces JNI ocurren por frame
+  o por lote de jobs (un paso de física entero, una draw list
+  entera, un bloque de audio entero). Un cruce por entidad se comería
+  la ganancia en marshaling.
+- **Una tabla de callbacks.** Las host functions son ids en una tabla
+  estable (`ROT_HOST_NAMES`), compartida por la VM, la librería AOT
+  y el núcleo nativo; funciones host nuevas son ids nuevos, no
+  exports nuevos.
+- **Solo errores tipados.** Cruzan códigos de estado más texto de
+  último error; un panic Rust es un bug, atrapado en la frontera y
+  reportado como falla tipada, nunca desenrollado dentro de la JVM.
+- **El determinismo es la vara de equivalencia.** Simulación de
+  pasos fijos, streams RNG con semilla y orden de iteración
+  determinista deben producir hashes de estado idénticos en la
+  referencia Kotlin y el núcleo Rust; los vectores compartidos de
+  `native/equivalence/` son el contrato, corridos en CI en cada OS.
+- **El fallback es una función.** Una librería nativa ausente o
+  incompatible degrada a Kotlin puro con razón tipada registrada
+  (`ma3d doctor` reporta qué núcleo está activo). Publicar nunca
+  depende de que el `.so` cargue.
+
+## Orden de carriles y estado actual
+
+Los carriles migran en orden de dependencia — ECS + jobs primero
+(todo lo demás se apoya en ellos), física 2D determinista después,
+renderer último (tiene la mayor superficie de plataforma). La oleada
+7 entregó el workspace Cargo (9 crates, solo std), la ABI C + shim
+JNI crudo, bindings Kotlin y vectores de equivalencia; las
+implementaciones Kotlin siguen siendo default y referencia hasta que
+las puertas de equivalencia y benchmark de cada carril pasen. Los
+límites declarados (velocidad de física densa, Android en
+dispositivo real, comportamiento en GPU real) viven en
+`docs/es/limites-honestos.md`.
