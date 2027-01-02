@@ -50,6 +50,7 @@ public object Ma3dCli {
         return finish(command, commandArgs, workingDir, json, result)
     }
 
+    @Suppress("CyclomaticComplexMethod") // flat command dispatch table
     private fun dispatch(
         command: String,
         commandArgs: List<String>,
@@ -78,6 +79,12 @@ public object Ma3dCli {
             "audit" -> Wave7Commands.audit(commandArgs, workingDir, json)
             "migrate-api" -> Wave6Commands.migrateApi(commandArgs, workingDir, json)
             "fuzz" -> Wave6Commands.fuzz(commandArgs, json)
+            "completions" -> Wave8Commands.completions(commandArgs, json)
+            "stats" -> Wave8Commands.stats(commandArgs, workingDir, json)
+            "graph" -> Wave8Commands.graph(commandArgs, workingDir, json)
+            "verify" -> Wave8Commands.verify(commandArgs, workingDir, json)
+            "export-plan" -> Wave8Commands.exportPlan(commandArgs, workingDir, json)
+            "templates" -> Wave8Commands.templates(commandArgs, json)
             "rot" -> RotlangCommands.run(commandArgs, workingDir, stdin)
             "fmt", "test", "docs", "examples", "repl", "disasm", "transpile" ->
                 RotlangCommands.run(rest, workingDir, stdin)

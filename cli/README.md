@@ -13,7 +13,7 @@ and terminals get exactly the same behavior.
 | `ma3d check [dir] [--strict]` | Validate layout/descriptor/`rot.toml`, compile all scripts |
 | `ma3d build [dir] [--output <dir>] [--strict]` | Check + cook + `build/<name>.ma3dpak` + `build-report.json` |
 | `ma3d cook [dir] [--clean]` | Deterministic `cooked/manifest.txt` + `cooked/package.ma3dpak` |
-| `ma3d run [dir] [--frames N] [--dt S]` | Run entry script `main()`, optionally step `update(dt)` |
+| `ma3d run [dir] [--frames N] [--dt S]` | Run the entry (`scene game`, or `main()` for tools), optionally step fixed frames |
 | `ma3d run file.rot [fn]` | Run a single Rotlang script |
 | `ma3d doctor [dir]` | Environment health: JDK, project, Android SDK, disk |
 | `ma3d version` (`--version`, `-V`) | Toolchain/Studio/runtime versions |
@@ -24,6 +24,16 @@ and terminals get exactly the same behavior.
 | `ma3d export [dir\|file.rot] [--target host\|linux\|windows\|macos] [--emit-only]` | AOT export: Rotlang -> Rust -> `lib<name>.so`/`<name>.dll`/`lib<name>.dylib` + C header + report |
 | `ma3d lsp [--stdio] [--log-file <file>]` | Rotlang language server over stdio (LSP: diagnostics, completion, hover, definition, rename, formatting, ...) |
 | `ma3d rot <cmd>` | Rotlang tools: run/check/fmt/disasm/transpile/test/repl/examples/docs/pkg/export/lsp |
+| `ma3d registry search/resolve/info/verify` | Offline registry: search, resolve + pin, info, verify signed packages |
+| `ma3d bundle verify <bundle.zip>` | Deterministic-export bundle verification |
+| `ma3d inspect <asset>` | Cooker-eye asset facts (Ogg/EXR/KTX2/signed package) |
+| `ma3d audit [dir]` | Deep project audit (lock, entry, tests, assets) |
+| `ma3d completions <bash\|zsh\|fish\|powershell\|elvish>` | Shell completions generated from help |
+| `ma3d stats [dir]` | Project census: lines, scenes, functions, assets, TODOs |
+| `ma3d graph [dir] [--format text\|dot\|mermaid]` | Scene graph, unreachable/dangling scenes |
+| `ma3d verify [dir] [--strict]` | CI gate: layout, entry rule, lock, determinism lint, scene graph |
+| `ma3d export-plan [dir] [--target ...]` | AOT export dry run (crate, triple, library, entry kind) |
+| `ma3d templates [id]` | List templates or show one template's files |
 | `ma3d help [command]` | Help; `ma3d <command> --help` works too |
 
 With no directory argument, the project is discovered by walking up from
