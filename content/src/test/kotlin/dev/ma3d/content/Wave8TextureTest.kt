@@ -197,18 +197,20 @@ public class Wave8TextureTest {
         // Individual mode: base1 = (0x11,0x22,0x33) extended from
         // 4-bit, base2 = (0x44,0x55,0x66), tables 0 and 0, flip 0,
         // all pixel indices 0 (+2 modifier) in the left half and
-        // index 2 (-2) in the right half. MSB plane bytes 4..5 hold
-        // index bit1 per column-major pixel; right half columns x=2,3
-        // are pixels 8..15, so byte5 = 0xFF, byte4 = 0x00; LSB
-        // plane is zero.
+        // index 2 (-2) in the right half. Texel i = x*4+y has its
+        // index MSB at block bit 16+i of the big-endian 64-bit
+        // block, so right-half texels 8..15 set bits 24..31, which
+        // is byte4 = 0xFF and byte5 = 0x00; the LSB plane is zero.
+        // (Wave 9 reference vectors corrected this layout; the
+        // previous byte order matched a non-spec convention.)
         val block =
             byteArrayOf(
                 0x14,
                 0x25,
                 0x36,
                 0x00,
-                0x00,
                 0xFF.toByte(),
+                0x00,
                 0x00,
                 0x00,
             )
