@@ -488,6 +488,7 @@ fun startWave() {
         emitEvent("wave-mutator", waveMutator(wave))
     }
     signContract()
+    if (siegeWave(wave)) { startSiege() }
     emitEvent("wave-started", wave)
     if (wave >= 10) {
         achWave10 = unlockAchievement(achWave10,
@@ -598,7 +599,8 @@ fun updateSpawning(dt: Float) {
 
 fun creepSpeedNow(id: Int): Float {
     val kind = creepKindByName(toString(entityData(id, "kind") ?: "HUSK"))
-    var speed = kind.speed * mutatorSpeedMultiplier()
+    var speed = kind.speed * mutatorSpeedMultiplier() *
+        edictCreepSpeedMultiplier()
     if (elapsed < float(entityData(id, "slowUntil") ?: 0.0)) {
         speed = speed * float(entityData(id, "slowFactor") ?: 1.0)
     }
@@ -683,6 +685,7 @@ fun killCreep(id: Int, byTower: Int) {
     if (wasChampion) {
         championsSlain += 1
         onContractChampionKilled()
+        onChampionKilledWave9()
         banner(tr("Champion down!", "Campeon caido!"))
         achChampion = unlockAchievement(achChampion,
             tr("Champion Breaker", "Rompecampeones"))
@@ -695,6 +698,7 @@ fun killCreep(id: Int, byTower: Int) {
         achWarden = unlockAchievement(achWarden,
             tr("Warden Breaker", "Rompeguardianes"))
     }
+    onCreepKilledWave9()
     emitEvent("creep-killed", creepsKilled)
 }
 
@@ -786,7 +790,8 @@ fun fireProjectile(towerId: Int, kind: TowerKind, level: Int, target: Int) {
     setEntityData(id, "kind", kind.name)
     setEntityData(id, "damage",
         towerDamage(kind, level) * synergyMultiplier(towerId) *
-            specDamageMultiplier(towerId))
+            specDamageMultiplier(towerId) * edictDamageMultiplier() *
+            crownDamageMultiplier())
     setEntityData(id, "level", level)
     setEntityData(id, "life", 2.5)
     playSound("shot-" + kind.name, 0.35, 1.1)
@@ -803,13 +808,15 @@ fun updateTowers(dt: Float) {
         val kind = towerKindByName(toString(entityData(id, "kind") ?: "ARROW"))
         val level = int(entityData(id, "level") ?: 1)
         val target = acquireTarget(id,
-            towerRange(kind, level) * specRangeMultiplier(id))
+            towerRange(kind, level) * specRangeMultiplier(id) *
+            edictRangeMultiplier() * crownRangeMultiplier())
         if (target < 0) {
             setEntityData(id, "cooldown", 0.05)
             continue
         }
         fireProjectile(id, kind, level, target)
-        setEntityData(id, "cooldown", kind.rate * specRateMultiplier(id))
+        setEntityData(id, "cooldown",
+            kind.rate * specRateMultiplier(id) * edictRateMultiplier())
     }
 }
 
@@ -1237,7 +1244,11 @@ fun updateNova(dt: Float) {
 // greed line stays a real strategy instead of a flat cap.
 fun interestCap(): Int = 40 + wave * 4
 
-fun interestFor(goldNow: Int): Int = int(min(interestCap(), int(goldNow * 0.08)))
+fun interestFor(goldNow: Int): Int {
+    val base = int(min(interestCap(), int(goldNow * 0.08)))
+    val boosted = if (courtEdict == 2) { int(base * 1.5) } else { base }
+    return boosted - courtTaxOnInterest(boosted)
+}
 
 // Tower synergies: placement is a puzzle, not just coverage.
 // Same-kind neighbours feed each other (+15% damage each, max +45%);
@@ -1639,6 +1650,7 @@ fun drawWave8Hud() {
                 14.0, Palette.accent, 22)
         }
     }
+    drawWave9Hud()
 }
 
 fun updateWave8Keys() {
@@ -1646,6 +1658,185 @@ fun updateWave8Keys() {
     if (keyPressed("h")) { specializeTowerAtCursor(2) }
     if (keyPressed("j")) { takeLoan() }
     if (keyPressed("t")) { cycleTargetModeAtCursor() }
+    updateWave9Keys()
+}
+
+
+// ---------------------------------------------------------------------------
+// Wave 9 — the Crown over Shardhold. The Ashen Court taxes and
+// blesses the hold: three edicts (K cycles the offer, issued for
+// favour earned by champions and contracts), a siege wave every
+// fifth wave from wave 10 (deterministic quota, bonus for a clean
+// hold), crown shards that drop from champions and forge into a
+// permanent crown level, and a court tithe on interest. Save v3
+// carries the meta; v2 saves load with the Court still travelling.
+// ---------------------------------------------------------------------------
+
+var courtFavor = 0
+var courtEdict = 0
+var edictsIssued = 0
+var crownShards = 0
+var crownLevel = 0
+var crownsForged = 0
+var siegesSurvived = 0
+var siegeState = 0
+var siegeQuota = 0
+var siegeKills = 0
+var siegeLeaksAtStart = 0
+var courtTaxGold = 0
+var achEdict = 0
+var achCrown = 0
+var achSiege = 0
+
+fun edictName(index: Int): String = when (index) {
+    1 -> tr("Edict of the Hunt", "Edicto de la caceria")
+    2 -> tr("Edict of the Tithe", "Edicto del diezmo")
+    3 -> tr("Edict of the Vigil", "Edicto de la vigilia")
+    else -> tr("No edict in force", "Sin edicto vigente")
+}
+
+fun edictFavour(index: Int): String = when (index) {
+    1 -> tr("towers +15% damage", "torres +15% de dano")
+    2 -> tr("interest +50%", "interes +50%")
+    3 -> tr("towers +15% range", "torres +15% de alcance")
+    else -> ""
+}
+
+fun edictPrice(index: Int): String = when (index) {
+    1 -> tr("creeps 8% faster", "enemigos 8% mas rapidos")
+    2 -> tr("the Court taxes the tithe", "la Corte cobra el diezmo")
+    3 -> tr("towers fire 10% slower", "torres disparan 10% mas lento")
+    else -> ""
+}
+
+fun edictDamageMultiplier(): Float = if (courtEdict == 1) { 1.15 } else { 1.0 }
+
+fun edictRangeMultiplier(): Float = if (courtEdict == 3) { 1.15 } else { 1.0 }
+
+fun edictRateMultiplier(): Float = if (courtEdict == 3) { 1.10 } else { 1.0 }
+
+fun edictCreepSpeedMultiplier(): Float = if (courtEdict == 1) { 1.08 } else { 1.0 }
+
+fun crownDamageMultiplier(): Float = 1.0 + crownLevel * 0.06
+
+fun crownRangeMultiplier(): Float = 1.0 + crownLevel * 0.03
+
+fun issueEdict(index: Int): Bool {
+    if (index < 1 || index > 3) { return false }
+    if (index == courtEdict) { return false }
+    val cost = if (edictsIssued == 0) { 0 } else { 4 }
+    if (courtFavor < cost) { return false }
+    courtFavor -= cost
+    courtEdict = index
+    edictsIssued += 1
+    banner(edictName(index) + " — " + edictFavour(index))
+    playSound("edict", 0.9, 1.0)
+    emitEvent("edict", index)
+    achEdict = unlockAchievement(achEdict,
+        tr("Edict Bound", "Atado al edicto"))
+    return true
+}
+
+fun cycleEdict(): Bool {
+    val next = courtEdict % 3 + 1
+    return issueEdict(next)
+}
+
+fun gainCourtFavor(amount: Int) {
+    courtFavor = max(0, courtFavor + amount)
+}
+
+fun crownShardCost(): Int = 3 + crownLevel * 2
+
+fun forgeCrown(): Bool {
+    if (crownLevel >= 5) { return false }
+    if (crownShards < crownShardCost()) { return false }
+    crownShards -= crownShardCost()
+    crownLevel += 1
+    crownsForged += 1
+    banner(tr("Crown forged +", "Corona forjada +") + toString(crownLevel))
+    playSound("crown-forge", 0.95, 1.1)
+    emitEvent("crown", crownLevel)
+    achCrown = unlockAchievement(achCrown,
+        tr("Crown Forged", "Corona forjada"))
+    return true
+}
+
+fun onChampionKilledWave9() {
+    crownShards += 1
+    gainCourtFavor(3)
+    banner(tr("Champion drops a crown shard",
+        "El campeon suelta un fragmento de corona"))
+    emitEvent("crown-shard", crownShards)
+}
+
+fun siegeWave(forWave: Int): Bool = forWave >= 10 && forWave % 5 == 0
+
+fun siegeQuotaForWave(forWave: Int): Int = 12 + forWave
+
+fun startSiege() {
+    siegeState = 1
+    siegeQuota = siegeQuotaForWave(wave)
+    siegeKills = 0
+    siegeLeaksAtStart = creepsLeaked
+    banner(tr("SIEGE WAVE — hold the crown road",
+        "OLEADA DE ASEDIO — aguanta el camino"))
+    playSound("siege-horn", 0.95, 0.8)
+    emitEvent("siege", siegeQuota)
+}
+
+fun completeSiege() {
+    siegeState = 0
+    siegesSurvived += 1
+    val clean = creepsLeaked == siegeLeaksAtStart
+    val pay = 80 + wave * 6 + if (clean) { 60 } else { 0 }
+    gold += pay
+    gainCourtFavor(if (clean) { 8 } else { 4 })
+    banner(tr("Siege held! +", "Asedio aguantado! +") + toString(pay) + "g")
+    playSound("siege-won", 0.95, 1.1)
+    emitEvent("siege-won", siegesSurvived)
+    achSiege = unlockAchievement(achSiege,
+        tr("Siege Held", "Asedio aguantado"))
+}
+
+fun onCreepKilledWave9() {
+    if (siegeState == 1) {
+        siegeKills += 1
+        if (siegeKills >= siegeQuota) { completeSiege() }
+    }
+}
+
+fun courtTaxOnInterest(interest: Int): Int {
+    if (courtEdict != 2) { return 0 }
+    val tax = int(interest * 0.25)
+    courtTaxGold += tax
+    return tax
+}
+
+fun courtLine(): String =
+    tr("Court favour ", "Favor de la Corte ") + toString(courtFavor) +
+        " · " + edictName(courtEdict) +
+        tr(" · crown +", " · corona +") + toString(crownLevel) +
+        tr(" (", " (") + toString(crownShards) + "/" +
+        toString(crownShardCost()) + ")"
+
+fun updateWave9Keys() {
+    if (keyPressed("k")) { cycleEdict() }
+    if (keyPressed("o")) { forgeCrown() }
+}
+
+fun drawWave9Hud() {
+    drawText(24.0, 590.0, courtLine(), 14.0, Palette.muted, 21)
+    drawText(24.0, 612.0,
+        tr("K edict · O forge crown · sieges ", "K edicto · O forjar corona · asedios ") +
+            toString(siegesSurvived),
+        13.0, Palette.muted, 21)
+    if (siegeState == 1) {
+        drawText(520.0, 60.0,
+            tr("SIEGE ", "ASEDIO ") + toString(siegeKills) + "/" +
+                toString(siegeQuota),
+            20.0, Palette.danger, 22)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,7 +1846,7 @@ fun updateWave8Keys() {
 // ---------------------------------------------------------------------------
 
 fun saveGame(): String {
-    saveSetVersion(2)
+    saveSetVersion(3)
     saveSet("gold", gold)
     saveSet("lives", lives)
     saveSet("wave", wave)
@@ -1684,12 +1875,22 @@ fun saveGame(): String {
     saveSet("achContractor", achContractor)
     saveSet("achChampion", achChampion)
     saveSet("achSpiral", achSpiral)
+    saveSet("courtFavor", courtFavor)
+    saveSet("crownShards", crownShards)
+    saveSet("crownLevel", crownLevel)
+    saveSet("crownsForged", crownsForged)
+    saveSet("siegesSurvived", siegesSurvived)
+    saveSet("edictsIssued", edictsIssued)
+    saveSet("courtTaxGold", courtTaxGold)
+    saveSet("achEdict", achEdict)
+    saveSet("achCrown", achCrown)
+    saveSet("achSiege", achSiege)
     return saveExport()
 }
 
 fun loadGame(text: String): Bool {
     if (!saveImport(text)) { return false }
-    migratedFromVersion = if (saveHas("contractsDone")) { 2 } else if (saveHas("achievementsDone")) { 1 } else { 0 }
+    migratedFromVersion = if (saveHas("crownLevel")) { 3 } else if (saveHas("contractsDone")) { 2 } else if (saveHas("achievementsDone")) { 1 } else { 0 }
     gold = int(saveGet("gold", 220))
     lives = int(saveGet("lives", 20))
     wave = int(saveGet("wave", 0))
@@ -1718,6 +1919,16 @@ fun loadGame(text: String): Bool {
     achContractor = int(saveGet("achContractor", 0))
     achChampion = int(saveGet("achChampion", 0))
     achSpiral = int(saveGet("achSpiral", 0))
+    courtFavor = int(saveGet("courtFavor", 0))
+    crownShards = int(saveGet("crownShards", 0))
+    crownLevel = int(saveGet("crownLevel", 0))
+    crownsForged = int(saveGet("crownsForged", 0))
+    siegesSurvived = int(saveGet("siegesSurvived", 0))
+    edictsIssued = int(saveGet("edictsIssued", 0))
+    courtTaxGold = int(saveGet("courtTaxGold", 0))
+    achEdict = int(saveGet("achEdict", 0))
+    achCrown = int(saveGet("achCrown", 0))
+    achSiege = int(saveGet("achSiege", 0))
     return true
 }
 
@@ -1737,7 +1948,11 @@ fun summary(): String {
         " contract=" + toString(contractKind) + ":" +
         toString(contractState) +
         " specs=" + toString(specializedTowers()) +
-        " champions=" + toString(championsSlain)
+        " champions=" + toString(championsSlain) +
+        " court=" + toString(courtFavor) +
+        " edict=" + toString(courtEdict) +
+        " crown=" + toString(crownLevel) +
+        " sieges=" + toString(siegesSurvived)
 }
 
 // ---------------------------------------------------------------------------
@@ -1992,7 +2207,7 @@ scene gameover {
 // ---------------------------------------------------------------------------
 
 fun boot() {
-    saveSetVersion(2)
+    saveSetVersion(3)
     sceneGo("menu")
     sceneEnter("menu")
 }

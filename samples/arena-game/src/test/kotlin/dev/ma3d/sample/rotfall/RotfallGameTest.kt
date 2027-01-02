@@ -118,7 +118,7 @@ public class RotfallGameTest {
         playTicks(game, 600)
         val saved = game.saveGame()
         assertTrue(saved.contains("\"format\":\"ma3d-save\""), saved)
-        assertTrue(saved.contains("\"version\":1"), saved)
+        assertTrue(saved.contains("\"version\":2"), saved)
 
         val restored = RotfallHost()
         assertTrue(restored.loadGame(saved))
@@ -202,8 +202,9 @@ public class RotfallGameTest {
 
     private companion object {
         // Recorded from the deterministic run: seed 1234, menu Space, then
+        // (re-recorded in wave 9: court state joined the hashed summary)
         // 1800 scripted ticks. Any gameplay/host change must update this
         // deliberately, which is the point of the replay contract.
-        const val EXPECTED_HASH_1800_TICKS: String = "590c87cdb704fc4015bce39ae6a9e2016bf10b47e7faa647e95e4e7bcfc33f57"
+        const val EXPECTED_HASH_1800_TICKS: String = "e1ee52490cc07beeac10d3b3ef18c081a5c5ec1a3b6c186ba4dda5b036a7c521"
     }
 }

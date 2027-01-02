@@ -98,3 +98,12 @@ migrates v4.
 Clearing a world with no unshielded hit pays a flawless-mastery
 bonus (score + coins + achievement), tracked in the save and the
 run summary as `worldsMastered`.
+
+## Wave 9 — thirteen worlds
+
+Campaign: 52 levels in 13 worlds (Ashen Court, Rotfall Sky,
+Shardhold Crown; D2 white-on-black themes), star gates to 90,
+medals/star-routes/world-mastery/campaign-grade challenge layer.
+Endless: worlds 11–13 with court banners, sky mines and crown
+shards; past world 13 the descent loops with a depth tier.
+Save v6 migrates v5.
