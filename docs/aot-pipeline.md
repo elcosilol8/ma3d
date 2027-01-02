@@ -165,3 +165,22 @@ program using mock input/ECS/audio hosts to a cdylib, registers
 the mock registry from Kotlin, and checks the native result and
 the exact host call sequence against the VM; `AotHostBridgeTest`
 covers the marshaling and dispatch errors.
+
+## Planning an export: `ma3d export-plan`
+
+Before paying for rustc, CI can assert the whole plan:
+
+```sh
+ma3d export-plan [project-dir] [--target host|linux|windows|macos]
+```
+
+It writes nothing and compiles nothing. It reports the entry file
+and entry kind (`scene game` for games, `fun main` for tools and
+standalone binaries), the crate name, the Rust target triple, the
+native library file name for that target, script census and a
+host-call census (which host functions the game actually calls,
+the same table the export bakes in as `ROT_HOST_NAMES`). A project
+with no declared entry fails the plan with exit code 1, so a broken
+export is caught in the cheap CI stage, not the rustc stage. The
+real export remains `ma3d export`, and `ma3d export --verify <dir>`
+re-hashes a finished export against its report.
