@@ -229,12 +229,7 @@ public class HostRegistry {
         }
         val coerced =
             arguments.mapIndexed { index, argument ->
-                val parameter = signature.parameters[index]
-                if (parameter.typeName == "Float" && argument is RotValue.IntValue) {
-                    RotValue.FloatValue(argument.value.toDouble())
-                } else {
-                    argument
-                }
+                coerceRotValue(signature.parameters[index].typeName, argument)
             }
         for ((parameter, argument) in signature.parameters.zip(coerced)) {
             if (!typeMatches(parameter.typeName, argument)) {
@@ -265,8 +260,138 @@ public class HostRegistry {
     private fun typeMatches(
         expected: String,
         value: RotValue,
-    ): Boolean =
-        expected == "Any" ||
-            expected == value.typeName ||
-            (expected == "Float" && value is RotValue.IntValue)
+    ): Boolean = rotTypeMatches(expected, value)
+}
+
+/**
+ * True when [value] fits the declared type name [expected], using
+ * the same type grammar scripts write: `Int`, `Float` (accepts Int,
+ * the host-boundary widening rule), `String?` (nullable), unions
+ * (`Int | String`), parameterised containers (`List<Int>`,
+ * `Map<String, Float>`, checked element-wise), function types
+ * (`(Int) -> Bool`, any script function), and declared type names
+ * (a tagged map whose `type` is the name, an `object:` singleton of
+ * it, or a variant whose `$super` is the name). Unknown names only
+ * match that exact tag, so a typo'd signature fails calls loudly
+ * instead of accepting everything.
+ */
+public fun rotTypeMatches(
+    expected: String,
+    value: RotValue,
+): Boolean {
+    val type = expected.trim()
+    val union = splitTopLevel(type, '|')
+    if (union.size > 1) return union.any { rotTypeMatches(it, value) }
+    if (type.endsWith("?")) {
+        return value == RotValue.NullValue ||
+            rotTypeMatches(type.dropLast(1), value)
+    }
+    if (type == "Any") return true
+    if (type == "Float" && value is RotValue.IntValue) return true
+    if (type.startsWith("(") && type.contains("->")) {
+        return value is RotValue.FunctionValue
+    }
+    val generic = Regex("""^([A-Za-z_][A-Za-z0-9_]*)<(.+)>$""").matchEntire(type)
+    if (generic != null) {
+        val name = generic.groupValues[1]
+        val arguments = splitTopLevel(generic.groupValues[2], ',')
+        return when (name) {
+            "List" ->
+                value is RotValue.ListValue &&
+                    arguments.size == 1 &&
+                    value.values.all { rotTypeMatches(arguments[0], it) }
+            "Map" ->
+                value is RotValue.MapValue &&
+                    arguments.size == 2 &&
+                    value.entries.values.all { rotTypeMatches(arguments[1], it) }
+            else -> false
+        }
+    }
+    if (type == value.typeName) return true
+    if (value is RotValue.MapValue) {
+        val tag = (value.entries["type"] as? RotValue.StringValue)?.value
+        val supertype = (value.entries["\$super"] as? RotValue.StringValue)?.value
+        return tag == type || tag == "object:$type" || supertype == type
+    }
+    return false
+}
+
+/**
+ * Applies the host-boundary widening coercion for [expected]:
+ * Int becomes Float wherever the declared type says Float,
+ * including inside `List<Float>`, `Map<String, Float>`, nullable
+ * and union types (the first union member that matches decides).
+ * Values that do not fit are returned unchanged; [rotTypeMatches]
+ * reports them.
+ */
+public fun coerceRotValue(
+    expected: String,
+    value: RotValue,
+): RotValue {
+    val type = expected.trim()
+    val union = splitTopLevel(type, '|')
+    if (union.size > 1) {
+        val member =
+            union.firstOrNull { rotTypeMatches(it, value) } ?: return value
+        return coerceRotValue(member, value)
+    }
+    if (type.endsWith("?")) {
+        return if (value == RotValue.NullValue) {
+            value
+        } else {
+            coerceRotValue(type.dropLast(1), value)
+        }
+    }
+    if (type == "Float" && value is RotValue.IntValue) {
+        return RotValue.FloatValue(value.value.toDouble())
+    }
+    val generic = Regex("""^([A-Za-z_][A-Za-z0-9_]*)<(.+)>$""").matchEntire(type)
+    if (generic != null) {
+        val arguments = splitTopLevel(generic.groupValues[2], ',')
+        return when (generic.groupValues[1]) {
+            "List" ->
+                if (value is RotValue.ListValue && arguments.size == 1) {
+                    RotValue.ListValue(
+                        value.values.map { coerceRotValue(arguments[0], it) },
+                    )
+                } else {
+                    value
+                }
+            "Map" ->
+                if (value is RotValue.MapValue && arguments.size == 2) {
+                    RotValue.MapValue(
+                        value.entries.mapValues { (_, entry) ->
+                            coerceRotValue(arguments[1], entry)
+                        },
+                    )
+                } else {
+                    value
+                }
+            else -> value
+        }
+    }
+    return value
+}
+
+/** Splits [text] on [separator] occurrences outside any `<...>` nesting. */
+private fun splitTopLevel(
+    text: String,
+    separator: Char,
+): List<String> {
+    val parts = mutableListOf<String>()
+    var depth = 0
+    var start = 0
+    for (index in text.indices) {
+        when (text[index]) {
+            '<' -> depth++
+            '>' -> depth--
+            separator ->
+                if (depth == 0) {
+                    parts += text.substring(start, index).trim()
+                    start = index + 1
+                }
+        }
+    }
+    parts += text.substring(start).trim()
+    return parts
 }
