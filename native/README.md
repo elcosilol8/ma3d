@@ -8,12 +8,12 @@ Decision and migration rules: `docs/adr/0044-rust-native-core-kotlin-orchestrati
 
 | Crate | System | Kotlin reference |
 |---|---|---|
-| `crates/ma3d-core-ecs` | Archetype ECS storage, query, change ticks, command buffer, snapshot | `ecs/.../ArchetypeWorld.kt` |
-| `crates/ma3d-physics` | Shapes, collisions, broadphase (brute/SAP/grid), fixed-step world | `physics/.../{Shapes,Collisions,Broadphase,RigidBody}.kt` |
+| `crates/ma3d-core-ecs` | Archetype ECS storage, query + cached queries/parallel chunks (wave 9), change ticks, command buffer, snapshot | `ecs/.../ArchetypeWorld.kt` |
+| `crates/ma3d-physics` | Shapes, collisions, broadphase (brute/SAP/grid/cascade), fixed-step world, rotation/torque + OBB SAT/manifolds + 6DOF world (wave 9) | `physics/.../{Shapes,Collisions,Broadphase,RigidBody}.kt` (rotation has no Kotlin counterpart yet) |
 | `crates/ma3d-jobs` | Deterministic scheduler, partitioning, parallel map/reduce, retry, frame budget | `core/.../DeterministicJobs.kt` |
-| `crates/ma3d-audio-dsp` | Oscillator, ADSR, RBJ biquad, delay/chorus, compressor/limiter, FFT, mixer | `audio/.../Dsp.kt` |
+| `crates/ma3d-audio-dsp` | Oscillator, ADSR, RBJ biquad, delay/chorus, compressor/limiter + lookahead limiter/gate/sidechain/loudness (wave 9), FFT, mixer | `audio/.../Dsp.kt` |
 | `crates/ma3d-codecs` | Checksums, M3DZ container, int sequences, SHA-256, JSON (equivalence tooling) | `core/.../Compression.kt` |
-| `crates/ma3d-net` | GF(256) Reed-Solomon FEC, RTT/congestion, UDP wire codec, ack, jitter buffer | `net/.../{ForwardErrorCorrection,UdpReliableTransport}.kt` |
+| `crates/ma3d-net` | GF(256) Reed-Solomon FEC, RTT/congestion, UDP wire codec, ack, jitter buffer, prediction/reconciliation/rewind/priority (wave 9) | `net/.../{ForwardErrorCorrection,UdpReliableTransport}.kt` |
 | `crates/ma3d-render-core` | Frustum culling, draw list + batches, LOD, clustered light assignment | renderer CPU contract |
 | `crates/ma3d-native` | C ABI + raw JNI shim (cdylib/staticlib/rlib), batch physics/LZ4 surface | `AotNativeLibrary` pattern |
 | `crates/ma3d-bench` | Benchmark harness binary | — |
