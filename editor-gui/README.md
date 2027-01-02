@@ -95,3 +95,17 @@ as-is. Each runner downloads its own Skiko native
   which is the pairing Compose Multiplatform 1.7.3 expects.
 - `androidx.*` transitive dependencies resolve from Google Maven, so the
   root `settings.gradle.kts` needs `google()` next to `mavenCentral()`.
+
+## Wave 8 panels
+
+Diagnostics, global Search, Profiler+, Asset Insights and Visual Sync
+(`StudioPanelsWave8.kt`) render the wave-8 models from `:editor` over
+live session data: no seeded profiler window, no fabricated counts.
+The default theme is D2 (white on black); every label resolves
+through `StudioStrings` in English or Spanish. Capture variants
+`editor-diagnostics-d2`, `editor-diagnostics-es`,
+`editor-global-search`, `editor-global-search-es`,
+`editor-profiler-deep`, `editor-profiler-deep-empty`,
+`editor-asset-insights`, `editor-visual-sync` and
+`editor-command-palette-blocked` cover them headlessly through
+`ImageComposeScene`.

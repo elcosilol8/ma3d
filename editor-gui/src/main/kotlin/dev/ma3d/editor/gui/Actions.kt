@@ -66,6 +66,11 @@ public enum class EditorAction(
     ToggleHistory("History", null, "View"),
     ToggleDeepInspector("Inspector+", null, "View"),
     TogglePreferences("Preferences", KeyChord(",", ctrl = true), "View"),
+    ToggleDiagnostics("Diagnostics", null, "View"),
+    ToggleSearch("Search", KeyChord("f", ctrl = true, shift = true), "View"),
+    ToggleProfilerDeep("Profiler+", null, "View"),
+    ToggleAssetInsights("Asset Insights", null, "View"),
+    ToggleVisualSync("Visual Sync", null, "View"),
     OpenCommandPalette(
         "Command Palette",
         KeyChord("p", ctrl = true, alt = true),
@@ -108,6 +113,11 @@ public enum class EditorAction(
                 ToggleHistory -> EditorPanel.History
                 ToggleDeepInspector -> EditorPanel.DeepInspector
                 TogglePreferences -> EditorPanel.Preferences
+                ToggleDiagnostics -> EditorPanel.Diagnostics
+                ToggleSearch -> EditorPanel.Search
+                ToggleProfilerDeep -> EditorPanel.ProfilerDeep
+                ToggleAssetInsights -> EditorPanel.AssetInsights
+                ToggleVisualSync -> EditorPanel.VisualSync
                 else -> null
             }
 

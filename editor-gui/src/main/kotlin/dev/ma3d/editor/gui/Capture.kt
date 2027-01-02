@@ -127,6 +127,48 @@ public val captureVariants: List<CaptureVariant> =
             state.renderRealProfilerFrames(45)
             state.applyLayoutPresetById("profiling")
         },
+        CaptureVariant("editor-diagnostics-d2", 1600, 1000) { state ->
+            // D2 white-on-black is the default; diagnostics read the
+            // live demo session (real nodes/components, no seeding).
+            state.captureDiagnosticsBaseline()
+            state.togglePanel(EditorPanel.Diagnostics)
+        },
+        CaptureVariant("editor-diagnostics-es", 1600, 1000) { state ->
+            state.setLocale(dev.ma3d.editor.StudioLocale.ES)
+            state.togglePanel(EditorPanel.Diagnostics)
+        },
+        CaptureVariant("editor-global-search", 1600, 1000) { state ->
+            state.rebuildStudioSearch()
+            state.setStudioSearchQuery("crate")
+            state.togglePanel(EditorPanel.Search)
+        },
+        CaptureVariant("editor-global-search-es", 1600, 1000) { state ->
+            state.setLocale(dev.ma3d.editor.StudioLocale.ES)
+            state.rebuildStudioSearch()
+            state.setStudioSearchQuery("guardar")
+            state.togglePanel(EditorPanel.Search)
+        },
+        CaptureVariant("editor-profiler-deep", 1600, 1000) { state ->
+            // Real measured viewport frames feed the deep analysis.
+            state.renderRealProfilerFrames(90)
+            state.togglePanel(EditorPanel.ProfilerDeep)
+        },
+        CaptureVariant("editor-profiler-deep-empty", 1600, 1000) { state ->
+            // Honest empty state: no frames recorded, nothing seeded.
+            state.togglePanel(EditorPanel.ProfilerDeep)
+        },
+        CaptureVariant("editor-asset-insights", 1600, 1000) { state ->
+            state.togglePanel(EditorPanel.AssetInsights)
+        },
+        CaptureVariant("editor-visual-sync", 1600, 1000) { state ->
+            state.verifyVisualRoundTrip()
+            state.togglePanel(EditorPanel.VisualSync)
+        },
+        CaptureVariant("editor-command-palette-blocked", 1600, 1000) { state ->
+            state.clearSelection()
+            state.openCommandPalette()
+            state.setCommandPaletteQuery("delete")
+        },
         CaptureVariant("editor-console-commands", 1600, 1000) { state ->
             state.executeConsoleCommand("select Crate*")
             state.executeConsoleCommand("stats")
