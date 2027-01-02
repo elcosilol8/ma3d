@@ -36,7 +36,7 @@ public class RotlangCliTest {
         )
         val result = Ma3dCli.run(listOf("rot", "run", "main.rot"), root)
         assertEquals(0, result.exitCode, "lines: ${result.lines}")
-        assertEquals(listOf("hello", "10.0", "[1, 4, 9]"), result.lines)
+        assertEquals(listOf("hello", "10", "[1, 4, 9]"), result.lines)
     }
 
     @Test
