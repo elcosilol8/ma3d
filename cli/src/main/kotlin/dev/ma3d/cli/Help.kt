@@ -385,6 +385,81 @@ internal object Help {
                 examples = listOf("ma3d templates", "ma3d templates 2d"),
             ),
             CommandHelp(
+                name = "lint",
+                summary = "style/structure lint over Rotlang scripts (L9xx codes)",
+                usage = "ma3d lint [project-dir] [--strict] [--max-line <n>]",
+                options = Wave9Commands.lintSpecs,
+                details =
+                    listOf(
+                        "Over-long lines, trailing whitespace, tabs, over-long",
+                        "functions, duplicate declarations and task markers.",
+                        "Duplicates are errors; the rest warn unless --strict.",
+                    ),
+                examples = listOf("ma3d lint", "ma3d lint my-game --strict --json"),
+            ),
+            CommandHelp(
+                name = "deps",
+                summary = "script dependency graph: who calls whose functions",
+                usage = "ma3d deps [project-dir] [--format text|dot|mermaid]",
+                options = Wave9Commands.depsSpecs,
+                details =
+                    listOf(
+                        "An edge A -> B when A calls a function B declares.",
+                        "Dependency cycles are reported and fail the command.",
+                    ),
+                examples = listOf("ma3d deps", "ma3d deps --format mermaid"),
+            ),
+            CommandHelp(
+                name = "i18n",
+                summary = "localization census: tr(en, es) pairs and coverage",
+                usage = "ma3d i18n [project-dir] [--strict]",
+                options = Wave9Commands.i18nSpecs,
+                details =
+                    listOf(
+                        "Spanish is first-class: untranslated pairs and bare",
+                        "drawText strings bypassing tr are counted. --strict",
+                        "makes untranslated pairs fail the gate.",
+                    ),
+                examples = listOf("ma3d i18n", "ma3d i18n my-game --strict"),
+            ),
+            CommandHelp(
+                name = "a11y",
+                summary = "accessibility lint: text size floor, settings hooks",
+                usage = "ma3d a11y [project-dir] [--strict]",
+                options = Wave9Commands.a11ySpecs,
+                details =
+                    listOf(
+                        "drawText below 12px is an error; missing reducedFlash,",
+                        "textScale or highContrast hooks warn (ADR-0028).",
+                    ),
+                examples = listOf("ma3d a11y", "ma3d a11y my-game --strict --json"),
+            ),
+            CommandHelp(
+                name = "add-scene",
+                summary = "scaffold a new scene file (D2 white on black)",
+                usage = "ma3d add-scene <sceneName> [project-dir]",
+                options = Wave9Commands.addSceneSpecs,
+                details =
+                    listOf(
+                        "Creates scripts/<sceneName>.rot with enter/tick/draw",
+                        "and an ESC return edge. Refuses to overwrite or to",
+                        "redeclare an existing scene.",
+                    ),
+                examples = listOf("ma3d add-scene credits", "ma3d add-scene pause my-game"),
+            ),
+            CommandHelp(
+                name = "release",
+                summary = "release gate: verify + lint + i18n + a11y + lockfile",
+                usage = "ma3d release [project-dir] [--strict]",
+                options = Wave9Commands.releaseSpecs,
+                details =
+                    listOf(
+                        "One verdict for CI before a store build. --strict",
+                        "promotes every warning (and a missing lock) to failure.",
+                    ),
+                examples = listOf("ma3d release", "ma3d release my-game --strict --json"),
+            ),
+            CommandHelp(
                 name = "help",
                 summary = "show this help, or help for one command",
                 usage = "ma3d help [command]",
