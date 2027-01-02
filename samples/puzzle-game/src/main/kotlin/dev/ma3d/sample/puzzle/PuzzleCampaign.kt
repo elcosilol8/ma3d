@@ -1,13 +1,14 @@
 package dev.ma3d.sample.puzzle
 
 /*
- * The 2D flagship campaign: thirty-two hand-built levels in eight
+ * The 2D flagship campaign: forty hand-built levels in ten
  * worlds (Meadow, Cavern, Ember Deep, Frostveil, Skyfall, Emberfall
- * Depths, Shardhold Road, Dawn Eternal) with themes, hints, par
- * times and star gates. Wave 6 added Frostveil and Skyfall; wave 7
- * added the Emberfall Depths under the flagship RPG's dungeon, the
- * Shardhold Road along the tower-defense ash road, and Dawn Eternal
- * above it all. The
+ * Depths, Shardhold Road, Dawn Eternal, Echo Deep, Oathbound Dawn)
+ * with themes, hints, par times and star gates. Wave 6 added
+ * Frostveil and Skyfall; wave 7 added the Emberfall Depths under the
+ * flagship RPG's dungeon, the Shardhold Road along the tower-defense
+ * ash road, and Dawn Eternal above it all; wave 8 adds the Echo Deep
+ * below the rifts and the Oathbound Dawn the oaths point at. The
  * endless Rotlang mode and the seeded generator live beside this file.
  *
  * Design rules every level obeys (enforced by [PuzzleLevelValidator] and
@@ -43,6 +44,8 @@ public enum class PuzzleTheme(
     DEPTHS("Emberfall Depths", "#14101d", "#3a1620", "#6e2f2f", "#ffb347", 0.44f),
     SHARDHOLD("Shardhold Road", "#12101c", "#2a2340", "#4a3a2c", "#ffd24d", 0.58f),
     DAWN("Dawn Eternal", "#2a1a4a", "#ffd9a0", "#8a6fd9", "#fff3c4", 0.95f),
+    ECHO("Echo Deep", "#0d0a18", "#241436", "#3a2f57", "#ff7a33", 0.34f),
+    OATH("Oathbound Dawn", "#1a1030", "#ffb37a", "#6e4a8f", "#ffd24d", 0.9f),
 }
 
 /** One campaign level: definition plus presentation metadata. */
@@ -69,7 +72,7 @@ public data class CampaignReport(
 )
 
 public object PuzzleCampaign {
-    /** All thirty-two levels in play order (eight worlds of four). */
+    /** All forty levels in play order (ten worlds of four). */
     public val LEVELS: List<CampaignLevel> =
         listOf(
             CampaignLevel(
@@ -755,6 +758,186 @@ public object PuzzleCampaign {
                 theme = PuzzleTheme.DAWN,
                 hint = "The last door opens over everything.",
                 starGate = 50,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Echo Steps",
+                        parTicks = 60 * 55,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....S...............B........G......",
+                                "##########============##################",
+                                "##########^^^^^^^^^^^^##################",
+                            ),
+                    ),
+                world = 9,
+                theme = PuzzleTheme.ECHO,
+                hint = "The echo repeats your steps. Walk anyway.",
+                starGate = 52,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Rift Key",
+                        parTicks = 60 * 65,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....B.......K......C..........D....",
+                                "#################..##############D...G..",
+                                "#################^^##############D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 9,
+                theme = PuzzleTheme.ECHO,
+                hint = "A key the rift dropped. Take it back.",
+                starGate = 54,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Two Echoes",
+                        parTicks = 60 * 70,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "...............*...........*............",
+                                "..............###.........###...........",
+                                "........................................",
+                                "..P......S..........B.............G....",
+                                "##########================##############",
+                                "##########^^^^^^^^^^^^^^^^##############",
+                            ),
+                    ),
+                world = 9,
+                theme = PuzzleTheme.ECHO,
+                hint = "Two bridges, one promise.",
+                starGate = 56,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "The Deep Answers",
+                        parTicks = 60 * 85,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                ".....**...........*...........**........",
+                                "....####.........###.........####.......",
+                                "........................................",
+                                "..P..K.S.............C....B.......D....",
+                                "#########=====###################D...G..",
+                                "#########^^^^^###################D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 9,
+                theme = PuzzleTheme.ECHO,
+                hint = "Call, and the deep answers with a door.",
+                starGate = 58,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "First Oath",
+                        parTicks = 60 * 55,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....S...............B........G......",
+                                "##########============##################",
+                                "##########^^^^^^^^^^^^##################",
+                            ),
+                    ),
+                world = 10,
+                theme = PuzzleTheme.OATH,
+                hint = "Swear it on the bridge, out loud.",
+                starGate = 60,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Forge Road",
+                        parTicks = 60 * 65,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "..........*.................*...........",
+                                ".........###...............###..........",
+                                "........................................",
+                                "..P.....B.......K......C..........D....",
+                                "#################..##############D...G..",
+                                "#################^^##############D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 10,
+                theme = PuzzleTheme.OATH,
+                hint = "Shards underfoot, dawn ahead.",
+                starGate = 62,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Contract Bridge",
+                        parTicks = 60 * 75,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                "...............*...........*............",
+                                "..............###.........###...........",
+                                "........................................",
+                                "..P......S..........B.............G....",
+                                "##########================##############",
+                                "##########^^^^^^^^^^^^^^^^##############",
+                            ),
+                    ),
+                world = 10,
+                theme = PuzzleTheme.OATH,
+                hint = "The same bridge always signs the same contract.",
+                starGate = 64,
+            ),
+            CampaignLevel(
+                definition =
+                    LevelDef(
+                        name = "Oathbound Dawn",
+                        parTicks = 60 * 90,
+                        rows =
+                            listOf(
+                                "........................................",
+                                "........................................",
+                                ".....**...........*...........**........",
+                                "....####.........###.........####.......",
+                                "........................................",
+                                "..P..K.S.............C....B.......D....",
+                                "#########=====###################D...G..",
+                                "#########^^^^^###################D######",
+                                "#################################D######",
+                            ),
+                    ),
+                world = 10,
+                theme = PuzzleTheme.OATH,
+                hint = "Two flames, sworn. The last door knows it.",
+                starGate = 66,
             ),
         )
 

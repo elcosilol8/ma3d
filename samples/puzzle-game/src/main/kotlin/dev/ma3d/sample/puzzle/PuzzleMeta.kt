@@ -173,7 +173,7 @@ public object PuzzleAchievements {
             Achievement("roadkeeper", "Roadkeeper", "Unlock Shardhold Road (world 7)") { _, progress ->
                 progress.unlockedLevels > 24
             },
-            Achievement("dawn-eternal", "Dawn Eternal", "Complete all 32 levels") { stats, _ ->
+            Achievement("dawn-eternal", "Dawn Eternal", "Complete all 40 levels") { stats, _ ->
                 stats.levelsCompleted >= PuzzleCampaign.levelCount()
             },
             Achievement("star-banker", "Star Banker", "Hold 60 stars") { _, progress ->
