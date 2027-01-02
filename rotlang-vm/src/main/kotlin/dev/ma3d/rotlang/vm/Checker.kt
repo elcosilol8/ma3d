@@ -135,6 +135,7 @@ internal fun guaranteesExit(statements: List<Stmt>): Boolean {
  * constant conditions, non-exhaustive match) are reported separately and do
  * not fail compilation.
  */
+@Suppress("TooManyFunctions") // one cohesive checker; helpers split to CheckerHelpers
 internal class Checker(
     private val program: Program,
     private val host: HostRegistry,
@@ -229,6 +230,7 @@ internal class Checker(
     fun check(): CheckResult {
         collectFunctions()
         collectGlobals()
+        validateDeclaredTypes()
         checkInitializer()
         for (function in program.functions) checkFunction(function)
         return if (errors.isEmpty()) {
@@ -338,11 +340,165 @@ internal class Checker(
         }
     }
 
+    /**
+     * Declaration-level validation for data/sealed/enum/object types:
+     * duplicate type/field/method/enum-entry names, field/method name
+     * clashes, unknown or non-sealed supertypes, duplicate type
+     * parameters, body-property types, and property initializer
+     * types (`object Audio { var volume: Float = "loud" }` must not
+     * slip through the singleton map literal).
+     */
+    private fun validateDeclaredTypes() {
+        val seenTypes = mutableSetOf<String>()
+        for (decl in program.types) {
+            if (!seenTypes.add(decl.name)) {
+                error("Duplicate type declaration '${decl.name}'", decl.span)
+            }
+            if (decl.typeParameters.size != decl.typeParameters.toSet().size) {
+                error(
+                    "Duplicate type parameter in type '${decl.name}'",
+                    decl.span,
+                )
+            }
+            val seenFields = mutableSetOf<String>()
+            for (field in decl.fields) {
+                if (!seenFields.add(field.name)) {
+                    error(
+                        "Duplicate field '${field.name}' in type '${decl.name}'",
+                        field.span,
+                    )
+                }
+                field.richType?.let {
+                    validateType(it, field.span, decl.typeParameters.toSet())
+                }
+                val initializer = field.defaultValue
+                if (initializer != null &&
+                    field.richType != null &&
+                    !containsLambda(initializer)
+                ) {
+                    // Constructor fields are in scope for body
+                    // property initializers (they lower into the
+                    // constructor's tagged map); object properties
+                    // only see globals, matching the singleton map.
+                    val fieldScope = Scope()
+                    for (constructorField in decl.fields) {
+                        if (constructorField.constructorField) {
+                            fieldScope.symbols[constructorField.name] =
+                                Symbol(
+                                    constructorField.richType ?: TypeExpr.ANY,
+                                    mutable = false,
+                                    constructorField.span,
+                                    "parameter",
+                                )
+                            fieldScope.symbols[constructorField.name]?.used = true
+                        }
+                    }
+                    val initType =
+                        checkExprExpected(
+                            initializer,
+                            listOf(globalScope(), fieldScope),
+                            field.richType,
+                        )
+                    if (!assignable(initType, field.richType)) {
+                        error(
+                            "Field '${decl.name}.${field.name}' declared as " +
+                                "${field.richType.render()} but initialized " +
+                                "with ${initType.render()}",
+                            field.span,
+                        )
+                    }
+                }
+            }
+            val seenMethods = mutableSetOf<String>()
+            for (method in decl.methods + decl.companionMethods) {
+                if (!seenMethods.add(method.name)) {
+                    error(
+                        "Duplicate method '${method.name}' in type '${decl.name}'",
+                        method.span,
+                    )
+                }
+                if (method.name in seenFields) {
+                    error(
+                        "'${method.name}' is both a field and a method " +
+                            "of type '${decl.name}'",
+                        method.span,
+                    )
+                }
+            }
+            val seenEntries = mutableSetOf<String>()
+            for (entry in decl.enumEntries) {
+                if (!seenEntries.add(entry)) {
+                    error(
+                        "Duplicate enum entry '$entry' in enum '${decl.name}'",
+                        decl.span,
+                    )
+                }
+                if (entry in seenFields) {
+                    error(
+                        "Enum entry '$entry' clashes with a field " +
+                            "of enum '${decl.name}'",
+                        decl.span,
+                    )
+                }
+            }
+            val supertype = decl.supertype
+            if (supertype != null) {
+                val parent = declaredTypes[supertype]
+                when {
+                    parent == null ->
+                        error(
+                            "Unknown supertype '$supertype' of '${decl.name}'" +
+                                didYouMean(supertype, declaredTypes.keys),
+                            decl.span,
+                        )
+                    parent.kind != TypeDeclKind.SEALED_CLASS &&
+                        parent.kind != TypeDeclKind.SEALED_INTERFACE ->
+                        error(
+                            "Supertype '$supertype' of '${decl.name}' is not " +
+                                "a sealed class or sealed interface",
+                            decl.span,
+                        )
+                }
+            }
+        }
+    }
+
+    private fun containsLambda(expr: Expr): Boolean {
+        var found = false
+        AstWalk.forEachExpr(Program(emptyList(), listOf(Stmt.Expression(expr, expr.span)))) {
+            if (it is Expr.Lambda) found = true
+        }
+        return found
+    }
+
     private fun collectFunctions() {
         for (function in program.functions) {
             if (function.name in functionSignatures) {
                 error("Duplicate function '${function.name}'", function.span)
                 continue
+            }
+            // Shadowing a builtin/host/intrinsic name is legal (the
+            // user function wins) but almost always a surprise, so
+            // it warns. Generated glue and constructors are exempt.
+            if (!function.name.startsWith("__rot_") &&
+                function.receiverType == null &&
+                function.name !in declaredTypes
+            ) {
+                val shadowed =
+                    when {
+                        Builtins.signature(function.name) != null -> "builtin"
+                        host.signature(function.name) != null -> "host function"
+                        SuspendIntrinsics.isIntrinsic(function.name) ->
+                            "coroutine intrinsic"
+                        else -> null
+                    }
+                if (shadowed != null) {
+                    warn(
+                        "Function '${function.name}' shadows the $shadowed " +
+                            "of the same name; calls now resolve to this function",
+                        function.span,
+                    )
+                }
             }
             val typeParameters = function.typeParameters.toSet()
             if (typeParameters.size != function.typeParameters.size) {
@@ -672,7 +828,7 @@ internal class Checker(
         construct: String,
     ) {
         val type = checkExpr(condition, scopes)
-        if (type != TypeExpr.BOOL && type != TypeExpr.ANY) {
+        if (type != TypeExpr.BOOL && type != TypeExpr.ANY && type !is TypeExpr.Variable) {
             error("'$construct' condition must be Bool, got ${type.render()}", condition.span)
         }
         if (condition is Expr.Literal && condition.value is RotValue.BoolValue) {
@@ -688,10 +844,20 @@ internal class Checker(
         when (condition) {
             is Expr.IsType -> {
                 val variable = condition.target as? Expr.Variable
-                if (variable != null && positive) {
-                    mapOf(variable.name to condition.type)
-                } else {
-                    emptyMap()
+                when {
+                    variable == null -> emptyMap()
+                    positive -> mapOf(variable.name to condition.type)
+                    // Negative narrowing is resolved against the
+                    // variable's current type in narrowedScopes:
+                    // union members and the nullable inner type are
+                    // subtracted (`x !is Circle` leaves the rest).
+                    else ->
+                        mapOf(
+                            variable.name to
+                                TypeExpr.Named(
+                                    NOT_TYPE_PREFIX + condition.type.render(),
+                                ),
+                        )
                 }
             }
             is Expr.Binary ->
@@ -741,19 +907,82 @@ internal class Checker(
         for ((name, type) in narrow) {
             val existing = lookup(name, scopes) ?: continue
             val narrowed =
-                if (type == NON_NULL_MARKER) {
-                    when (val current = existing.type) {
-                        is TypeExpr.Nullable -> current.inner
-                        else -> current
+                when {
+                    type == NON_NULL_MARKER ->
+                        when (val current = existing.type) {
+                            is TypeExpr.Nullable -> current.inner
+                            else -> current
+                        }
+                    type is TypeExpr.Named && type.name.startsWith(NOT_TYPE_PREFIX) -> {
+                        val excluded =
+                            TypeExpr.parse(type.name.removePrefix(NOT_TYPE_PREFIX))
+                        when (val current = existing.type) {
+                            is TypeExpr.Union ->
+                                TypeExpr.unionOf(
+                                    current.members.filter { it != excluded },
+                                )
+                            is TypeExpr.Nullable ->
+                                if (current.inner == excluded) {
+                                    TypeExpr.NULL
+                                } else {
+                                    current
+                                }
+                            else -> current
+                        }
                     }
-                } else {
-                    type
+                    else -> type
                 }
             scope.symbols[name] = Symbol(narrowed, existing.mutable, existing.span, existing.kind)
             scope.symbols[name]?.used = true
             existing.used = true
         }
         return if (scope.symbols.isEmpty()) scopes else scopes + scope
+    }
+
+    /**
+     * Validates `value.field = rhs` (or `value["field"] = rhs`) where
+     * value has a declared type: the field must exist, must be a `var`
+     * field (a `val` field changes through `copy(field = ...)`), and
+     * the stored type must fit the field type, type parameters of a
+     * generic declared type substituted from the value's arguments.
+     */
+    private fun checkDeclaredFieldAssign(
+        container: TypeExpr,
+        fieldName: String,
+        valueType: TypeExpr,
+        span: SourceSpan,
+    ) {
+        val (decl, bindings) = declaredDeclOf(container) ?: return
+        val field = decl.fields.firstOrNull { it.name == fieldName }
+        when {
+            field == null -> {
+                val members = declaredMemberNames(decl)
+                val hint = didYouMean(fieldName, members)
+                val available =
+                    if (hint.isEmpty()) {
+                        " (members: ${members.distinct().joinToString(", ")})"
+                    } else {
+                        hint
+                    }
+                error("Unknown field '$fieldName' on ${decl.name}$available", span)
+            }
+            !field.mutable ->
+                error(
+                    "Cannot assign to 'val' field '${decl.name}.$fieldName'; " +
+                        "declare it 'var' or use copy($fieldName = ...)",
+                    span,
+                )
+            else -> {
+                val expected = (field.richType ?: TypeExpr.ANY).substitute(bindings)
+                if (!assignable(valueType, expected)) {
+                    error(
+                        "Cannot assign ${valueType.render()} to field " +
+                            "'${decl.name}.$fieldName' of type ${expected.render()}",
+                        span,
+                    )
+                }
+            }
+        }
     }
 
     private fun checkStatement(
@@ -791,6 +1020,12 @@ internal class Checker(
                 }
             }
             is Stmt.Assign -> {
+                if ((statement.value as? Expr.Variable)?.name == statement.name) {
+                    warn(
+                        "Self-assignment '${statement.name} = ${statement.name}' has no effect",
+                        statement.span,
+                    )
+                }
                 val symbol = lookup(statement.name, scopes)
                 val valueType = checkExprExpected(statement.value, scopes, symbol?.type)
                 when {
@@ -853,6 +1088,24 @@ internal class Checker(
                             }
                         }
                         container == TypeExpr.ANY -> Unit
+                        declaredDeclOf(container) != null -> {
+                            val key = (statement.index as? Expr.Literal)?.value
+                            if (key is RotValue.StringValue) {
+                                checkDeclaredFieldAssign(
+                                    container,
+                                    key.value,
+                                    valueType,
+                                    statement.span,
+                                )
+                            } else {
+                                error(
+                                    "Index assignment on ${container.render()} needs a " +
+                                        "literal field name; use field assignment " +
+                                        "('${statement.name}.field = ...') instead",
+                                    statement.span,
+                                )
+                            }
+                        }
                         else ->
                             error(
                                 "Index assignment needs a List or Map, got ${container.render()}",
@@ -869,30 +1122,44 @@ internal class Checker(
                 } else {
                     symbol.used = true
                     if (!symbol.mutable) {
+                        val hint =
+                            if (statement.name == "this") {
+                                " (Rotlang values are immutable: return a copy " +
+                                    "with the new field instead of mutating 'this')"
+                            } else {
+                                " (declare it with var)"
+                            }
                         error(
                             "Cannot update '${statement.name}.${statement.field}' because " +
-                                "'${statement.name}' is immutable (declare it with var)",
+                                "'${statement.name}' is immutable$hint",
                             statement.span,
                         )
                     }
                     val container = symbol.type
-                    if (container is TypeExpr.Generic && container.name == "Map") {
-                        val element = container.arguments.getOrNull(1) ?: TypeExpr.ANY
-                        if (!assignable(valueType, element)) {
-                            error(
-                                "Cannot store ${valueType.render()} in ${container.render()}",
+                    when {
+                        declaredDeclOf(container) != null ->
+                            checkDeclaredFieldAssign(
+                                container,
+                                statement.field,
+                                valueType,
                                 statement.span,
                             )
+                        container is TypeExpr.Generic && container.name == "Map" -> {
+                            val element = container.arguments.getOrNull(1) ?: TypeExpr.ANY
+                            if (!assignable(valueType, element)) {
+                                error(
+                                    "Cannot store ${valueType.render()} in ${container.render()}",
+                                    statement.span,
+                                )
+                            }
                         }
-                    } else if (container != TypeExpr.ANY &&
-                        container != TypeExpr.Named("Map") &&
-                        !(container is TypeExpr.Named && container.name in declaredTypes) &&
-                        !(container is TypeExpr.Generic && container.name in declaredTypes)
-                    ) {
-                        error(
-                            "Field assignment needs a Map, got ${container.render()}",
-                            statement.span,
-                        )
+                        container == TypeExpr.ANY || container == TypeExpr.Named("Map") -> Unit
+                        else ->
+                            error(
+                                "Field assignment needs a Map or a declared type, " +
+                                    "got ${container.render()}",
+                                statement.span,
+                            )
                     }
                 }
             }
@@ -1106,6 +1373,7 @@ internal class Checker(
         var result: TypeExpr? = null
         var exhaustive = false
         val seenLiterals = mutableSetOf<String>()
+        val seenTypePatterns = mutableSetOf<String>()
         var catchAllSeen = false
         for (branch in branches) {
             if (catchAllSeen) {
@@ -1122,11 +1390,39 @@ internal class Checker(
                 }
             }
             if (isCatchAll(branch.pattern) && branch.guard == null) catchAllSeen = true
+            val typePatternName =
+                when (val pattern = branch.pattern) {
+                    is Pattern.TypePattern -> pattern.type.render()
+                    is Pattern.Binding -> pattern.type?.render()
+                    else -> null
+                }
+            if (typePatternName != null && branch.guard == null) {
+                if (!seenTypePatterns.add(typePatternName)) {
+                    warn(
+                        "Duplicate when branch for type $typePatternName; " +
+                            "the first branch always wins",
+                        branch.span,
+                    )
+                }
+            }
             checkPattern(branch.pattern, subjectType)
             if (isCatchAll(branch.pattern) && branch.guard == null) exhaustive = true
             val branchScope = Scope()
             patternBinding(branch.pattern, subjectType, branch.span)?.let { (name, type) ->
                 branchScope.symbols[name] = Symbol(type, mutable = false, branch.span, "match")
+            }
+            // Smart cast: `when (shape) { is Circle -> shape.radius }`
+            // narrows the subject variable to the tested type inside
+            // the branch, like `if (shape is Circle)`.
+            val patternType =
+                when (val pattern = branch.pattern) {
+                    is Pattern.TypePattern -> pattern.type
+                    is Pattern.Binding -> pattern.type
+                    else -> null
+                }
+            if (subject is Expr.Variable && patternType != null) {
+                branchScope.symbols[subject.name] =
+                    Symbol(patternType, mutable = false, branch.span, "match")
             }
             val branchScopes = scopes + branchScope
             branch.guard?.let { guard ->
@@ -1198,14 +1494,88 @@ internal class Checker(
         expr: Expr,
         scopes: List<Scope>,
         expected: TypeExpr?,
-    ): TypeExpr =
-        if (expr is Expr.Lambda &&
-            expected is TypeExpr.FunctionType &&
-            expected.suspend
-        ) {
-            checkLambda(expr, scopes, forceSuspend = true)
-        } else {
-            checkExpr(expr, scopes)
+    ): TypeExpr {
+        if (expr is Expr.Lambda && expected is TypeExpr.FunctionType) {
+            // Bidirectional lambda inference: parameter types flow
+            // from the expected function type into unannotated lambda
+            // parameters, so `val heal: (Player) -> Int = { it.hp }`
+            // knows `it: Player` and a typo'd field is an error. A
+            // suspend slot also makes a plain brace lambda suspend.
+            val hints =
+                expr.parameters
+                    .mapIndexedNotNull { index, parameter ->
+                        val hinted = expected.parameters.getOrNull(index)
+                        if (parameter.richType == null && hinted != null) {
+                            parameter.name to hinted
+                        } else {
+                            null
+                        }
+                    }.toMap()
+            return checkLambda(
+                expr,
+                scopes,
+                forceSuspend = expected.suspend,
+                parameterHints = hints,
+            )
+        }
+        if (expr is Expr.Call && expected != null) {
+            return checkCall(expr, scopes, expected)
+        }
+        if (expr is Expr.Variable && expected is TypeExpr.FunctionType) {
+            // A generic function/builtin reference in a typed slot
+            // instantiates its type variables from the slot:
+            // `val smaller: (Int, Int) -> Int = min`.
+            val generic =
+                functionSignatures[expr.name]?.let {
+                    TypeExpr.FunctionType(
+                        it.richParameterTypes,
+                        it.richReturnType,
+                        suspend = it.isSuspend,
+                        parameterNames = it.parameterNames,
+                    )
+                } ?: Builtins.signature(expr.name)?.let {
+                    TypeExpr.FunctionType(
+                        it.parameterTypes,
+                        it.returnType,
+                        parameterNames = it.parameterNames,
+                    )
+                }
+            if (lookup(expr.name, scopes) == null &&
+                generic != null &&
+                generic.parameters.size == expected.parameters.size &&
+                generic.variables().isNotEmpty()
+            ) {
+                val bindings = mutableMapOf<String, TypeExpr>()
+                generic.parameters.zip(expected.parameters).forEach { (param, slot) ->
+                    unifyType(param, slot, bindings)
+                }
+                unifyType(generic.returnType, expected.returnType, bindings)
+                val instantiated =
+                    TypeExpr.FunctionType(
+                        generic.parameters.map { it.substitute(bindings) },
+                        generic.returnType.substitute(bindings),
+                        suspend = generic.suspend,
+                        parameterNames = generic.parameterNames,
+                    )
+                if (assignable(instantiated, expected)) {
+                    lookup(expr.name, scopes)?.used = true
+                    return expected
+                }
+            }
+        }
+        return checkExpr(expr, scopes)
+    }
+
+    /** True when [type] mentions Any anywhere (expected-type seeding skips those). */
+    private fun containsAny(type: TypeExpr): Boolean =
+        when (type) {
+            TypeExpr.ANY -> true
+            is TypeExpr.Generic -> type.arguments.any { containsAny(it) }
+            is TypeExpr.Nullable -> containsAny(type.inner)
+            is TypeExpr.Union -> type.members.any { containsAny(it) }
+            is TypeExpr.FunctionType ->
+                type.parameters.any { containsAny(it) } || containsAny(type.returnType)
+            else -> false
         }
 
     private fun requireSuspendContext(
@@ -1491,19 +1861,29 @@ internal class Checker(
                 val operand = checkExpr(expr.operand, scopes)
                 when (expr.op) {
                     UnaryOp.NEG -> {
-                        if (operand != TypeExpr.ANY && operand != TypeExpr.INT && operand != TypeExpr.FLOAT) {
+                        if (operand != TypeExpr.ANY &&
+                            operand != TypeExpr.INT &&
+                            operand != TypeExpr.FLOAT &&
+                            operand !is TypeExpr.Variable
+                        ) {
                             error("Unary '-' expects a number, got ${operand.render()}", expr.span)
                         }
                         operand
                     }
                     UnaryOp.NOT -> {
-                        if (operand != TypeExpr.BOOL && operand != TypeExpr.ANY) {
+                        if (operand != TypeExpr.BOOL &&
+                            operand != TypeExpr.ANY &&
+                            operand !is TypeExpr.Variable
+                        ) {
                             error("'!' expects Bool, got ${operand.render()}", expr.span)
                         }
                         TypeExpr.BOOL
                     }
                     UnaryOp.BIT_NOT -> {
-                        if (operand != TypeExpr.INT && operand != TypeExpr.ANY) {
+                        if (operand != TypeExpr.INT &&
+                            operand != TypeExpr.ANY &&
+                            operand !is TypeExpr.Variable
+                        ) {
                             error("'~' expects Int, got ${operand.render()}", expr.span)
                         }
                         TypeExpr.INT
@@ -1538,22 +1918,49 @@ internal class Checker(
                         if (calleeType.suspend) {
                             requireSuspendContext("Calling a suspend function value", expr.span)
                         }
+                        // Generic function values (`val clampFn = clamp`)
+                        // bind their type variables from the arguments:
+                        // clampFn(value = 42, ...) is (Int, Int, Int) -> Int.
+                        val bindings = mutableMapOf<String, TypeExpr>()
+                        argumentTypes.forEachIndexed { index, actual ->
+                            val paramIndex = paramIndexOf.getOrElse(index) { index }
+                            calleeType.parameters.getOrNull(paramIndex)?.let { param ->
+                                unifyType(param, actual, bindings)
+                            }
+                        }
                         if (argumentTypes.size == calleeType.parameters.size) {
                             argumentTypes.forEachIndexed { index, actual ->
                                 val paramIndex = paramIndexOf.getOrElse(index) { index }
-                                val expected = calleeType.parameters.getOrNull(paramIndex)
-                                if (expected != null && !assignable(actual, expected)) {
+                                val expected =
+                                    calleeType.parameters
+                                        .getOrNull(paramIndex)
+                                        ?.substitute(bindings)
+                                if (expected != null &&
+                                    expected !is TypeExpr.Variable &&
+                                    !assignable(actual, expected)
+                                ) {
+                                    val calleeName =
+                                        (expr.callee as? Expr.Variable)?.name
                                     error(
-                                        "Argument ${paramIndex + 1} expects ${expected.render()}, " +
+                                        "Argument ${paramIndex + 1}" +
+                                            (
+                                                if (calleeName != null) {
+                                                    " of '$calleeName'"
+                                                } else {
+                                                    ""
+                                                }
+                                            ) +
+                                            " expects ${expected.render()}, " +
                                             "got ${actual.render()}",
                                         expr.span,
                                     )
                                 }
                             }
                         }
-                        calleeType.returnType
+                        calleeType.returnType.substitute(bindings)
                     }
                     TypeExpr.ANY, TypeExpr.Named("Function") -> TypeExpr.ANY
+                    is TypeExpr.Variable -> TypeExpr.ANY
                     else -> {
                         error("Value of type ${calleeType.render()} is not callable", expr.span)
                         TypeExpr.ANY
@@ -1563,13 +1970,13 @@ internal class Checker(
             is Expr.Index -> {
                 val target = checkExpr(expr.target, scopes)
                 val index = checkExpr(expr.index, scopes)
-                indexResultType(target, index, expr.span, expr.index.span)
+                indexResultType(target, index, expr.span, expr.index.span, expr.index)
             }
             is Expr.SafeIndex -> {
                 val target = checkExpr(expr.target, scopes)
                 val index = checkExpr(expr.index, scopes)
                 val inner = if (target is TypeExpr.Nullable) target.inner else target
-                TypeExpr.nullable(indexResultType(inner, index, expr.span, expr.index.span))
+                TypeExpr.nullable(indexResultType(inner, index, expr.span, expr.index.span, expr.index))
             }
             is Expr.Field -> fieldResultType(checkExpr(expr.target, scopes), expr.name, expr.span)
             is Expr.SafeField -> {
@@ -1607,8 +2014,27 @@ internal class Checker(
         index: TypeExpr,
         span: SourceSpan,
         indexSpan: SourceSpan,
+        indexExpr: Expr? = null,
     ): TypeExpr =
         when {
+            target is TypeExpr.Variable -> TypeExpr.ANY
+            declaredDeclOf(target) != null -> {
+                // `player["hp"]` is field access with a literal key and
+                // is checked exactly like `player.hp`; a computed key on
+                // a declared type cannot be checked, so it is an error
+                // pointing at the field form.
+                val key = (indexExpr as? Expr.Literal)?.value
+                if (key is RotValue.StringValue) {
+                    fieldResultType(target, key.value, span)
+                } else {
+                    error(
+                        "Indexing ${target.render()} needs a literal field name; " +
+                            "use field access ('value.field') instead",
+                        span,
+                    )
+                    TypeExpr.ANY
+                }
+            }
             target is TypeExpr.Generic && target.name == "List" -> {
                 if (index != TypeExpr.INT && index != TypeExpr.ANY) {
                     error("List index must be Int, got ${index.render()}", indexSpan)
@@ -1636,27 +2062,129 @@ internal class Checker(
             }
         }
 
+    /**
+     * The declared type behind [target] (`Player`, `Box<Int>`), with the
+     * type-parameter bindings its arguments imply, or null when [target]
+     * is not a data/sealed/enum/object type.
+     */
+    private fun declaredDeclOf(target: TypeExpr): Pair<TypeDecl, Map<String, TypeExpr>>? =
+        when (target) {
+            is TypeExpr.Named -> declaredTypes[target.name]?.let { it to emptyMap() }
+            is TypeExpr.Generic ->
+                declaredTypes[target.name]?.let { decl ->
+                    decl to decl.typeParameters.zip(target.arguments).toMap()
+                }
+            else -> null
+        }
+
+    /** Every member name a declared type exposes, for diagnostics. */
+    private fun declaredMemberNames(decl: TypeDecl): List<String> =
+        decl.fields.map { it.name } +
+            decl.enumEntries +
+            decl.methods.map { it.name } +
+            decl.companionMethods.map { it.name } +
+            listOf("type") +
+            if (decl.kind == TypeDeclKind.ENUM_CLASS) {
+                listOf("name", "ordinal", "entries", "values", "valueOf")
+            } else {
+                listOf("copy", "toString", "hashCode", "equals")
+            }
+
+    /**
+     * Field access on a declared type. A field the type does not declare
+     * is always a compile-time error (with a did-you-mean hint when one
+     * is close, and the full member list otherwise): `Audio.volme`,
+     * `player.hq` and `Kind.NOPE` never reach the VM. Methods are not
+     * fields, so a bare `player.heal` explains it must be called.
+     */
+    private fun declaredFieldType(
+        decl: TypeDecl,
+        bindings: Map<String, TypeExpr>,
+        name: String,
+        span: SourceSpan,
+    ): TypeExpr {
+        val field = decl.fields.firstOrNull { it.name == name }
+        if (field != null) {
+            return (field.richType ?: TypeExpr.ANY).substitute(bindings)
+        }
+        if (decl.kind == TypeDeclKind.ENUM_CLASS) {
+            when {
+                name in decl.enumEntries -> return TypeExpr.Named(decl.name)
+                name == "name" -> return TypeExpr.STRING
+                name == "ordinal" -> return TypeExpr.INT
+                name == "entries" -> {
+                    // Only the enum name itself carries entries
+                    // (`Kind.entries`, rewritten by the parser); an
+                    // entry value does not.
+                    error(
+                        "'entries' belongs to the enum ${decl.name} itself: " +
+                            "write ${decl.name}.entries",
+                        span,
+                    )
+                    return TypeExpr.listOf(TypeExpr.Named(decl.name))
+                }
+            }
+        }
+        if (name == "type") return TypeExpr.STRING
+        val method =
+            decl.methods.firstOrNull { it.name == name }
+                ?: decl.companionMethods.firstOrNull { it.name == name }
+        if (method != null) {
+            error(
+                "'$name' is a method of ${decl.name}, not a field; " +
+                    "call it as value.$name(...)",
+                span,
+            )
+            return TypeExpr.ANY
+        }
+        if (name in setOf("copy", "toString", "hashCode", "equals", "values", "valueOf")) {
+            error(
+                "'$name' is a generated method of ${decl.name}, not a field; " +
+                    "call it as value.$name(...)",
+                span,
+            )
+            return TypeExpr.ANY
+        }
+        val members = declaredMemberNames(decl)
+        val hint = didYouMean(name, members)
+        val available =
+            if (hint.isEmpty()) {
+                " (members: ${members.distinct().joinToString(", ")})"
+            } else {
+                hint
+            }
+        error("Unknown field '$name' on ${decl.name}$available", span)
+        return TypeExpr.ANY
+    }
+
     @Suppress("CyclomaticComplexMethod") // exhaustive field-type dispatch
     private fun fieldResultType(
         target: TypeExpr,
         name: String,
         span: SourceSpan,
     ): TypeExpr {
+        // A declared type's own members win over the builtin container
+        // fields: `kind.size` on an enum with a `size` field is that
+        // field, and an undeclared member is an error, never a map key.
+        declaredDeclOf(target)?.let { (decl, bindings) ->
+            return declaredFieldType(decl, bindings, name, span)
+        }
+        if (target is TypeExpr.Variable) return TypeExpr.ANY
+        if (target is TypeExpr.Union) {
+            // Field access on a union is sound only when every member
+            // has the field; the result joins the member field types.
+            var joined: TypeExpr? = null
+            for (member in target.members) {
+                val memberType = fieldResultType(member, name, span)
+                joined = if (joined == null) memberType else TypeExpr.join(joined, memberType)
+            }
+            return joined ?: TypeExpr.ANY
+        }
         val isContainer =
             target == TypeExpr.STRING ||
                 (target is TypeExpr.Generic && (target.name == "List" || target.name == "Map")) ||
                 target == TypeExpr.Named("List") ||
                 target == TypeExpr.Named("Map")
-        // A declared type's own field wins over the builtin container
-        // fields: `kind.size` on an enum with a `size` field is that field.
-        if (target is TypeExpr.Named && target.name in declaredTypes) {
-            val decl = declaredTypes.getValue(target.name)
-            val field = decl.fields.firstOrNull { it.name == name }
-            if (field != null) return field.richType ?: TypeExpr.ANY
-            if (decl.kind == TypeDeclKind.ENUM_CLASS && name in decl.enumEntries) {
-                return TypeExpr.Named(decl.name)
-            }
-        }
         return when (name) {
             "length", "size" -> {
                 if (!isContainer && target != TypeExpr.ANY) {
@@ -1678,40 +2206,14 @@ internal class Checker(
             }
             else ->
                 when {
-                    target is TypeExpr.Named && target.name in declaredTypes -> {
-                        val decl = declaredTypes.getValue(target.name)
-                        when {
-                            decl.kind == TypeDeclKind.ENUM_CLASS && name in decl.enumEntries ->
-                                TypeExpr.Named(decl.name)
-                            name == "type" || name == "name" -> TypeExpr.STRING
-                            name == "ordinal" -> TypeExpr.INT
-                            else -> {
-                                val field = decl.fields.firstOrNull { it.name == name }
-                                if (field == null) {
-                                    val candidates =
-                                        decl.fields.map { it.name } +
-                                            decl.enumEntries +
-                                            listOf("type", "name", "ordinal")
-                                    val hint = didYouMean(name, candidates)
-                                    if (hint.isNotEmpty()) {
-                                        error(
-                                            "Unknown field '$name' on ${decl.name}$hint",
-                                            span,
-                                        )
-                                    }
-                                }
-                                field?.richType ?: TypeExpr.ANY
-                            }
-                        }
-                    }
-                    target is TypeExpr.Generic && target.name in declaredTypes -> TypeExpr.ANY
                     target is TypeExpr.Generic && target.name == "Map" ->
                         target.arguments.getOrNull(1) ?: TypeExpr.ANY
                     target == TypeExpr.ANY || target == TypeExpr.Named("Map") -> TypeExpr.ANY
                     else -> {
                         error(
                             "Unknown field '$name' on ${target.render()} " +
-                                "(supported: length, size, isEmpty; maps allow any key)",
+                                "(supported: length, size, isEmpty; maps allow any key)" +
+                                didYouMean(name, listOf("length", "size", "isEmpty")),
                             span,
                         )
                         TypeExpr.ANY
@@ -1775,6 +2277,29 @@ internal class Checker(
         expr: Expr.Binary,
         scopes: List<Scope>,
     ): TypeExpr {
+        if (expr.op == BinaryOp.AND || expr.op == BinaryOp.OR) {
+            // Short-circuit narrowing: the right side of `&&` runs
+            // only when the left held, and the right side of `||`
+            // only when it did not, so `name != null &&
+            // name.length > 0` and `shape !is Circle ||
+            // shape.radius > 0` type-check without a cast.
+            val left = checkExpr(expr.left, scopes)
+            val right =
+                checkExpr(
+                    expr.right,
+                    narrowedScopes(scopes, expr.left, expr.op == BinaryOp.AND),
+                )
+            if ((left != TypeExpr.BOOL && left != TypeExpr.ANY) ||
+                (right != TypeExpr.BOOL && right != TypeExpr.ANY)
+            ) {
+                error(
+                    "Logical operator expects Bool operands, got " +
+                        "${left.render()} and ${right.render()}",
+                    expr.span,
+                )
+            }
+            return TypeExpr.BOOL
+        }
         val left = checkExpr(expr.left, scopes)
         val right = checkExpr(expr.right, scopes)
         if ((expr.op == BinaryOp.DIV || expr.op == BinaryOp.MOD) &&
@@ -1794,6 +2319,16 @@ internal class Checker(
 
         fun numeric(): TypeExpr? =
             when {
+                // A type variable may instantiate to a number; the
+                // operation defers to the instantiation, like Any.
+                left is TypeExpr.Variable || right is TypeExpr.Variable ->
+                    when {
+                        left == TypeExpr.FLOAT || right == TypeExpr.FLOAT ->
+                            TypeExpr.FLOAT
+                        left == TypeExpr.INT || right == TypeExpr.INT ->
+                            TypeExpr.INT
+                        else -> TypeExpr.ANY
+                    }
                 left == TypeExpr.FLOAT || right == TypeExpr.FLOAT -> {
                     if ((left == TypeExpr.FLOAT || left == TypeExpr.INT || left == TypeExpr.ANY) &&
                         (right == TypeExpr.FLOAT || right == TypeExpr.INT || right == TypeExpr.ANY)
@@ -1886,6 +2421,15 @@ internal class Checker(
                 TypeExpr.BOOL
             }
             BinaryOp.EQ, BinaryOp.NE -> {
+                val leftVar = (expr.left as? Expr.Variable)?.name
+                val rightVar = (expr.right as? Expr.Variable)?.name
+                if (leftVar != null && leftVar == rightVar) {
+                    warn(
+                        "Comparing '$leftVar' with itself is always " +
+                            if (expr.op == BinaryOp.EQ) "true" else "false",
+                        expr.span,
+                    )
+                }
                 val comparable =
                     left == right ||
                         left == TypeExpr.ANY ||
@@ -1897,6 +2441,8 @@ internal class Checker(
                         right is TypeExpr.Nullable ||
                         left is TypeExpr.Union ||
                         right is TypeExpr.Union ||
+                        left is TypeExpr.Variable ||
+                        right is TypeExpr.Variable ||
                         assignable(left, right) ||
                         assignable(right, left)
                 if (!comparable) {
@@ -1912,7 +2458,9 @@ internal class Checker(
                     (isNumeric(left) && isNumeric(right)) ||
                         (left == TypeExpr.STRING && right == TypeExpr.STRING) ||
                         left == TypeExpr.ANY ||
-                        right == TypeExpr.ANY
+                        right == TypeExpr.ANY ||
+                        left is TypeExpr.Variable ||
+                        right is TypeExpr.Variable
                 if (!comparable) {
                     error(
                         "Cannot order ${left.render()} against ${right.render()}",
@@ -1979,7 +2527,11 @@ internal class Checker(
                 seenNamed = true
                 val paramIndex = parameterNames.indexOf(argName)
                 if (paramIndex < 0) {
-                    error("Function '$name' has no parameter named '$argName'", span)
+                    error(
+                        "Function '$name' has no parameter named '$argName'" +
+                            didYouMean(argName, parameterNames),
+                        span,
+                    )
                     ok = false
                 } else if (resolved[paramIndex] != null) {
                     error("Argument '$argName' given twice in call to '$name'", span)
@@ -2171,9 +2723,96 @@ internal class Checker(
         return arguments.indices.toList()
     }
 
+    /**
+     * Precise result type for parser-generated calls (`__rot_copy`,
+     * method dispatchers, enum helpers, componentN), whose generated
+     * signatures are deliberately Any-shaped. Without this,
+     * `player.copy(hp = 1).hp` and `player.heal()` typed Any and
+     * every downstream check silently turned off. Also rejects a
+     * dispatched method the receiver's declared type does not have:
+     * the parser rewrites any globally-known method name, so
+     * `player.fly()` (fly exists on Enemy) must fail here.
+     */
+    private fun generatedCallReturn(
+        name: String,
+        argumentTypes: List<TypeExpr>,
+        span: SourceSpan,
+    ): TypeExpr? {
+        val target = argumentTypes.firstOrNull() ?: TypeExpr.ANY
+        return when {
+            name == "__rot_copy" -> target
+            name == "__rot_toString" -> TypeExpr.STRING
+            name.startsWith("__rot_dispatch_") -> {
+                val methodName = name.removePrefix("__rot_dispatch_")
+                val declared = declaredDeclOf(target)
+                if (declared == null) {
+                    TypeExpr.ANY
+                } else {
+                    val (decl, bindings) = declared
+                    val method = decl.methods.firstOrNull { it.name == methodName }
+                    if (method == null) {
+                        error(
+                            "Unknown method '$methodName' on ${decl.name}" +
+                                didYouMean(
+                                    methodName,
+                                    decl.methods.map { it.name } +
+                                        declaredMemberNames(decl),
+                                ),
+                            span,
+                        )
+                        TypeExpr.ANY
+                    } else {
+                        (method.richReturnType ?: TypeExpr.ANY).substitute(bindings)
+                    }
+                }
+            }
+            name.startsWith("__rot_enum_values_") -> {
+                val enumName = name.removePrefix("__rot_enum_values_")
+                if (enumName in declaredTypes) {
+                    TypeExpr.listOf(TypeExpr.Named(enumName))
+                } else {
+                    TypeExpr.ANY
+                }
+            }
+            name.startsWith("__rot_enum_valueOf_") -> {
+                val enumName = name.removePrefix("__rot_enum_valueOf_")
+                if (target != TypeExpr.STRING && target != TypeExpr.ANY) {
+                    error(
+                        "$enumName.valueOf expects a String entry name, " +
+                            "got ${target.render()}",
+                        span,
+                    )
+                }
+                if (enumName in declaredTypes) TypeExpr.Named(enumName) else TypeExpr.ANY
+            }
+            name.startsWith("__rot_component") -> {
+                val index =
+                    name.removePrefix("__rot_component").toIntOrNull()?.minus(1)
+                val declared = declaredDeclOf(target)
+                when {
+                    index == null -> TypeExpr.ANY
+                    declared != null -> {
+                        val (decl, bindings) = declared
+                        val field =
+                            decl.fields
+                                .filter { it.constructorField }
+                                .getOrNull(index)
+                        (field?.richType ?: TypeExpr.ANY).substitute(bindings)
+                    }
+                    target is TypeExpr.Generic && target.name == "List" ->
+                        target.arguments.firstOrNull() ?: TypeExpr.ANY
+                    else -> TypeExpr.ANY
+                }
+            }
+            else -> null
+        }
+    }
+
+    @Suppress("LongMethod", "CyclomaticComplexMethod") // exhaustive callee-kind dispatch
     private fun checkCall(
         expr: Expr.Call,
         scopes: List<Scope>,
+        expectedReturn: TypeExpr? = null,
     ): TypeExpr {
         val symbol = lookup(expr.name, scopes)
         if (symbol != null) {
@@ -2205,11 +2844,26 @@ internal class Checker(
                             expr.span,
                         )
                     }
+                    // Generic function values (`val clampFn = clamp`)
+                    // bind type variables from the arguments.
+                    val bindings = mutableMapOf<String, TypeExpr>()
+                    argumentTypes.forEachIndexed { index, actual ->
+                        val paramIndex = paramIndexOf.getOrElse(index) { index }
+                        type.parameters.getOrNull(paramIndex)?.let { param ->
+                            unifyType(param, actual, bindings)
+                        }
+                    }
                     if (argumentTypes.size == type.parameters.size) {
                         argumentTypes.forEachIndexed { index, actual ->
                             val paramIndex = paramIndexOf.getOrElse(index) { index }
-                            val expected = type.parameters.getOrNull(paramIndex)
-                            if (expected != null && !assignable(actual, expected)) {
+                            val expected =
+                                type.parameters
+                                    .getOrNull(paramIndex)
+                                    ?.substitute(bindings)
+                            if (expected != null &&
+                                expected !is TypeExpr.Variable &&
+                                !assignable(actual, expected)
+                            ) {
                                 error(
                                     "Argument ${paramIndex + 1} of '${expr.name}' expects " +
                                         "${expected.render()}, got ${actual.render()}",
@@ -2218,7 +2872,7 @@ internal class Checker(
                             }
                         }
                     }
-                    type.returnType
+                    type.returnType.substitute(bindings)
                 }
                 TypeExpr.ANY, TypeExpr.Named("Function") -> TypeExpr.ANY
                 else -> {
@@ -2246,24 +2900,43 @@ internal class Checker(
                     expr.span,
                 )
             }
-            val argumentTypes =
-                expr.arguments.mapIndexed { index, argument ->
-                    val paramIndex =
-                        expr.argumentNames
-                            .getOrNull(index)
-                            ?.let { signature.parameterNames.indexOf(it) }
-                            ?: index
-                    val expected = signature.richParameterTypes.getOrNull(paramIndex)
-                    checkExprExpected(argument, scopes, expected)
-                }
-            if (resolved == null) return signature.richReturnType
-            // Type-check in parameter order; defaults are constant and were
-            // validated at declaration time against the parameter type here.
-            val bindings = mutableMapOf<String, TypeExpr>()
-            val typeByExpr = java.util.IdentityHashMap<Expr, TypeExpr>()
-            expr.arguments.forEachIndexed { index, argument ->
-                typeByExpr[argument] = argumentTypes[index]
+            if (resolved == null) {
+                // Still check argument expressions for their own errors.
+                for (argument in expr.arguments) checkExpr(argument, scopes)
+                return signature.richReturnType
             }
+            val bindings = mutableMapOf<String, TypeExpr>()
+            // Expected return type binds type variables the arguments
+            // leave open: `val xs: List<Int> = emptyList()` and
+            // `val n: Int = identity(...)` infer from the slot.
+            if (expectedReturn != null && !containsAny(expectedReturn)) {
+                unifyType(signature.richReturnType, expectedReturn, bindings)
+            }
+            // Check non-lambda arguments first so their types bind the
+            // type variables; lambdas then see substituted parameter
+            // types (`sumByInt(enemies) { it.hp }` knows it: Enemy,
+            // not the still-open T).
+            val typeByExpr = java.util.IdentityHashMap<Expr, TypeExpr>()
+            for (pass in 0..1) {
+                signature.richParameterTypes.forEachIndexed { index, paramType ->
+                    val argument = resolved[index] ?: return@forEachIndexed
+                    if ((argument is Expr.Lambda) != (pass == 1)) {
+                        return@forEachIndexed
+                    }
+                    val expected = paramType.substitute(bindings)
+                    val actual = checkExprExpected(argument, scopes, expected)
+                    typeByExpr[argument] = actual
+                    unifyType(paramType, actual, bindings)
+                }
+            }
+            // Arguments resolveArguments could not place (arity errors
+            // already reported) still get checked for inner errors.
+            for (argument in expr.arguments) {
+                if (argument !in typeByExpr) {
+                    typeByExpr[argument] = checkExpr(argument, scopes)
+                }
+            }
+            val argumentTypes = expr.arguments.map { typeByExpr[it] ?: TypeExpr.ANY }
             signature.richParameterTypes.forEachIndexed { index, paramType ->
                 val argument = resolved[index]
                 val actual =
@@ -2285,13 +2958,17 @@ internal class Checker(
                     }
                 val expected = paramType.substitute(bindings)
                 if (actual != null && !assignable(actual, expected)) {
+                    val paramName = signature.parameterNames.getOrNull(index)
                     error(
-                        "Argument ${index + 1} of '${expr.name}' expects ${expected.render()}, " +
+                        "Argument ${index + 1}" +
+                            (if (paramName != null) " ('$paramName')" else "") +
+                            " of '${expr.name}' expects ${expected.render()}, " +
                             "got ${actual.render()}",
                         expr.span,
                     )
                 }
             }
+            generatedCallReturn(expr.name, argumentTypes, expr.span)?.let { return it }
             return signature.richReturnType.substitute(bindings)
         }
         host.signature(expr.name)?.let { signature ->
@@ -2313,12 +2990,23 @@ internal class Checker(
                 )
             }
             val argumentTypes = expr.arguments.map { checkExpr(it, scopes) }
-            if (expr.argumentNames.all { it == null }) {
-                signature.parameters.zip(argumentTypes).forEachIndexed { index, (parameter, actual) ->
+            // Named arguments are type-checked against the parameter
+            // they name, exactly like positional ones.
+            expr.arguments.indices.forEach { index ->
+                val paramIndex =
+                    expr.argumentNames
+                        .getOrNull(index)
+                        ?.let { argName ->
+                            signature.parameters.indexOfFirst { it.name == argName }
+                        } ?: index
+                val parameter = signature.parameters.getOrNull(paramIndex)
+                val actual = argumentTypes.getOrNull(index)
+                if (parameter != null && actual != null) {
                     val expected = hostType(parameter.typeName)
                     if (!assignable(actual, expected)) {
                         error(
-                            "Argument ${index + 1} of '${expr.name}' expects ${expected.render()}, " +
+                            "Argument ${paramIndex + 1} ('${parameter.name}') " +
+                                "of '${expr.name}' expects ${expected.render()}, " +
                                 "got ${actual.render()}",
                             expr.span,
                         )
@@ -2406,8 +3094,11 @@ internal class Checker(
                 val expected = param.substitute(bindings)
                 // Generic parameters that stayed unbound accept anything.
                 if (expected !is TypeExpr.Variable && !assignable(actual, expected)) {
+                    val paramName = signature.parameterNames.getOrNull(index)
                     error(
-                        "Argument ${index + 1} of '${expr.name}' expects ${expected.render()}, " +
+                        "Argument ${index + 1}" +
+                            (if (paramName != null) " ('$paramName')" else "") +
+                            " of '${expr.name}' expects ${expected.render()}, " +
                             "got ${actual.render()}",
                         expr.span,
                     )
@@ -2416,7 +3107,7 @@ internal class Checker(
             Builtins.argumentError(signature, argumentTypes)?.let { problem ->
                 error("Builtin '${expr.name}' $problem", expr.span)
             }
-            return Builtins.resultType(signature, argumentTypes)
+            return Builtins.resultType(signature, argumentTypes, expectedReturn)
         }
         if (SuspendIntrinsics.isIntrinsic(expr.name)) {
             return checkIntrinsicCall(expr, scopes)
@@ -2762,5 +3453,6 @@ internal class Checker(
                 "Any",
             )
         val NON_NULL_MARKER: TypeExpr = TypeExpr.Named("\$NonNull")
+        const val NOT_TYPE_PREFIX: String = "\$Not:"
     }
 }
