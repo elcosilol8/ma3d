@@ -455,21 +455,50 @@ public fun CommandPaletteOverlay(state: EditorGuiState) {
                                 modifier = Modifier.width(92.dp),
                                 maxLines = 1,
                             )
-                            BasicText(
-                                text = command.title,
-                                style =
-                                    EditorTextStyles.body.copy(
-                                        color =
-                                            if (isHighlighted) {
-                                                palette.accent
+                            Column(modifier = Modifier.weight(1f)) {
+                                BasicText(
+                                    text =
+                                        (
+                                            if (state.commandCatalog.usage.isPinned(command.id)) {
+                                                "★ "
                                             } else {
-                                                palette.textPrimary
-                                            },
-                                    ),
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                                                ""
+                                            }
+                                        ) + command.title,
+                                    style =
+                                        EditorTextStyles.body.copy(
+                                            color =
+                                                when {
+                                                    !command.enabled -> palette.textDisabled
+                                                    isHighlighted -> palette.accent
+                                                    else -> palette.textPrimary
+                                                },
+                                        ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                // Blocked catalogue commands explain why,
+                                // measured from the live session context.
+                                val catalogCommand =
+                                    state.commandCatalog.command(command.id)
+                                if (catalogCommand != null && !command.enabled) {
+                                    BasicText(
+                                        text =
+                                            studioText(
+                                                state,
+                                                catalogCommand
+                                                    .blocker(state.paletteContext())
+                                                    .messageKey,
+                                            ),
+                                        style =
+                                            EditorTextStyles.monoSmall.copy(
+                                                color = palette.warning,
+                                            ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                             if (command.shortcutText.isNotEmpty()) {
                                 BasicText(
                                     text = command.shortcutText,
