@@ -16,13 +16,22 @@
 //! a collision.
 
 pub mod broadphase;
+pub mod grid;
+pub mod joints;
+pub mod query;
 pub mod world;
 
 pub use broadphase::{
     best_axis, suggested_cell_size, AabbOverlap, Broadphase, BroadphaseEntry, BroadphasePair,
     BruteForceBroadphase, PairTracker, SweepAndPrune, UniformGrid,
 };
-pub use world::{BodyShapeKind, Contact, PhysicsWorld, RigidBody, StaticCollider};
+pub use grid::{brute_force_pairs, pack_pair, unpack_pair, SpatialHashGrid};
+pub use joints::{Joint, JointKind};
+pub use query::{ray_aabb, ray_plane, ray_sphere, Ray, RayHit};
+pub use world::{
+    BodyParams, BodyShapeKind, BroadphaseMode, Contact, PhysicsWorld, RigidBody, SleepConfig,
+    SphereSpawn, StaticCollider, StepStats, BODY_STATE_STRIDE,
+};
 
 /// 3D vector of `f32`, the physics/math currency type (Kotlin `Vec3`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
