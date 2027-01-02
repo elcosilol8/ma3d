@@ -226,6 +226,15 @@ public class AnnouncementQueue(
         speaking = null
     }
 
+    /** Head announcement without consuming it (rate-limit checks). */
+    public fun peek(nowMillis: Long): Announcement? {
+        pending.removeAll {
+            it.priority == AnnouncementPriority.POLITE &&
+                nowMillis - it.queuedAtMillis > politeExpiryMillis
+        }
+        return pending.firstOrNull()
+    }
+
     public val pendingCount: Int get() = pending.size
     public val isSpeaking: Boolean get() = speaking != null
 
