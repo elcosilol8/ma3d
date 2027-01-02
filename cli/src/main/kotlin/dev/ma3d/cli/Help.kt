@@ -307,6 +307,84 @@ internal object Help {
                 examples = listOf("ma3d fuzz --iterations 2000", "ma3d fuzz gltf-rig"),
             ),
             CommandHelp(
+                name = "completions",
+                summary = "shell completions generated from this help (bash/zsh/fish/powershell/elvish)",
+                usage = "ma3d completions <bash|zsh|fish|powershell|elvish>",
+                options = Wave8Commands.completionsSpecs,
+                details =
+                    listOf(
+                        "Generated from the same command table as `ma3d help`,",
+                        "so completions never drift from the toolchain surface.",
+                        "Install: ma3d completions bash > ~/.local/share/bash-completion/completions/ma3d",
+                    ),
+                examples = listOf("ma3d completions bash", "ma3d completions fish"),
+            ),
+            CommandHelp(
+                name = "stats",
+                summary = "project census: scripts, scenes, functions, assets, TODOs",
+                usage = "ma3d stats [project-dir]",
+                options = Wave8Commands.statsSpecs,
+                details =
+                    listOf(
+                        "Counts Rotlang lines, scenes, functions and declarations,",
+                        "assets by extension and TODO/FIXME markers. Read-only.",
+                    ),
+                examples = listOf("ma3d stats", "ma3d stats my-game --json"),
+            ),
+            CommandHelp(
+                name = "graph",
+                summary = "scene graph: declared scenes, navigation edges, unreachable scenes",
+                usage = "ma3d graph [project-dir] [--format text|dot|mermaid]",
+                options = Wave8Commands.graphSpecs,
+                details =
+                    listOf(
+                        "Edges come from sceneGo/scenePush/sceneEnter targets.",
+                        "Dangling targets (no such scene) fail the command;",
+                        "--format dot emits Graphviz for Studio/CI diagrams.",
+                    ),
+                examples = listOf("ma3d graph", "ma3d graph --format dot"),
+            ),
+            CommandHelp(
+                name = "verify",
+                summary = "CI gate: layout, entry rule, lockfile, determinism lint, scene graph",
+                usage = "ma3d verify [project-dir] [--strict]",
+                options = Wave8Commands.verifySpecs,
+                details =
+                    listOf(
+                        "One command for CI: descriptor/layout validation, the",
+                        "entry rule (scene game, or fun main for tools), ma3d.lock",
+                        "presence, determinism lint (wall-clock / unseeded random",
+                        "in gameplay scripts) and dangling scene targets.",
+                        "--strict makes warnings fail too.",
+                    ),
+                examples = listOf("ma3d verify", "ma3d verify my-game --strict --json"),
+            ),
+            CommandHelp(
+                name = "export-plan",
+                summary = "AOT export plan without compiling (crate, triple, library, entry)",
+                usage = "ma3d export-plan [project-dir] [--target host|linux|windows|macos]",
+                options = Wave8Commands.exportPlanSpecs,
+                details =
+                    listOf(
+                        "Dry run of `ma3d export`: Rotlang -> Rust -> native",
+                        "library (.so/.dll/.dylib). Asserts the plan in CI before",
+                        "paying for rustc; fails when no entry is declared.",
+                    ),
+                examples = listOf("ma3d export-plan", "ma3d export-plan --target windows"),
+            ),
+            CommandHelp(
+                name = "templates",
+                summary = "list project templates, or show one template's files",
+                usage = "ma3d templates [id]",
+                options = Wave8Commands.templatesSpecs,
+                details =
+                    listOf(
+                        "The same starters Ma3d Studio offers and",
+                        "`ma3d new --template <id>` creates.",
+                    ),
+                examples = listOf("ma3d templates", "ma3d templates 2d"),
+            ),
+            CommandHelp(
                 name = "help",
                 summary = "show this help, or help for one command",
                 usage = "ma3d help [command]",
