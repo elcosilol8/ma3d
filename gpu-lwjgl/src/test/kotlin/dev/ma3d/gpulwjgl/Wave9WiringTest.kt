@@ -5,11 +5,11 @@ import dev.ma3d.math.Vec2
 import dev.ma3d.math.Vec3
 import dev.ma3d.render.Mesh
 import dev.ma3d.renderpbr.GpuFormat
-import dev.ma3d.renderpbr.TextureDesc
-import dev.ma3d.renderpbr.TextureUsage
 import dev.ma3d.renderpbr.MaterialChannel
 import dev.ma3d.renderpbr.MaterialFeedback
 import dev.ma3d.renderpbr.PbrMaterial
+import dev.ma3d.renderpbr.TextureDesc
+import dev.ma3d.renderpbr.TextureUsage
 import dev.ma3d.renderpbr.VirtualMaterialDesc
 import dev.ma3d.renderpbr.VirtualTexturePage
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -660,11 +660,11 @@ public class Wave9WiringTest {
                 val scene = animatedScene(0f)
                 val dummyColor =
                     gl.createTexture(
-                        TextureDesc(1, 1, GpuFormat.RGBA8_UNORM, setOf(TextureUsage.COLOR_ATTACHMENT), label = "test-color"),
+                        TextureDesc(64, 64, GpuFormat.RGBA8_UNORM, setOf(TextureUsage.COLOR_ATTACHMENT), label = "test-color"),
                     )
                 val dummyDepth =
                     gl.createTexture(
-                        TextureDesc(1, 1, GpuFormat.DEPTH24_STENCIL8, setOf(TextureUsage.DEPTH_ATTACHMENT), label = "test-depth"),
+                        TextureDesc(64, 64, GpuFormat.DEPTH24_STENCIL8, setOf(TextureUsage.DEPTH_ATTACHMENT), label = "test-depth"),
                     )
                 val framebuffer =
                     gl.createDefaultFramebuffer(
