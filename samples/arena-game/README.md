@@ -104,3 +104,27 @@ Rotfall combo milestones pay cores every 10 combo from wave 4, and
 the vertical slice shop gains a shield charm (key 4) that absorbs
 contact damage. Endless summaries report ghost progress; Hello
 summaries report the active save slot and patterns seen.
+
+## Wave 8 — Act III, contracts everywhere
+
+Emberfall gains Act III, the Oathbound Deep, all in
+`emberfall.rot`: six oaths (buff + curse, inventory V fourth tab,
+keys 1-6), the shard forge (7/8/9), set bonuses, a deterministic
+contract signed every night, ember rifts, the Emberlord's echo
+rematch ladder (0 in the oath tab, Act II+), companion bond quests
+and journal entries 31-42. Save v6 migrates v5 oathless.
+
+Shardhold gains a third map (Oathbound Spiral, M cycles three
+roads), tower specializations at level 3 (G forged / H longwatch),
+a deterministic contract per wave, champion creeps from wave 12
+and a vault loan (J) repaid from wave-clear bonuses. Save v2.
+
+Rotfall gains a deterministic contract per wave from wave 4, three
+arena pylons (Ember/Flow/Ward rings) and core-bought weapon mods
+(4 pierce / 5 nova / 6 magnet). Wave 4+ gating keeps the recorded
+replay hash untouched.
+Tower targeting modes cycle with T (first/strong/last/close/weak,
+per tower). Emberfall's forge re-tempers equipped affixes with
+Q/W/E in the oath tab (deterministic cycle, shards + gold).
+Rotfall pylons overcharge when all three rings are held in one
+wave (+damage/+speed, +15 cores).

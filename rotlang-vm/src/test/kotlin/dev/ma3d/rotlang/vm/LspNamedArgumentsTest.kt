@@ -34,7 +34,7 @@ class LspNamedArgumentsTest {
     fun `signature help names builtin parameters`() {
         val source = "print(clamp(15, 0, 10))"
         val help = assertNotNull(server(source).signatureHelp("file:///main.rot", LspPosition(0, 14)))
-        assertEquals(listOf("value: Any", "low: Any", "high: Any"), help.parameters)
+        assertEquals(listOf("value: T", "low: T", "high: T"), help.parameters)
     }
 
     @Test
