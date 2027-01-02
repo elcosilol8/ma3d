@@ -363,7 +363,8 @@ public class StdlibExpansionTest {
             )
         assertEquals(
             listOf(
-                "10.0",
+                // clamp(Int, Int, Int) keeps Int flavour (wave 8).
+                "10",
                 "5.0",
                 "hello-world",
                 "1",

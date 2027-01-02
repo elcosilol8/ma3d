@@ -158,6 +158,72 @@ public object AotHostBridge {
     }
 
     /**
+     * Stable id of [name] in the export-time table (signatures
+     * sorted by name), or null when the table has no such function.
+     * This is the id codegen embeds and [dispatch] resolves.
+     */
+    public fun tableId(
+        signatures: List<HostSignature>,
+        name: String,
+    ): Int? =
+        signatures
+            .sortedBy { it.name }
+            .indexOfFirst { it.name == name }
+            .takeIf { it >= 0 }
+
+    /**
+     * Validates an export-time host table against the live
+     * [registry] before native code starts calling through it:
+     * duplicate names (ids would be ambiguous), table entries the
+     * registry does not implement (every call would fail at
+     * runtime), and signature drift between export time and load
+     * time (parameter names/types or return type changed, so
+     * marshaled arguments no longer mean what native code thinks).
+     * Returns every problem found; empty means the table is safe
+     * to dispatch through. Registry functions missing from the
+     * table are not a problem: native code simply cannot call
+     * them, which is how a game exports a reduced host surface.
+     */
+    public fun validateTable(
+        registry: HostRegistry,
+        signatures: List<HostSignature>,
+    ): List<String> {
+        val problems = mutableListOf<String>()
+        val seen = mutableSetOf<String>()
+        for (signature in signatures) {
+            if (!seen.add(signature.name)) {
+                problems +=
+                    "duplicate host function '${signature.name}' in the " +
+                    "export table; ids would be ambiguous"
+                continue
+            }
+            val live = registry.signature(signature.name)
+            when {
+                live == null ->
+                    problems +=
+                        "host function '${signature.name}' is in the export " +
+                        "table but not registered at load time"
+                live.parameters != signature.parameters ->
+                    problems +=
+                        "host function '${signature.name}' parameters drifted: " +
+                        "export table has ${renderParameters(signature)}, " +
+                        "registry has ${renderParameters(live)}"
+                live.returnTypeName != signature.returnTypeName ->
+                    problems +=
+                        "host function '${signature.name}' return type drifted: " +
+                        "export table has ${signature.returnTypeName}, " +
+                        "registry has ${live.returnTypeName}"
+            }
+        }
+        return problems
+    }
+
+    private fun renderParameters(signature: HostSignature): String =
+        signature.parameters.joinToString(", ", "(", ")") { parameter ->
+            "${parameter.name}: ${parameter.typeName}"
+        }
+
+    /**
      * Dispatches one native host call: [id] indexes [signatures]
      * sorted by name (the export-time table), [argsJson] is the
      * tagged-JSON argument array. Returns the reply envelope JSON.

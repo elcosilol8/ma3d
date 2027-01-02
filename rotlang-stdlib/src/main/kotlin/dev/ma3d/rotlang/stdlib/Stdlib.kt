@@ -6,10 +6,6 @@ import dev.ma3d.rotlang.HostRegistry
 import dev.ma3d.rotlang.HostSignature
 import dev.ma3d.rotlang.RotValue
 import dev.ma3d.rotlang.RotValues
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sqrt
 
 /**
  * Rotlang standard library registered as host functions. Every function is
@@ -59,36 +55,75 @@ public object RotlangStdlib {
         registry: HostRegistry,
         docs: MutableList<HostFunctionDoc>,
     ) {
-        fun floatFn(
-            name: String,
-            params: List<String>,
-            body: (List<Double>) -> Double,
-        ) {
-            registry.register(
-                HostSignature(name, params.map { HostParameter(it, "Float") }, "Float"),
-            ) { args ->
-                RotValue.FloatValue(body(args.map { (it as RotValue.FloatValue).value }))
-            }
-            docs +=
+        // Numeric flavour is the checker's and the builtin's job, never
+        // the host registry's: registering `min`/`max`/`abs`/`clamp`/
+        // `floor`/`ceil`/`sqrt`/`lerp`/`len` here as Float host
+        // functions shadowed the builtins (host functions win over
+        // builtins), so `min(2, upMultishot)` typed Float and games
+        // needed `int(min(...))` workarounds, `floor(1.9)` typed Float
+        // instead of Int, and `len(list)` was rejected because the
+        // host `len` only took String. The builtins keep the operand
+        // flavour (Int in, Int out; any Float widens to Float) on the
+        // VM, in AOT and in the checker, so they are documented here
+        // but deliberately not registered.
+        docs +=
+            listOf(
                 HostFunctionDoc(
-                    name,
+                    "abs",
                     "math",
-                    "Core math function",
-                    "$name(${params.joinToString(", ") { "$it: Float" }}) -> Float",
-                )
-        }
-        floatFn("abs", listOf("x")) { abs(it[0]) }
-        floatFn("sqrt", listOf("x")) { sqrt(it[0]) }
-        floatFn("min", listOf("a", "b")) { min(it[0], it[1]) }
-        floatFn("max", listOf("a", "b")) { max(it[0], it[1]) }
-        floatFn("clamp", listOf("x", "lo", "hi")) { it[0].coerceIn(it[1], it[2]) }
-        floatFn("lerp", listOf("a", "b", "t")) { it[0] + (it[1] - it[0]) * it[2] }
-        floatFn("floor", listOf("x")) { kotlin.math.floor(it[0]) }
-        floatFn("ceil", listOf("x")) { kotlin.math.ceil(it[0]) }
-
-        registry.register(
-            HostSignature("len", listOf(HostParameter("text", "String")), "Int"),
-        ) { args -> RotValue.IntValue((args[0] as RotValue.StringValue).value.length.toLong()) }
+                    "Absolute value, keeping Int/Float flavour (builtin)",
+                    "abs(value: Int) -> Int | abs(value: Float) -> Float",
+                ),
+                HostFunctionDoc(
+                    "min",
+                    "math",
+                    "Smaller of two numbers, keeping Int/Float flavour (builtin)",
+                    "min(a: Int, b: Int) -> Int | min(a: Float, b: Float) -> Float",
+                ),
+                HostFunctionDoc(
+                    "max",
+                    "math",
+                    "Larger of two numbers, keeping Int/Float flavour (builtin)",
+                    "max(a: Int, b: Int) -> Int | max(a: Float, b: Float) -> Float",
+                ),
+                HostFunctionDoc(
+                    "clamp",
+                    "math",
+                    "Clamp into [low, high], keeping Int/Float flavour (builtin)",
+                    "clamp(value: Int, low: Int, high: Int) -> Int | " +
+                        "clamp(value: Float, low: Float, high: Float) -> Float",
+                ),
+                HostFunctionDoc(
+                    "sqrt",
+                    "math",
+                    "Square root (builtin)",
+                    "sqrt(value: Float) -> Float",
+                ),
+                HostFunctionDoc(
+                    "lerp",
+                    "math",
+                    "Linear interpolation (builtin)",
+                    "lerp(a: Float, b: Float, t: Float) -> Float",
+                ),
+                HostFunctionDoc(
+                    "floor",
+                    "math",
+                    "Round toward negative infinity (builtin)",
+                    "floor(value: Float) -> Int",
+                ),
+                HostFunctionDoc(
+                    "ceil",
+                    "math",
+                    "Round toward positive infinity (builtin)",
+                    "ceil(value: Float) -> Int",
+                ),
+                HostFunctionDoc(
+                    "len",
+                    "core",
+                    "Length of a String, List or Map (builtin)",
+                    "len(value: String | List | Map) -> Int",
+                ),
+            )
 
         registry.register(
             HostSignature(
@@ -131,7 +166,6 @@ public object RotlangStdlib {
         ) { args -> RotValue.StringValue(render(args[0])) }
         docs +=
             listOf(
-                HostFunctionDoc("len", "core", "String length", "len(text: String) -> Int"),
                 HostFunctionDoc(
                     "concat",
                     "string",

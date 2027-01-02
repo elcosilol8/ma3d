@@ -1520,14 +1520,6 @@ internal object AotRuntime {
             }
         }
 
-        fn rot_numeric_result(values: &[Value], result: f64) -> Value {
-            if values.iter().any(|v| matches!(v, Value::Float(_))) {
-                Value::Float(result)
-            } else {
-                Value::Int(result as i64)
-            }
-        }
-
         fn rot_predicate(callee: &Value, value: &Value) -> Result<bool, Thrown> {
             match rot_call(callee, &[value.clone()])? {
                 Value::Bool(b) => Ok(b),
@@ -1619,6 +1611,16 @@ internal object AotRuntime {
                 }
                 "min" | "max" => {
                     rot_builtin_arity(name, args, 2, 2)?;
+                    // Int+Int stays exact Int, mirroring the VM:
+                    // routing through f64 loses precision past 2^53.
+                    if let (Value::Int(a), Value::Int(b)) = (&args[0], &args[1]) {
+                        let result = if name == "min" {
+                            (*a).min(*b)
+                        } else {
+                            (*a).max(*b)
+                        };
+                        return Ok(Value::Int(result));
+                    }
                     let a = rot_num_arg(name, &args[0])?;
                     let b = rot_num_arg(name, &args[1])?;
                     let result = if a.is_nan() || b.is_nan() {
@@ -1630,10 +1632,21 @@ internal object AotRuntime {
                     } else {
                         b
                     };
-                    Ok(rot_numeric_result(args, result))
+                    Ok(Value::Float(result))
                 }
                 "clamp" => {
                     rot_builtin_arity(name, args, 3, 3)?;
+                    if let (Value::Int(value), Value::Int(low), Value::Int(high)) =
+                        (&args[0], &args[1], &args[2])
+                    {
+                        if low > high {
+                            return Err(rot_type_error(format!(
+                                "Builtin 'clamp' requires low <= high, got {} > {}",
+                                low, high
+                            )));
+                        }
+                        return Ok(Value::Int((*value).clamp(*low, *high)));
+                    }
                     let value = rot_num_arg(name, &args[0])?;
                     let low = rot_num_arg(name, &args[1])?;
                     let high = rot_num_arg(name, &args[2])?;
@@ -1651,7 +1664,7 @@ internal object AotRuntime {
                     } else {
                         value
                     };
-                    Ok(rot_numeric_result(args, result))
+                    Ok(Value::Float(result))
                 }
                 "sqrt" => {
                     rot_builtin_arity(name, args, 1, 1)?;
@@ -2104,6 +2117,30 @@ internal object AotRuntime {
                 "sum" | "product" => {
                     rot_builtin_arity(name, args, 1, 1)?;
                     let items = rot_list_arg(name, &args[0])?;
+                    if items.iter().all(|v| matches!(v, Value::Int(_))) {
+                        // Exact Int accumulation with checked
+                        // overflow, mirroring the VM.
+                        let mut total: i64 = if name == "sum" { 0 } else { 1 };
+                        for item in items {
+                            if let Value::Int(number) = item {
+                                let next = if name == "sum" {
+                                    total.checked_add(*number)
+                                } else {
+                                    total.checked_mul(*number)
+                                };
+                                total = match next {
+                                    Some(value) => value,
+                                    None => {
+                                        return Err(rot_type_error(format!(
+                                            "Builtin '{}' overflowed the Int range",
+                                            name
+                                        )));
+                                    }
+                                };
+                            }
+                        }
+                        return Ok(Value::Int(total));
+                    }
                     let mut total = if name == "sum" { 0.0 } else { 1.0 };
                     for item in items {
                         let number = rot_num_arg(name, item)?;
@@ -2113,7 +2150,7 @@ internal object AotRuntime {
                             total * number
                         };
                     }
-                    Ok(rot_numeric_result(items, total))
+                    Ok(Value::Float(total))
                 }
                 "zip" => {
                     rot_builtin_arity(name, args, 2, 2)?;

@@ -10,31 +10,30 @@ import kotlin.test.assertTrue
 public class StdlibTest {
     private fun registry(): HostRegistry = HostRegistry().also { RotlangStdlib.registerAll(it) }
 
-    private fun callFloat(
-        registry: HostRegistry,
-        name: String,
-        vararg args: Double,
-    ): Double {
-        val result = registry.call(name, args.map { RotValue.FloatValue(it) })
-        assertTrue(result is HostResult.Ok, "expected Ok for $name, got $result")
-        return (result.value as RotValue.FloatValue).value
-    }
-
     @Test
     public fun mathFunctionsWork() {
+        // abs/min/max/clamp/sqrt/lerp/floor/ceil/len are builtins,
+        // not host functions: registering them here as Float host
+        // functions shadowed the builtins and broke Int flavour.
+        // They are exercised through a script with the full stdlib
+        // registered, and documented in the catalog.
         val registry = registry()
-        assertEquals(3.0, callFloat(registry, "abs", -3.0))
-        assertEquals(4.0, callFloat(registry, "sqrt", 16.0))
-        assertEquals(2.0, callFloat(registry, "clamp", 5.0, 0.0, 2.0))
-        assertEquals(5.0, callFloat(registry, "lerp", 0.0, 10.0, 0.5))
-        assertEquals(1.0, callFloat(registry, "floor", 1.9))
+        assertTrue(registry.signature("min") == null, "min must stay a builtin")
+        assertTrue(registry.signature("len") == null, "len must stay a builtin")
+        val catalog = RotlangStdlib.catalog()
+        assertTrue(catalog.any { it.name == "min" && it.signature.contains("Int") })
+        assertTrue(catalog.any { it.name == "floor" && it.signature.contains("-> Int") })
     }
 
     @Test
     public fun stringAndListFunctionsWork() {
         val registry = registry()
-        val len = registry.call("len", listOf(RotValue.StringValue("rotlang")))
-        assertEquals(RotValue.IntValue(7), (len as HostResult.Ok).value)
+        val concat =
+            registry.call(
+                "concat",
+                listOf(RotValue.StringValue("rot"), RotValue.StringValue("lang")),
+            )
+        assertEquals(RotValue.StringValue("rotlang"), (concat as HostResult.Ok).value)
         val sum =
             registry.call(
                 "listSum",
@@ -65,7 +64,11 @@ public class StdlibTest {
     @Test
     public fun typeMismatchIsStructuredError() {
         val registry = registry()
-        val result = registry.call("abs", listOf(RotValue.StringValue("nope")))
+        val result =
+            registry.call(
+                "concat",
+                listOf(RotValue.StringValue("a"), RotValue.IntValue(1)),
+            )
         assertTrue(result is HostResult.Err)
     }
 }
