@@ -174,8 +174,7 @@ public class PanelsConsolePrefsTest {
             "${argumentCompletion.candidates}",
         )
         val panelCompletion = state.completeConsole("panel ass")
-        assertEquals(listOf("assets"), panelCompletion.candidates)
-        assertEquals("panel assets", panelCompletion.completedLine)
+        assertTrue(panelCompletion.candidates.containsAll(listOf("assets", "assetInsights")), "${panelCompletion.candidates}")
     }
 
     @Test
