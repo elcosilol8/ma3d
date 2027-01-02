@@ -248,6 +248,11 @@ private fun PanelContent(
         EditorPanel.History -> HistoryPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.DeepInspector -> DeepInspectorPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.Preferences -> PreferencesPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.Diagnostics -> DiagnosticsPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.Search -> GlobalSearchPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.ProfilerDeep -> ProfilerDeepPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.AssetInsights -> AssetInsightsPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.VisualSync -> VisualSyncPanel(state, Modifier.fillMaxSize(), showHeader)
     }
 }
 

@@ -5,8 +5,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import dev.ma3d.core.SceneNode
 import dev.ma3d.editor.AlignMode
+import dev.ma3d.editor.AssetInsights
+import dev.ma3d.editor.AssetInsightsReport
 import dev.ma3d.editor.AssetStudioSession
 import dev.ma3d.editor.BudgetAlertTracker
+import dev.ma3d.editor.CommandCatalog
 import dev.ma3d.editor.CommandPaletteModel
 import dev.ma3d.editor.EditorSession
 import dev.ma3d.editor.EntityComponentStore
@@ -24,18 +27,34 @@ import dev.ma3d.editor.LayoutPresets
 import dev.ma3d.editor.LiveProfiler
 import dev.ma3d.editor.MaterialGraph
 import dev.ma3d.editor.MultiTransform
+import dev.ma3d.editor.PaletteContext
 import dev.ma3d.editor.PlayState
 import dev.ma3d.editor.ProfilerComparison
+import dev.ma3d.editor.ProfilerDeep
+import dev.ma3d.editor.ProfilerDeepReport
 import dev.ma3d.editor.ProfilerExport
 import dev.ma3d.editor.ProfilerModel
 import dev.ma3d.editor.ProjectBrowser
+import dev.ma3d.editor.ReportBundle
+import dev.ma3d.editor.RoundTripResult
+import dev.ma3d.editor.SearchKind
 import dev.ma3d.editor.SelectionHistory
 import dev.ma3d.editor.SelectionSets
+import dev.ma3d.editor.SessionDiagnostics
+import dev.ma3d.editor.SessionSnapshot
+import dev.ma3d.editor.SnapshotDiff
 import dev.ma3d.editor.StudioCommand
 import dev.ma3d.editor.StudioPreferences
+import dev.ma3d.editor.StudioReportBundle
+import dev.ma3d.editor.StudioSearchHit
+import dev.ma3d.editor.StudioSearchIndex
+import dev.ma3d.editor.StudioSearchModel
 import dev.ma3d.editor.StudioThemeId
 import dev.ma3d.editor.Timeline
 import dev.ma3d.editor.TransformPivot
+import dev.ma3d.editor.VisualGraphMetrics
+import dev.ma3d.editor.VisualRoundTrip
+import dev.ma3d.editor.VisualSyncSession
 import dev.ma3d.editor.WorldAxis
 import dev.ma3d.editor.compareProfilers
 import dev.ma3d.editor.snapshotWindow
@@ -120,6 +139,24 @@ public class EditorGuiState(
 
     /** Command palette model (Ctrl+Alt+P). */
     public val commandPalette: CommandPaletteModel = CommandPaletteModel()
+
+    /** Wave-8 command catalogue: availability reasons + frecency + pins. */
+    public val commandCatalog: CommandCatalog = CommandCatalog()
+
+    /** Wave-8 global search over the live session (rebuilt on open). */
+    public val studioSearch: StudioSearchModel = StudioSearchModel()
+
+    /** Wave-8 visual graph <-> Rotlang sync session (conflict-aware). */
+    public val visualSync: VisualSyncSession =
+        VisualSyncSession(visualScript.session.graph)
+
+    /** Diagnostics baseline captured by the user, for snapshot diffs. */
+    public var diagnosticsBaseline: SessionSnapshot? = null
+        private set
+
+    /** Last round-trip verification verdict, shown by Visual Sync. */
+    public var lastRoundTrip: RoundTripResult? = null
+        private set
 
     /** Hysteresis budget verdict for the profiler badge. */
     public val budgetAlert: BudgetAlertTracker = BudgetAlertTracker()
@@ -955,7 +992,9 @@ public class EditorGuiState(
             EditorAction.ToggleProfiler, EditorAction.ToggleAssets,
             EditorAction.ToggleFrameProfiler, EditorAction.ToggleVisualScript,
             EditorAction.ToggleHistory, EditorAction.ToggleDeepInspector,
-            EditorAction.TogglePreferences,
+            EditorAction.TogglePreferences, EditorAction.ToggleDiagnostics,
+            EditorAction.ToggleSearch, EditorAction.ToggleProfilerDeep,
+            EditorAction.ToggleAssetInsights, EditorAction.ToggleVisualSync,
             -> action.panel?.let { togglePanel(it) }
             EditorAction.OpenCommandPalette -> openCommandPalette()
             EditorAction.ResetLayout -> resetLayout()
@@ -1977,6 +2016,12 @@ public class EditorGuiState(
                 ),
             )
         }
+        // Wave-8 catalogue commands carry availability measured from the
+        // live session, so blocked rows explain themselves in the palette.
+        val context = paletteContext()
+        for (catalogCommand in commandCatalog.commands()) {
+            commands.add(catalogCommand.toStudioCommand(locale(), context))
+        }
         commandPalette.setCommands(commands)
     }
 
@@ -2024,8 +2069,349 @@ public class EditorGuiState(
                     .byId(id.removePrefix("panel:"))
                     ?.let { togglePanel(it) }
             }
+            id.startsWith("studio:") -> executeCatalogCommand(id)
             else -> console.warning("Unknown command '$id'")
         }
+    }
+
+    // ----- studio wave 8: diagnostics / search / profiler+ / assets+ / visual sync -----
+
+    /** Measured palette context from the live models (never assumed). */
+    public fun paletteContext(): PaletteContext =
+        PaletteContext.fromSession(
+            session = session,
+            profiler = visualScript.liveProfiler,
+            assets = assetStudio,
+            visualGraph = visualScript.session.graph,
+        )
+
+    /** Live session diagnostics snapshot for the Diagnostics panel. */
+    public fun diagnosticsSnapshot(): SessionSnapshot = SessionDiagnostics.snapshot(session, componentStore)
+
+    /** Captures the current snapshot as the diff baseline. */
+    public fun captureDiagnosticsBaseline() {
+        diagnosticsBaseline = diagnosticsSnapshot()
+        console.info(
+            "Diagnostics baseline captured (${diagnosticsBaseline?.nodeCount ?: 0} nodes)",
+        )
+        status("Diagnostics baseline captured")
+        bump()
+    }
+
+    /** Diff of the live session against the captured baseline, if any. */
+    public fun diagnosticsDiff(): SnapshotDiff? =
+        diagnosticsBaseline?.let { baseline ->
+            SessionDiagnostics.diff(baseline, diagnosticsSnapshot())
+        }
+
+    /** Markdown diagnostics report in the active locale. */
+    public fun diagnosticsReport(): String = SessionDiagnostics.report(diagnosticsSnapshot(), locale())
+
+    /** Merged studio report bundle over every measured surface. */
+    public fun studioReportBundle(): ReportBundle =
+        StudioReportBundle.build(
+            diagnostics = diagnosticsSnapshot(),
+            profiler = profilerDeepReport(),
+            assets = assetInsightsReport(),
+            visual = visualMetrics(),
+            locale = locale(),
+        )
+
+    /** Markdown studio report bundle in the active locale. */
+    public fun studioReportText(): String = StudioReportBundle.markdown(studioReportBundle(), locale())
+
+    /** Deep profiler report over the real recorded frame window. */
+    public fun profilerDeepReport(): ProfilerDeepReport = ProfilerDeep.analyse(visualScript.liveProfiler)
+
+    /** Markdown deep-profiler report in the active locale. */
+    public fun profilerDeepReportText(): String = ProfilerDeep.report(profilerDeepReport(), locale())
+
+    /** Asset insights over the live asset-studio set. */
+    public fun assetInsightsReport(): AssetInsightsReport = AssetInsights.analyse(assetStudio)
+
+    /** Markdown asset-insights report in the active locale. */
+    public fun assetInsightsReportText(): String = AssetInsights.report(assetInsightsReport(), locale())
+
+    /**
+     * Rebuilds the global search index from the live session: nodes,
+     * assets, scripts, visual nodes, commands and panels as they are
+     * right now. Called when the Search panel opens or refreshes.
+     */
+    public fun rebuildStudioSearch() {
+        studioSearch.rebuild(
+            StudioSearchIndex.fromSession(
+                session = session,
+                assets = assetStudio,
+                visualGraph = visualScript.session.graph,
+                commands =
+                    commandCatalog.commands().map { catalogCommand ->
+                        catalogCommand.toStudioCommand(locale(), paletteContext())
+                    },
+                panelIds = EditorPanel.entries.map { it.id },
+                locale = locale(),
+            ),
+        )
+        bump()
+    }
+
+    public fun setStudioSearchQuery(query: String) {
+        studioSearch.setQuery(query)
+        bump()
+    }
+
+    public fun setStudioSearchKind(kind: SearchKind?) {
+        studioSearch.setKindFilter(kind)
+        bump()
+    }
+
+    /**
+     * Activates one search hit against the live models: selects the
+     * node, selects the asset, opens the panel, runs the command or
+     * focuses the visual node. Returns false when the target vanished
+     * since the index was built (stale index, honest failure).
+     */
+    public fun activateSearchHit(hit: StudioSearchHit): Boolean {
+        studioSearch.history.recordQuery(studioSearch.query)
+        studioSearch.history.recordTarget(hit.document.targetId)
+        val activated =
+            when (hit.kind) {
+                SearchKind.NODE -> {
+                    val entry = session.hierarchy().firstOrNull { it.path == hit.document.targetId }
+                    if (entry == null) {
+                        false
+                    } else {
+                        selectNode(entry.node, additive = false)
+                        true
+                    }
+                }
+                SearchKind.ASSET -> {
+                    if (assetStudio.asset(hit.document.targetId) == null) {
+                        false
+                    } else {
+                        assetStudio.select(hit.document.targetId)
+                        if (!dock.isVisible(EditorPanel.Assets)) togglePanel(EditorPanel.Assets)
+                        true
+                    }
+                }
+                SearchKind.COMMAND -> {
+                    executeStudioCommand(hit.document.targetId)
+                    true
+                }
+                SearchKind.VISUAL_NODE -> {
+                    if (visualScript.session.graph.node(hit.document.targetId) == null) {
+                        false
+                    } else {
+                        visualScript.clickNode(hit.document.targetId, additive = false)
+                        if (!dock.isVisible(EditorPanel.VisualScript)) {
+                            togglePanel(EditorPanel.VisualScript)
+                        }
+                        true
+                    }
+                }
+                SearchKind.SCRIPT -> {
+                    val document = session.script(hit.document.targetId)
+                    if (document == null) {
+                        false
+                    } else {
+                        console.info(
+                            "Script ${document.path}: ${document.text.length} chars" +
+                                if (document.isDirty) " (unsaved)" else "",
+                        )
+                        true
+                    }
+                }
+                SearchKind.COMPONENT -> {
+                    if (!dock.isVisible(EditorPanel.DeepInspector)) {
+                        togglePanel(EditorPanel.DeepInspector)
+                    }
+                    status("Component ${hit.document.title}")
+                    true
+                }
+                SearchKind.PANEL -> {
+                    val panel = EditorPanel.byId(hit.document.targetId)
+                    if (panel == null) {
+                        false
+                    } else {
+                        if (!dock.isVisible(panel)) togglePanel(panel)
+                        true
+                    }
+                }
+            }
+        if (!activated) {
+            console.warning("Search target '${hit.document.targetId}' no longer exists")
+            status("Search target gone — refresh the index")
+        }
+        bump()
+        return activated
+    }
+
+    /** Visual graph complexity metrics for the Visual Sync header. */
+    public fun visualMetrics(): VisualGraphMetrics = VisualRoundTrip.metrics(visualScript.session.graph)
+
+    /**
+     * Runs the generate/parse/generate proof on the live visual graph
+     * and stores the verdict for the panel. Also feeds the graph into
+     * the sync session so its state reflects the current canvas.
+     */
+    public fun verifyVisualRoundTrip(): RoundTripResult {
+        visualSync.editGraph(visualScript.session.graph)
+        val result = VisualRoundTrip.verify(visualScript.session.graph)
+        lastRoundTrip = result
+        console.info(result.verdict(locale()))
+        status(result.verdict(locale()))
+        bump()
+        return result
+    }
+
+    /** Graph -> Rotlang sync; false when conflicted or codegen fails. */
+    public fun syncVisualFromGraph(): Boolean {
+        visualSync.editGraph(visualScript.session.graph)
+        val synced = visualSync.syncFromGraph()
+        status(visualSync.statusLine(locale()))
+        bump()
+        return synced
+    }
+
+    /** Rotlang -> graph sync; loads the parsed graph into the canvas. */
+    public fun syncVisualFromText(): Boolean {
+        val synced = visualSync.syncFromText()
+        if (synced) {
+            visualScript.session.load(visualSync.graph)
+        }
+        status(visualSync.statusLine(locale()))
+        bump()
+        return synced
+    }
+
+    /** Records a Rotlang-pane edit into the sync session. */
+    public fun editVisualText(text: String) {
+        visualSync.editGraph(visualScript.session.graph)
+        visualSync.editText(text)
+        bump()
+    }
+
+    /** Conflict resolution keeping the graph side. */
+    public fun resolveVisualKeepingGraph(): Boolean {
+        visualSync.editGraph(visualScript.session.graph)
+        val resolved = visualSync.resolveKeepingGraph()
+        status(visualSync.statusLine(locale()))
+        bump()
+        return resolved
+    }
+
+    /** Conflict resolution keeping the Rotlang side. */
+    public fun resolveVisualKeepingText(): Boolean {
+        val resolved = visualSync.resolveKeepingText()
+        if (resolved) {
+            visualScript.session.load(visualSync.graph)
+        }
+        status(visualSync.statusLine(locale()))
+        bump()
+        return resolved
+    }
+
+    /**
+     * Executes one wave-8 catalogue command (`studio:…`), honouring its
+     * measured availability: blocked commands explain themselves in the
+     * console and status bar instead of silently doing nothing.
+     */
+    @Suppress("CyclomaticComplexMethod") // catalogue command dispatch
+    public fun executeCatalogCommand(id: String): Boolean {
+        val command = commandCatalog.command(id)
+        if (command == null) {
+            console.warning("Unknown command '$id'")
+            return false
+        }
+        val blocker = command.blocker(paletteContext())
+        if (blocker != dev.ma3d.editor.CommandBlocker.NONE) {
+            val message =
+                dev.ma3d.editor.StudioStrings
+                    .text(locale(), blocker.messageKey)
+            console.warning("${command.title(locale())}: $message")
+            status(message)
+            bump()
+            return false
+        }
+        commandCatalog.usage.record(id)
+        when (id) {
+            "studio:saveScene" -> dispatch(EditorAction.SaveScene)
+            "studio:undo" -> undo()
+            "studio:redo" -> redo()
+            "studio:deleteSelection" -> deleteSelected()
+            "studio:duplicateSelection" -> duplicateSelected()
+            "studio:frameSelection" -> frameSelection()
+            "studio:frameAll" -> frameAll()
+            "studio:play" -> play()
+            "studio:stop" -> stop()
+            "studio:stepFrame" -> dispatch(EditorAction.StepFrame)
+            "studio:diagnostics" -> showPanelOnce(EditorPanel.Diagnostics)
+            "studio:globalSearch" -> {
+                rebuildStudioSearch()
+                showPanelOnce(EditorPanel.Search)
+            }
+            "studio:profilerDeep" -> showPanelOnce(EditorPanel.ProfilerDeep)
+            "studio:exportProfiler" -> console.info(exportProfilerJson())
+            "studio:saveBaseline" -> saveProfilerBaseline()
+            "studio:clearProfiler" -> clearProfiler()
+            "studio:assetInsights" -> showPanelOnce(EditorPanel.AssetInsights)
+            "studio:showBrokenAssets" -> {
+                assetStudio.setOnlyBroken(true)
+                showPanelOnce(EditorPanel.Assets)
+            }
+            "studio:reimportDirty" -> {
+                val order = assetInsightsReport().reimportOrder
+                console.info("Reimport queue (${order.size}): ${order.joinToString()}")
+                status("Reimport queue: ${order.size} asset(s)")
+            }
+            "studio:visualSync" -> showPanelOnce(EditorPanel.VisualSync)
+            "studio:verifyRoundTrip" -> verifyVisualRoundTrip()
+            "studio:saveScripts" -> {
+                var saved = 0
+                for (path in session.scriptPaths()) {
+                    val document = session.script(path) ?: continue
+                    if (document.isDirty) {
+                        document.markSaved()
+                        saved++
+                    }
+                }
+                console.info("Saved $saved script(s)")
+                status("Saved $saved script(s)")
+            }
+            "studio:preferences" -> showPanelOnce(EditorPanel.Preferences)
+            "studio:resetLayout" -> resetLayout()
+            "studio:addComponent" -> showPanelOnce(EditorPanel.DeepInspector)
+            "studio:commandPalette" -> openCommandPalette()
+            else -> console.warning("Unhandled catalogue command '$id'")
+        }
+        bump()
+        return true
+    }
+
+    private fun showPanelOnce(panel: EditorPanel) {
+        if (!dock.isVisible(panel)) togglePanel(panel)
+    }
+
+    /** Copies [text] to the system clipboard when a display exists. */
+    public fun copyReportToClipboard(
+        label: String,
+        text: String,
+    ): Boolean {
+        val copied =
+            try {
+                val clipboard =
+                    java.awt.Toolkit
+                        .getDefaultToolkit()
+                        .systemClipboard
+                clipboard.setContents(java.awt.datatransfer.StringSelection(text), null)
+                true
+            } catch (e: Exception) {
+                // Headless captures: the report still lands in the console.
+                console.info("$label report:\n$text")
+                false
+            }
+        status(if (copied) "$label report copied" else "$label report in console")
+        bump()
+        return copied
     }
 
     // ----- workspace persistence -----
@@ -2045,6 +2431,8 @@ public class EditorGuiState(
                     "studio.assets" to assetStudio.encodeUserState(),
                     "studio.commandRecents" to commandPalette.encodeRecents(),
                     "studio.layoutPreset" to layoutPresetId,
+                    "studio.commandUsage" to commandCatalog.usage.encode(),
+                    "studio.searchHistory" to studioSearch.history.encode(),
                 ),
         )
 
@@ -2077,6 +2465,8 @@ public class EditorGuiState(
             commandPalette.decodeRecents(it)
         }
         workspace.extraKeys["studio.layoutPreset"]?.let { layoutPresetId = it }
+        workspace.extraKeys["studio.commandUsage"]?.let { commandCatalog.usage.decode(it) }
+        workspace.extraKeys["studio.searchHistory"]?.let { studioSearch.history.decode(it) }
         consoleHistory.clear()
         for (line in workspace.consoleHistory) {
             consoleHistory.record(line)
