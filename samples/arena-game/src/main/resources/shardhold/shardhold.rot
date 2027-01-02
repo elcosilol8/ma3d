@@ -175,6 +175,7 @@ fun waypointCount(): Int = 8
 
 fun waypointCol(index: Int): Int {
     if (mapIndex == 2) { return waypointCol2(index) }
+    if (mapIndex == 3) { return waypointCol3(index) }
     return when (index) {
         0 -> -1
         1 -> 9
@@ -189,6 +190,7 @@ fun waypointCol(index: Int): Int {
 
 fun waypointRow(index: Int): Int {
     if (mapIndex == 2) { return waypointRow2(index) }
+    if (mapIndex == 3) { return waypointRow3(index) }
     return when (index) {
         0 -> 1
         1 -> 1
@@ -211,6 +213,7 @@ fun waypointY(index: Int): Float = cellCenterY(waypointRow(index))
 
 fun isPathCell(col: Int, row: Int): Bool {
     if (mapIndex == 2) { return isPathCell2(col, row) }
+    if (mapIndex == 3) { return isPathCell3(col, row) }
     if (row == 1 && col <= 9) { return true }
     if (col == 9 && row >= 1 && row <= 3) { return true }
     if (row == 3 && col >= 2 && col <= 9) { return true }
@@ -484,6 +487,7 @@ fun startWave() {
         playSound("mutator", 0.9, 0.8)
         emitEvent("wave-mutator", waveMutator(wave))
     }
+    signContract()
     emitEvent("wave-started", wave)
     if (wave >= 10) {
         achWave10 = unlockAchievement(achWave10,
@@ -505,13 +509,19 @@ fun callWaveEarly() {
     }
     earlyCalls += 1
     emitEvent("early-call", bonus)
+    if (contractState == 1 && contractKind == 4 &&
+        contractWave == wave) {
+        contractProgress = 1
+        completeContract()
+    }
     startWave()
 }
 
 fun finishWave() {
     waveActive = 0
     betweenTimer = 12.0
-    val clearBonus = 20 + wave * 2
+    settleContract()
+    val clearBonus = repayLoanFromBonus(20 + wave * 2)
     val interest = interestFor(gold)
     gold += clearBonus + interest
     goldEarned += clearBonus + interest
@@ -568,6 +578,16 @@ fun updateSpawning(dt: Float) {
     spawnTimer = spawnInterval(wave)
     val kind = creepKindForWave(wave, spawnedThisWave)
     spawnCreep(kind)
+    if (isChampionSpawn(wave, spawnedThisWave)) {
+        for (creep in queryEntities("creep")) {
+            if (entityAlive(creep) &&
+                int(entityData(creep, "champion") ?: 0) == 0 &&
+                float(entityData(creep, "progress") ?: 0.0) == 0.0) {
+                applyChampion(creep, kind)
+                break
+            }
+        }
+    }
     spawnedThisWave += 1
     toSpawn -= 1
 }
@@ -650,6 +670,7 @@ fun leakCreep(id: Int) {
 fun killCreep(id: Int, byTower: Int) {
     val bounty = int(entityData(id, "bounty") ?: 5)
     val kindName = toString(entityData(id, "kind") ?: "HUSK")
+    val wasChampion = int(entityData(id, "champion") ?: 0) == 1
     despawnEntity(id)
     gold += bounty
     goldEarned += bounty
@@ -658,6 +679,13 @@ fun killCreep(id: Int, byTower: Int) {
     if (byTower > 0 && entityAlive(byTower)) {
         setEntityData(byTower, "kills",
             int(entityData(byTower, "kills") ?: 0) + 1)
+    }
+    if (wasChampion) {
+        championsSlain += 1
+        onContractChampionKilled()
+        banner(tr("Champion down!", "Campeon caido!"))
+        achChampion = unlockAchievement(achChampion,
+            tr("Champion Breaker", "Rompecampeones"))
     }
     if (kindName == "WARDEN") {
         wardensSlain += 1
@@ -692,15 +720,56 @@ fun damageCreep(id: Int, amount: Float, byTower: Int) {
 // cannon splashes, frost slows, arcane chains to a second creep.
 // ---------------------------------------------------------------------------
 
+// Targeting modes (T cycles the tower under the cursor):
+// 0 first (furthest along), 1 strong (most health), 2 last
+// (least progress), 3 close (nearest), 4 weak (least health).
+// Stored per tower as entity data, so saves/replays keep the choice
+// and the default (absent data) stays classic "first".
+fun targetModeName(mode: Int): String = when (mode) {
+    1 -> tr("STRONG", "FUERTE")
+    2 -> tr("LAST", "ULTIMO")
+    3 -> tr("CLOSE", "CERCA")
+    4 -> tr("WEAK", "DEBIL")
+    else -> tr("FIRST", "PRIMERO")
+}
+
+fun towerTargetMode(towerId: Int): Int =
+    int(entityData(towerId, "targetMode") ?: 0)
+
+fun cycleTargetModeAtCursor(): Bool {
+    val towerId = towerAt(cursorCol, cursorRow)
+    if (towerId < 0) {
+        banner(tr("No tower here to retarget", "No hay torre para re-apuntar"))
+        playSound("denied", 0.7, 0.9)
+        return false
+    }
+    val next = (towerTargetMode(towerId) + 1) % 5
+    setEntityData(towerId, "targetMode", next)
+    banner(tr("Targeting: ", "Apuntado: ") + targetModeName(next))
+    playSound("retarget", 0.8, 1.05)
+    emitEvent("target-mode", next)
+    return true
+}
+
 fun acquireTarget(towerId: Int, range: Float): Int {
+    val mode = towerTargetMode(towerId)
     var best = -1
-    var bestProgress = -1.0
+    var bestScore = -1000000000.0
     for (creep in queryEntities("creep")) {
         if (!entityAlive(creep)) { continue }
-        if (entityDistance(towerId, creep) > range) { continue }
+        val distance = entityDistance(towerId, creep)
+        if (distance > range) { continue }
         val progress = float(entityData(creep, "progress") ?: 0.0)
-        if (progress > bestProgress) {
-            bestProgress = progress
+        val health = entityHealth(creep)
+        val score = when (mode) {
+            1 -> health
+            2 -> -progress
+            3 -> -distance
+            4 -> -health
+            else -> progress
+        }
+        if (score > bestScore) {
+            bestScore = score
             best = creep
         }
     }
@@ -716,7 +785,8 @@ fun fireProjectile(towerId: Int, kind: TowerKind, level: Int, target: Int) {
     setEntityData(id, "tower", towerId)
     setEntityData(id, "kind", kind.name)
     setEntityData(id, "damage",
-        towerDamage(kind, level) * synergyMultiplier(towerId))
+        towerDamage(kind, level) * synergyMultiplier(towerId) *
+            specDamageMultiplier(towerId))
     setEntityData(id, "level", level)
     setEntityData(id, "life", 2.5)
     playSound("shot-" + kind.name, 0.35, 1.1)
@@ -732,13 +802,14 @@ fun updateTowers(dt: Float) {
         }
         val kind = towerKindByName(toString(entityData(id, "kind") ?: "ARROW"))
         val level = int(entityData(id, "level") ?: 1)
-        val target = acquireTarget(id, towerRange(kind, level))
+        val target = acquireTarget(id,
+            towerRange(kind, level) * specRangeMultiplier(id))
         if (target < 0) {
             setEntityData(id, "cooldown", 0.05)
             continue
         }
         fireProjectile(id, kind, level, target)
-        setEntityData(id, "cooldown", kind.rate)
+        setEntityData(id, "cooldown", kind.rate * specRateMultiplier(id))
     }
 }
 
@@ -1010,6 +1081,7 @@ fun drawHud() {
             "1 Flecha 50 · 2 Canon 110 · 3 Escarcha 80 · 4 Arcana 140 · U mejorar · X vender · F rapido"),
         14.0, Palette.muted, 21)
     drawMeteorHud()
+    drawWave8Hud()
     if (fastForward == 1) {
         drawText(880.0, 40.0, ">>", 22.0, Palette.good, 21)
     }
@@ -1036,11 +1108,16 @@ var achMeteor = 0
 
 fun mapName(): String = when (mapIndex) {
     2 -> tr("Lantern Descent", "Descenso de faroles")
+    3 -> tr("Oathbound Spiral", "Espiral jurada")
     else -> tr("Ash Road", "Camino de ceniza")
 }
 
 fun cycleMap() {
-    mapIndex = if (mapIndex == 1) { 2 } else { 1 }
+    mapIndex = mapIndex % 3 + 1
+    if (mapIndex == 3) {
+        achSpiral = unlockAchievement(achSpiral,
+            tr("Spiral Walker", "Caminante de la espiral"))
+    }
     playSound("menu-move", 0.55, 1.1)
     emitEvent("map", mapIndex)
 }
@@ -1088,6 +1165,7 @@ fun callMeteor(): Bool {
         return false
     }
     meteorCd = 45.0
+    onContractPanicButton()
     meteorsCalled += 1
     val cx = cellCenterX(cursorCol)
     val cy = cellCenterY(cursorRow)
@@ -1138,6 +1216,7 @@ fun callFrostNova(): Bool {
         return false
     }
     novaCd = 40.0
+    onContractPanicButton()
     novasCalled += 1
     banner(tr("FROST NOVA!", "NOVA DE ESCARCHA!"))
     playSound("frost-nova", 0.92, 1.15)
@@ -1200,6 +1279,375 @@ fun synergyLine(): String {
         toString(int(mult * 100.0)) + "%"
 }
 
+
+// ---------------------------------------------------------------------------
+// Wave 8 — the Oathbound Spiral and the contract road. A third map
+// (M cycles three roads now), tower specializations at level 3
+// (G = damage branch, H = range/tempo branch, priced in gold), a
+// deterministic contract signed every wave, champion creeps from
+// wave 12, and a vault loan for desperate defenses. Save v2 carries
+// the meta; v1 saves migrate with no contracts signed.
+// ---------------------------------------------------------------------------
+
+var contractsDone = 0
+var contractsFailed = 0
+var contractKind = 0
+var contractTarget = 0
+var contractProgress = 0
+var contractState = 0
+var contractWave = 0
+var contractKillsAtStart = 0
+var contractGoldAtStart = 0
+var specsBought = 0
+var championsSlain = 0
+var championsSpawned = 0
+var loansTaken = 0
+var loanDebt = 0
+var achSpec = 0
+var achContractor = 0
+var achChampion = 0
+var achSpiral = 0
+
+// --- Map 3: the Oathbound Spiral ----------------------------------------------
+// Enters top-left, spirals inward twice and leaves bottom-right. The
+// spiral gives towers two-sided coverage and punishes one-cluster
+// defenses: the road passes every quadrant twice.
+
+fun waypointCol3(index: Int): Int = when (index) {
+    0 -> -1
+    1 -> 10
+    2 -> 10
+    3 -> 1
+    4 -> 1
+    5 -> 8
+    6 -> 8
+    else -> 12
+}
+
+fun waypointRow3(index: Int): Int = when (index) {
+    0 -> 0
+    1 -> 0
+    2 -> 6
+    3 -> 6
+    4 -> 2
+    5 -> 2
+    6 -> 7
+    else -> 7
+}
+
+fun isPathCell3(col: Int, row: Int): Bool {
+    if (row == 0 && col <= 10) { return true }
+    if (col == 10 && row >= 0 && row <= 6) { return true }
+    if (row == 6 && col >= 1 && col <= 10) { return true }
+    if (col == 1 && row >= 2 && row <= 6) { return true }
+    if (row == 2 && col >= 1 && col <= 8) { return true }
+    if (col == 8 && row >= 2 && row <= 7) { return true }
+    if (row == 7 && col >= 8) { return true }
+    return false
+}
+
+fun mapDescription(index: Int): String = when (index) {
+    2 -> tr("Vertical descent, tight corners",
+        "Descenso vertical, esquinas cerradas")
+    3 -> tr("The spiral passes every quadrant twice",
+        "La espiral pasa dos veces por cada cuadrante")
+    else -> tr("The classic serpentine", "La serpiente clasica")
+}
+
+// --- Tower specializations -------------------------------------------------------
+// A level-3 tower chooses a branch once: G forges damage (+45%),
+// H extends range (+30%) and tempo (rate x0.8). The choice is stored
+// on the tower entity, so tooling and saves see the same board.
+
+fun specName(spec: Int): String = when (spec) {
+    1 -> tr("Forged (+45% damage)", "Forjada (+45% dano)")
+    2 -> tr("Longwatch (+30% range, faster)",
+        "Vigia larga (+30% alcance, mas rapida)")
+    else -> tr("Unspecialized (G/H at level 3)",
+        "Sin especializar (G/H en nivel 3)")
+}
+
+fun specCost(kind: TowerKind): Int = kind.cost * 2
+
+fun specDamageMultiplier(towerId: Int): Float =
+    if (int(entityData(towerId, "spec") ?: 0) == 1) { 1.45 } else { 1.0 }
+
+fun specRangeMultiplier(towerId: Int): Float =
+    if (int(entityData(towerId, "spec") ?: 0) == 2) { 1.30 } else { 1.0 }
+
+fun specRateMultiplier(towerId: Int): Float =
+    if (int(entityData(towerId, "spec") ?: 0) == 2) { 0.80 } else { 1.0 }
+
+fun specializeTowerAtCursor(spec: Int): Bool {
+    val id = towerAt(cursorCol, cursorRow)
+    if (id < 0) {
+        banner(tr("No tower here — 1-4 build", "Sin torre — 1-4 construir"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    val level = int(entityData(id, "level") ?: 1)
+    if (level < 3) {
+        banner(tr("Specialize at level 3 (U upgrades)",
+            "Especializa en nivel 3 (U mejora)"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    if (int(entityData(id, "spec") ?: 0) != 0) {
+        banner(tr("Already specialized", "Ya esta especializada"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    val kind = towerKindByName(toString(entityData(id, "kind") ?: "ARROW"))
+    val cost = specCost(kind)
+    if (gold < cost) {
+        banner(tr("Specialization costs ", "La especializacion cuesta ") +
+            toString(cost) + tr(" gold", " de oro"))
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    gold -= cost
+    setEntityData(id, "spec", spec)
+    setSprite(id, kind.sprite + if (spec == 1) { "-forged" } else { "-longwatch" })
+    specsBought += 1
+    banner(kind.displayName(language) + ": " + specName(spec))
+    playSound("specialize", 0.9, 1.05)
+    emitEvent("tower-specialized", spec)
+    achSpec = unlockAchievement(achSpec,
+        tr("Specialist", "Especialista"))
+    return true
+}
+
+fun specializedTowers(): Int {
+    var count = 0
+    for (id in queryEntities("tower")) {
+        if (int(entityData(id, "spec") ?: 0) != 0) { count += 1 }
+    }
+    return count
+}
+
+// --- Wave contracts ----------------------------------------------------------------
+// Deterministic from the wave number: kind cycles, target scales.
+// 1 cull, 2 flawless, 3 earn gold, 4 early call next wave,
+// 5 champion, 6 no meteor/nova.
+
+fun contractKindForWave(forWave: Int): Int = (forWave - 1) % 6 + 1
+
+fun contractTargetForWave(forWave: Int): Int = when (contractKindForWave(forWave)) {
+    1 -> waveCreepCount(forWave)
+    3 -> 90 + forWave * 18
+    else -> 1
+}
+
+fun contractTitle(): String = when (contractKind) {
+    1 -> tr("Cull the whole wave", "Caza la oleada entera")
+    2 -> tr("Flawless wave: no leaks", "Oleada impecable: sin fugas")
+    3 -> tr("Earn ", "Gana ") + toString(contractTarget) +
+        tr(" gold this wave", " de oro esta oleada")
+    4 -> tr("Call the next wave early", "Llama la proxima oleada temprano")
+    5 -> tr("Slay a champion creep", "Mata un campeon")
+    6 -> tr("No meteor, no nova", "Sin meteoro, sin nova")
+    else -> tr("No contract", "Sin contrato")
+}
+
+fun contractReward(): Int = 35 + contractWave * 9
+
+fun contractLine(): String {
+    if (contractState == 0) {
+        return tr("Contract: sign at wave start",
+            "Contrato: se firma al empezar la oleada")
+    }
+    val state = when (contractState) {
+        2 -> tr("DONE", "HECHO")
+        3 -> tr("FAILED", "FALLIDO")
+        else -> toString(contractProgress) + "/" + toString(contractTarget)
+    }
+    return tr("Contract: ", "Contrato: ") + contractTitle() + "  " +
+        state + "  (" + toString(contractReward()) + "g)"
+}
+
+fun signContract() {
+    contractKind = contractKindForWave(wave)
+    contractTarget = contractTargetForWave(wave)
+    contractProgress = 0
+    contractState = 1
+    contractWave = wave
+    contractKillsAtStart = creepsKilled
+    contractGoldAtStart = goldEarned
+    emitEvent("contract-signed", contractKind)
+}
+
+fun completeContract() {
+    if (contractState != 1) { return }
+    contractState = 2
+    contractsDone += 1
+    val reward = contractReward()
+    gold += reward
+    goldEarned += reward
+    score += reward * 5
+    banner(tr("Contract complete: +", "Contrato completo: +") +
+        toString(reward) + "g")
+    playSound("contract-done", 0.9, 1.1)
+    emitEvent("contract-done", contractsDone)
+    if (contractsDone >= 6) {
+        achContractor = unlockAchievement(achContractor,
+            tr("Contractor", "Contratista"))
+    }
+}
+
+fun failContract() {
+    if (contractState != 1) { return }
+    contractState = 3
+    contractsFailed += 1
+    banner(tr("Contract failed: ", "Contrato fallido: ") + contractTitle())
+    playSound("contract-failed", 0.8, 0.8)
+    emitEvent("contract-failed", contractsFailed)
+}
+
+// Settled in finishWave: most contracts are about the whole wave.
+fun settleContract() {
+    if (contractState != 1 || contractWave != wave) { return }
+    when (contractKind) {
+        1 -> {
+            contractProgress = creepsKilled - contractKillsAtStart
+            if (leakedThisWave == 0) { completeContract() } else { failContract() }
+        }
+        2 -> if (leakedThisWave == 0) { completeContract() } else { failContract() }
+        3 -> {
+            contractProgress = goldEarned - contractGoldAtStart
+            if (contractProgress >= contractTarget) {
+                completeContract()
+            } else {
+                failContract()
+            }
+        }
+        5 -> if (contractProgress >= 1) { completeContract() } else { failContract() }
+        6 -> if (contractProgress == 0) { completeContract() } else { failContract() }
+        else -> {
+            // Kind 4 settles at the next early call, not here.
+        }
+    }
+}
+
+fun onContractEarlyCall() {
+    if (contractState == 1 && contractKind == 4 &&
+        contractWave == wave - 1) {
+        contractProgress = 1
+        completeContract()
+    }
+}
+
+fun onContractPanicButton() {
+    if (contractState == 1 && contractKind == 6) {
+        contractProgress = 1
+    }
+}
+
+fun onContractChampionKilled() {
+    if (contractState == 1 && contractKind == 5) {
+        contractProgress = 1
+    }
+}
+
+// --- Champion creeps ------------------------------------------------------------------
+// From wave 12, every seventh spawn is a champion: triple health,
+// double bounty, a shield charge, and a name the HUD can call out.
+
+fun isChampionSpawn(forWave: Int, index: Int): Bool =
+    forWave >= 12 && index % 7 == 6
+
+fun championName(index: Int): String = when (index % 4) {
+    0 -> tr("Ash Champion", "Campeon de ceniza")
+    1 -> tr("Road Champion", "Campeon del camino")
+    2 -> tr("Shard Champion", "Campeon de fragmentos")
+    else -> tr("Spiral Champion", "Campeon de la espiral")
+}
+
+fun applyChampion(id: Int, kind: CreepKind) {
+    setMaxHealth(id, entityMaxHealth(id) * 3.0, true)
+    setEntityData(id, "champion", 1)
+    setEntityData(id, "shield",
+        int(entityData(id, "shield") ?: 0) + 1)
+    setEntityData(id, "bounty",
+        int(entityData(id, "bounty") ?: kind.bounty) * 2)
+    setSprite(id, kind.sprite + "-champion")
+    championsSpawned += 1
+    banner(championName(championsSpawned) +
+        tr(" marches!", " marcha!"))
+    playSound("champion-spawn", 0.85, 0.8)
+    emitEvent("champion-spawn", championsSpawned)
+}
+
+// --- Vault loan --------------------------------------------------------------------------
+// Desperate defenses can borrow against the shard: +150 gold now,
+// repaid with interest from wave-clear bonuses. One loan at a time.
+
+fun takeLoan(): Bool {
+    if (loanDebt > 0) {
+        banner(tr("Loan outstanding: ", "Prestamo pendiente: ") +
+            toString(loanDebt) + "g")
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    gold += 150
+    loanDebt = 190
+    loansTaken += 1
+    banner(tr("Vault loan: +150g (repay 190g)",
+        "Prestamo: +150g (devolver 190g)"))
+    playSound("loan", 0.85, 0.95)
+    emitEvent("loan", loansTaken)
+    return true
+}
+
+fun repayLoanFromBonus(bonus: Int): Int {
+    if (loanDebt <= 0) { return bonus }
+    val repaid = int(min(loanDebt, bonus))
+    loanDebt -= repaid
+    if (loanDebt == 0) {
+        banner(tr("Vault loan repaid", "Prestamo devuelto"))
+        playSound("loan-repaid", 0.85, 1.1)
+        emitEvent("loan-repaid", loansTaken)
+    }
+    return bonus - repaid
+}
+
+fun drawWave8Hud() {
+    drawText(24.0, 546.0, contractLine(), 15.0, Palette.muted, 21)
+    drawText(24.0, 568.0,
+        tr("G/H specialize · J loan · T targeting · specs ", "G/H especializar · J prestamo · T apuntado · ") +
+            toString(specializedTowers()) +
+            tr(" · champions ", " · campeones ") +
+            toString(championsSlain) +
+            if (loanDebt > 0) {
+                tr(" · debt ", " · deuda ") + toString(loanDebt) + "g"
+            } else {
+                ""
+            },
+        14.0, Palette.muted, 21)
+    for (id in queryEntities("creep")) {
+        if (int(entityData(id, "champion") ?: 0) == 1 && entityAlive(id)) {
+            drawCircle(entityX(id), entityY(id) - 34.0, 9.0,
+                Palette.accent, 22)
+            drawText(entityX(id) - 5.0, entityY(id) - 28.0, "!",
+                14.0, Palette.background, 23)
+        }
+    }
+    for (id in queryEntities("tower")) {
+        val spec = int(entityData(id, "spec") ?: 0)
+        if (spec != 0 && entityAlive(id)) {
+            drawText(entityX(id) - 6.0, entityY(id) - 30.0,
+                if (spec == 1) { "F" } else { "L" },
+                14.0, Palette.accent, 22)
+        }
+    }
+}
+
+fun updateWave8Keys() {
+    if (keyPressed("g")) { specializeTowerAtCursor(1) }
+    if (keyPressed("h")) { specializeTowerAtCursor(2) }
+    if (keyPressed("j")) { takeLoan() }
+    if (keyPressed("t")) { cycleTargetModeAtCursor() }
+}
+
 // ---------------------------------------------------------------------------
 // Save data: versioned, migrated by key presence like every Ma3d
 // sample. Meta progress (high wave, achievements) persists; a run in
@@ -1207,7 +1655,7 @@ fun synergyLine(): String {
 // ---------------------------------------------------------------------------
 
 fun saveGame(): String {
-    saveSetVersion(1)
+    saveSetVersion(2)
     saveSet("gold", gold)
     saveSet("lives", lives)
     saveSet("wave", wave)
@@ -1227,12 +1675,21 @@ fun saveGame(): String {
     saveSet("mapIndex", mapIndex)
     saveSet("meteorsCalled", meteorsCalled)
     saveSet("achMeteor", achMeteor)
+    saveSet("contractsDone", contractsDone)
+    saveSet("contractsFailed", contractsFailed)
+    saveSet("specsBought", specsBought)
+    saveSet("championsSlain", championsSlain)
+    saveSet("loansTaken", loansTaken)
+    saveSet("achSpec", achSpec)
+    saveSet("achContractor", achContractor)
+    saveSet("achChampion", achChampion)
+    saveSet("achSpiral", achSpiral)
     return saveExport()
 }
 
 fun loadGame(text: String): Bool {
     if (!saveImport(text)) { return false }
-    migratedFromVersion = if (saveHas("achievementsDone")) { 1 } else { 0 }
+    migratedFromVersion = if (saveHas("contractsDone")) { 2 } else if (saveHas("achievementsDone")) { 1 } else { 0 }
     gold = int(saveGet("gold", 220))
     lives = int(saveGet("lives", 20))
     wave = int(saveGet("wave", 0))
@@ -1252,6 +1709,15 @@ fun loadGame(text: String): Bool {
     mapIndex = int(saveGet("mapIndex", 1))
     meteorsCalled = int(saveGet("meteorsCalled", 0))
     achMeteor = int(saveGet("achMeteor", 0))
+    contractsDone = int(saveGet("contractsDone", 0))
+    contractsFailed = int(saveGet("contractsFailed", 0))
+    specsBought = int(saveGet("specsBought", 0))
+    championsSlain = int(saveGet("championsSlain", 0))
+    loansTaken = int(saveGet("loansTaken", 0))
+    achSpec = int(saveGet("achSpec", 0))
+    achContractor = int(saveGet("achContractor", 0))
+    achChampion = int(saveGet("achChampion", 0))
+    achSpiral = int(saveGet("achSpiral", 0))
     return true
 }
 
@@ -1267,7 +1733,11 @@ fun summary(): String {
         " achievements=" + toString(achievementsDone) +
         " map=" + toString(mapIndex) +
         " mutator=" + toString(waveMutator(wave)) +
-        " tier=" + toString(endlessTier(wave))
+        " tier=" + toString(endlessTier(wave)) +
+        " contract=" + toString(contractKind) + ":" +
+        toString(contractState) +
+        " specs=" + toString(specializedTowers()) +
+        " champions=" + toString(championsSlain)
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,6 +1778,7 @@ fun updateCursor() {
         language = if (language == 1) { 0 } else { 1 }
         emitEvent("language", language)
     }
+    updateWave8Keys()
 }
 
 fun simulate(dt: Float) {
@@ -1521,7 +1992,7 @@ scene gameover {
 // ---------------------------------------------------------------------------
 
 fun boot() {
-    saveSetVersion(1)
+    saveSetVersion(2)
     sceneGo("menu")
     sceneEnter("menu")
 }

@@ -174,6 +174,7 @@ fun spawnWave() {
     wave += 1
     onModeWaveSpawned()
     rollWaveMutator()
+    signContract()
     emitEvent("wave", wave)
     playSound("wave-horn", 0.7, 1.0)
     if (isBossWaveNow()) {
@@ -279,6 +280,7 @@ fun killEnemy(id: Int) {
         dropPickup(at)
     }
     onEnemyKilledWave7(kindName, wasElite, at, wasBoss)
+    novaBurst(at)
 }
 
 fun damageEnemy(id: Int, amount: Float) {
@@ -302,6 +304,7 @@ fun hurtPlayer(amount: Float) {
         return
     }
     val remaining = damageEntity(playerId, amount)
+    heroHurtCount += 1
     hurtFlash = 0.25
     screenShake(5.0)
     playSound("player-hurt", 0.85, 0.9)
@@ -462,6 +465,9 @@ fun resolveContacts() {
                 applyEffect(effectOf(contact))
                 despawnEntity(contact)
             }
+            else -> {
+                // Pylons and other arena fixtures are stood in, not hit.
+            }
         }
     }
 }
@@ -501,6 +507,7 @@ fun drawHud() {
         drawRect(0.0, 0.0, config.arenaWidth, config.arenaHeight, "#55ff2222", 30)
     }
     drawWave7Hud()
+    drawWave8Hud()
 }
 
 fun drawArena() {
@@ -539,6 +546,14 @@ fun saveGame(): String {
     saveSet("modeBestWave", modeBestWave)
     saveSet("achBossRush", achBossRush)
     saveSet("achSwarm", achSwarm)
+    saveSet("contractsDone", contractsDone)
+    saveSet("contractsFailed", contractsFailed)
+    saveSet("pylonsCaptured", pylonsCaptured)
+    saveSet("overchargesEarned", overchargesEarned)
+    saveSet("modsBought", modsBought)
+    saveSet("achContractor", achContractor)
+    saveSet("achPylon", achPylon)
+    saveSet("achModder", achModder)
     persistSet("highScore", highScore)
     return saveExport()
 }
@@ -563,6 +578,14 @@ fun loadGame(text: String): Bool {
     modeBestWave = int(saveGet("modeBestWave", 0))
     achBossRush = int(saveGet("achBossRush", 0))
     achSwarm = int(saveGet("achSwarm", 0))
+    contractsDone = int(saveGet("contractsDone", 0))
+    contractsFailed = int(saveGet("contractsFailed", 0))
+    pylonsCaptured = int(saveGet("pylonsCaptured", 0))
+    overchargesEarned = int(saveGet("overchargesEarned", 0))
+    modsBought = int(saveGet("modsBought", 0))
+    achContractor = int(saveGet("achContractor", 0))
+    achPylon = int(saveGet("achPylon", 0))
+    achModder = int(saveGet("achModder", 0))
     persistSet("highScore", highScore)
     return true
 }
@@ -594,6 +617,7 @@ fun startGame() {
     shieldCharges = 0
     waveMutator = 0
     resetModeRun()
+    startWave8Run()
     bossId = -1
     spawnCooldown = 0.0
     gamesPlayed += 1
@@ -655,10 +679,12 @@ fun dashCooldownNow(): Float = max(0.7, 1.6 - upDash * 0.25)
 
 fun playerSpeedNow(): Float =
     archetype("player").speed * (1.0 + upSpeed * 0.08) *
+        pylonSpeedMultiplier() *
         if (waveMutator == 3) { 1.18 } else { 1.0 }
 
 fun boltDamageNow(): Float =
-    (archetype("bolt").damage + upDamage * 5.0) * modeBoltMultiplier()
+    (archetype("bolt").damage + upDamage * 5.0) * modeBoltMultiplier() *
+        modDamageMultiplier() * pylonDamageMultiplier()
 
 // --- Wave mutators (wave 6+) ---------------------------------------------------
 //
@@ -825,6 +851,7 @@ fun onEnemyKilledWave7(kindName: String, wasElite: Bool, at: Vec2, wasBoss: Bool
         if (waveMutator == 4) { 2 } else { 1 }
     cores += coreGain
     coresEarned += coreGain
+    advanceContractKill(wasElite, wasBoss, coreGain)
     if (wasElite) {
         elitesSlain += 1
         cores += 6
@@ -1055,6 +1082,390 @@ fun drawWave7Hud() {
     drawModeHud()
 }
 
+
+// ---------------------------------------------------------------------------
+// Wave 8 — contracts, pylons and weapon mods. A deterministic
+// contract signs every wave from wave 4 (the golden replay window,
+// waves 1-3, never observes any of this), three arena pylons wake at
+// wave 4 and pay buffs for standing your ground, and cores buy
+// weapon mods (keys 4/5/6) beside the boss draft. Save keys join the
+// existing versioned save; older saves load with no mods bought.
+// ---------------------------------------------------------------------------
+
+var contractsDone = 0
+var contractsFailed = 0
+var contractKind = 0
+var contractTarget = 0
+var contractProgress = 0
+var contractState = 0
+var contractWave = 0
+var contractKillsAtStart = 0
+var contractHurtAtStart = 0
+var heroHurtCount = 0
+var pylonsSpawned = 0
+var pylonsCaptured = 0
+var pylonBuffTimer = 0.0
+var modPierce = 0
+var modNova = 0
+var modMagnet = 0
+var modsBought = 0
+var achContractor = 0
+var achPylon = 0
+var achModder = 0
+var pylonMask = 0
+var pylonMaskWave = 0
+var overchargeTimer = 0.0
+var overchargesEarned = 0
+
+// --- Wave contracts -----------------------------------------------------------------
+// 1 cull, 2 combo, 3 flawless (no hurt), 4 elites/boss, 5 cores,
+// 6 dash kills are too fiddly to attribute — kind 6 is "survive the
+// wave with combo >= 8 at any point", tracked through bestCombo.
+
+fun contractKindForWave(forWave: Int): Int = (forWave - 1) % 6 + 1
+
+fun contractTargetForWave(forWave: Int): Int = when (contractKindForWave(forWave)) {
+    1 -> 8 + forWave * 2
+    2 -> 10 + forWave
+    5 -> 12 + forWave * 2
+    6 -> 8
+    else -> 1
+}
+
+fun contractTitle(): String = when (contractKind) {
+    1 -> tr("Cull ", "Caza ") + toString(contractTarget) +
+        tr(" foes", " enemigos")
+    2 -> tr("Reach combo x", "Alcanza combo x") + toString(contractTarget)
+    3 -> tr("Flawless wave: take no hit", "Oleada impecable: sin golpes")
+    4 -> tr("Slay an elite or the boss", "Mata un elite o al jefe")
+    5 -> tr("Earn ", "Gana ") + toString(contractTarget) +
+        tr(" cores", " nucleos")
+    6 -> tr("Hold combo x8", "Mantene combo x8")
+    else -> tr("No contract", "Sin contrato")
+}
+
+fun contractRewardCores(): Int = 10 + contractWave * 2
+
+fun contractLine(): String {
+    if (contractState == 0) {
+        return tr("Contract: from wave 4", "Contrato: desde la oleada 4")
+    }
+    val state = when (contractState) {
+        2 -> tr("DONE", "HECHO")
+        3 -> tr("FAILED", "FALLIDO")
+        else -> toString(contractProgress) + "/" + toString(contractTarget)
+    }
+    return tr("Contract: ", "Contrato: ") + contractTitle() + "  " +
+        state + "  (+" + toString(contractRewardCores()) + " cores)"
+}
+
+fun signContract() {
+    if (wave < 4) {
+        contractState = 0
+        return
+    }
+    contractKind = contractKindForWave(wave)
+    contractTarget = contractTargetForWave(wave)
+    contractProgress = 0
+    contractState = 1
+    contractWave = wave
+    contractKillsAtStart = kills
+    contractHurtAtStart = heroHurtCount
+    milestoneLabel = contractLine()
+    milestoneTimer = 2.4
+    emitEvent("contract-signed", contractKind)
+}
+
+fun completeContract() {
+    if (contractState != 1) { return }
+    contractState = 2
+    contractsDone += 1
+    val reward = contractRewardCores()
+    cores += reward
+    coresEarned += reward
+    score += reward * 10
+    milestoneLabel = tr("Contract complete: +", "Contrato completo: +") +
+        toString(reward) + " cores"
+    milestoneTimer = 2.4
+    playSound("contract-done", 0.9, 1.1)
+    emitEvent("contract-done", contractsDone)
+    if (contractsDone >= 5) {
+        achContractor = unlockAchievement(achContractor,
+            tr("Contractor", "Contratista"))
+    }
+}
+
+fun failContract() {
+    if (contractState != 1) { return }
+    contractState = 3
+    contractsFailed += 1
+    milestoneLabel = tr("Contract failed: ", "Contrato fallido: ") +
+        contractTitle()
+    milestoneTimer = 2.4
+    playSound("contract-failed", 0.8, 0.8)
+    emitEvent("contract-failed", contractsFailed)
+}
+
+fun advanceContractKill(wasElite: Bool, wasBoss: Bool, coreGain: Int) {
+    if (contractState != 1) { return }
+    when (contractKind) {
+        1 -> contractProgress = kills - contractKillsAtStart
+        2 -> contractProgress = bestCombo
+        4 -> if (wasElite || wasBoss) { contractProgress = 1 }
+        5 -> contractProgress += coreGain
+        6 -> contractProgress = bestCombo
+        else -> {
+            // Kind 3 is settled by hurt tracking in the update.
+        }
+    }
+    if (contractKind != 3 && contractProgress >= contractTarget) {
+        completeContract()
+    }
+}
+
+fun updateContract() {
+    if (contractState != 1) { return }
+    if (contractKind == 3 && heroHurtCount > contractHurtAtStart) {
+        failContract()
+        return
+    }
+    if (wave > contractWave) {
+        if (contractKind == 3) {
+            contractProgress = 1
+            completeContract()
+        } else {
+            failContract()
+        }
+        signContract()
+    }
+}
+
+// --- Arena pylons ----------------------------------------------------------------------
+// Three pylons wake at wave 4. Standing in a pylon's ring captures
+// it for the wave: damage, speed or shield-regen, one buff at a
+// time, refreshed while you hold the ring.
+
+fun pylonName(index: Int): String = when (index) {
+    1 -> tr("Ember Pylon (+damage)", "Pilon de brasas (+dano)")
+    2 -> tr("Flow Pylon (+speed)", "Pilon de flujo (+velocidad)")
+    else -> tr("Ward Pylon (+shield)", "Pilon de guardia (+escudo)")
+}
+
+fun spawnPylons() {
+    if (pylonsSpawned == 1) { return }
+    pylonsSpawned = 1
+    val spots = [Vec2(180.0, 150.0), Vec2(780.0, 150.0), Vec2(480.0, 500.0)]
+    var index = 1
+    for (spot in spots) {
+        val id = spawnEntity("pylon", spot.x, spot.y, 40.0, 40.0)
+        setSprite(id, "pylon-" + toString(index))
+        setTag(id, "pylon")
+        setEntityData(id, "pylon", index)
+        setEntityData(id, "captured", 0)
+        index += 1
+    }
+    milestoneLabel = tr("Pylons wake: hold a ring",
+        "Los pilones despiertan: mantene un anillo")
+    milestoneTimer = 2.6
+    playSound("pylon-wake", 0.85, 0.9)
+    emitEvent("pylons", 3)
+}
+
+fun pylonDamageMultiplier(): Float =
+    (if (pylonBuffTimer > 0.0 && activePylon == 1) { 1.30 } else { 1.0 }) *
+        (if (overchargeTimer > 0.0) { 1.25 } else { 1.0 })
+
+fun pylonSpeedMultiplier(): Float =
+    (if (pylonBuffTimer > 0.0 && activePylon == 2) { 1.22 } else { 1.0 }) *
+        (if (overchargeTimer > 0.0) { 1.15 } else { 1.0 })
+
+var activePylon = 0
+var pylonShieldTimer = 0.0
+
+fun updatePylons(dt: Float) {
+    if (wave >= 4) { spawnPylons() }
+    if (pylonMaskWave != wave) {
+        pylonMaskWave = wave
+        pylonMask = 0
+    }
+    overchargeTimer = max(0.0, overchargeTimer - dt)
+    pylonBuffTimer = max(0.0, pylonBuffTimer - dt)
+    if (pylonBuffTimer <= 0.0) { activePylon = 0 }
+    for (id in queryEntities("pylon")) {
+        if (entityDistance(id, playerId) < 72.0) {
+            val index = int(entityData(id, "pylon") ?: 1)
+            if (activePylon != index) {
+                activePylon = index
+                pylonsCaptured += 1
+                val bit = when (index) {
+                    1 -> 1
+                    2 -> 2
+                    else -> 4
+                }
+                if (pylonMask % (bit * 2) < bit) { pylonMask += bit }
+                if (pylonMask == 7 && overchargeTimer <= 0.0) {
+                    // All three rings held in one wave: overcharge.
+                    overchargeTimer = 12.0
+                    overchargesEarned += 1
+                    cores += 15
+                    coresEarned += 15
+                    milestoneLabel = tr(
+                        "OVERCHARGE: all pylons held +15 cores",
+                        "SOBRECARGA: pilones completos +15 nucleos")
+                    milestoneTimer = 2.6
+                    playSound("overcharge", 0.95, 1.2)
+                    emitEvent("pylon-overcharge", overchargesEarned)
+                }
+                milestoneLabel = pylonName(index)
+                milestoneTimer = 2.0
+                playSound("pylon-capture", 0.85, 1.05)
+                emitEvent("pylon-captured", index)
+                achPylon = unlockAchievement(achPylon,
+                    tr("Pylon Keeper", "Guardian de pilones"))
+            }
+            pylonBuffTimer = 4.0
+            setEntityData(id, "captured", 1)
+        }
+    }
+    if (activePylon == 3 && pylonBuffTimer > 0.0) {
+        pylonShieldTimer -= dt
+        if (pylonShieldTimer <= 0.0) {
+            pylonShieldTimer = 6.0
+            if (shieldCharges < 3) {
+                shieldCharges += 1
+                playSound("shield-up", 0.7, 1.15)
+                emitEvent("pylon-shield", shieldCharges)
+            }
+        }
+    }
+}
+
+// --- Weapon mods ---------------------------------------------------------------------------
+// Cores buy permanent-for-the-run mods beside the boss draft:
+// 4 pierce (+damage, bolts punch harder), 5 nova (dash-ready burst
+// damage aura on kill), 6 magnet (pickups drift from farther).
+// Three ranks each, priced to compete with draft greed.
+
+fun modName(kind: Int): String = when (kind) {
+    4 -> tr("Pierce mod", "Mod perforante")
+    5 -> tr("Nova mod", "Mod nova")
+    else -> tr("Magnet mod", "Mod iman")
+}
+
+fun modRank(kind: Int): Int = when (kind) {
+    4 -> modPierce
+    5 -> modNova
+    else -> modMagnet
+}
+
+fun modPrice(kind: Int): Int = 18 + modRank(kind) * 16
+
+fun modDamageMultiplier(): Float = 1.0 + modPierce * 0.12
+
+fun modMagnetRadius(): Float = 90.0 + modMagnet * 70.0
+
+fun buyMod(kind: Int): Bool {
+    if (kind < 4 || kind > 6) { return false }
+    if (modRank(kind) >= 3) {
+        milestoneLabel = modName(kind) + tr(" maxed", " al maximo")
+        milestoneTimer = 1.8
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    val price = modPrice(kind)
+    if (cores < price) {
+        milestoneLabel = modName(kind) + tr(" costs ", " cuesta ") +
+            toString(price) + " cores"
+        milestoneTimer = 1.8
+        playSound("denied", 0.65, 0.85)
+        return false
+    }
+    cores -= price
+    if (kind == 4) { modPierce += 1 }
+    if (kind == 5) { modNova += 1 }
+    if (kind == 6) { modMagnet += 1 }
+    modsBought += 1
+    milestoneLabel = modName(kind) + " " + toString(modRank(kind)) + "/3"
+    milestoneTimer = 2.0
+    playSound("mod-bought", 0.9, 1.1)
+    emitEvent("mod", kind)
+    achModder = unlockAchievement(achModder,
+        tr("Modder", "Modificador"))
+    return true
+}
+
+// Nova mod: kills burst, hurting neighbours. Gated on the mod so
+// the recorded replay (no mods) is untouched.
+var novaGuard = 0
+
+fun novaBurst(at: Vec2) {
+    if (modNova <= 0 || novaGuard == 1) { return }
+    novaGuard = 1
+    val radius = 70.0 + modNova * 25.0
+    for (foe in queryEntities("enemy")) {
+        if (!entityAlive(foe)) { continue }
+        val dx = entityX(foe) - at.x
+        val dy = entityY(foe) - at.y
+        if (dx * dx + dy * dy < radius * radius) {
+            damageEnemy(foe, 8.0 + modNova * 7.0)
+        }
+    }
+    novaGuard = 0
+    playSound("nova-burst", 0.6, 1.0)
+    emitEvent("nova-burst", modNova)
+}
+
+fun updateWave8(dt: Float) {
+    updatePylons(dt)
+    // Magnet mod: pickups drift to the hero inside the mod radius.
+    if (modMagnet > 0 && playerId.isAlive()) {
+        for (id in queryEntities("pickup")) {
+            val dist = entityDistance(id, playerId)
+            if (dist < modMagnetRadius() && dist > 8.0) {
+                val dx = entityX(playerId) - entityX(id)
+                val dy = entityY(playerId) - entityY(id)
+                setPosition(id, entityX(id) + dx / dist * 190.0 * dt,
+                    entityY(id) + dy / dist * 190.0 * dt)
+            }
+        }
+    }
+    updateContract()
+    if (keyPressed("4")) { buyMod(4) }
+    if (keyPressed("5")) { buyMod(5) }
+    if (keyPressed("6")) { buyMod(6) }
+}
+
+fun drawWave8Hud() {
+    for (id in queryEntities("pylon")) {
+        val index = int(entityData(id, "pylon") ?: 1)
+        val active = activePylon == index && pylonBuffTimer > 0.0
+        drawCircle(entityX(id), entityY(id), 72.0,
+            if (active) { "#33ffd24d" } else { "#22a0a0b8" }, 4)
+        drawCircle(entityX(id), entityY(id), 20.0,
+            if (active) { Palette.accent } else { Palette.muted }, 6)
+        drawText(entityX(id) - 30.0, entityY(id) - 88.0,
+            pylonName(index), 13.0,
+            if (active) { Palette.accent } else { Palette.muted }, 20)
+    }
+    drawText(20.0, 596.0, contractLine(), 15.0, Palette.muted, 20)
+    drawText(20.0, 618.0,
+        tr("Mods 4/5/6: pierce ", "Mods 4/5/6: perforante ") +
+            toString(modPierce) + "/3 nova " + toString(modNova) +
+            "/3 magnet " + toString(modMagnet) + "/3",
+        14.0, Palette.muted, 20)
+}
+
+fun startWave8Run() {
+    contractState = 0
+    pylonsSpawned = 0
+    activePylon = 0
+    pylonBuffTimer = 0.0
+    modPierce = 0
+    modNova = 0
+    modMagnet = 0
+    heroHurtCount = 0
+}
+
 scene codex {
     enter {
         playSound("menu-open", 0.6, 0.98)
@@ -1120,7 +1531,11 @@ fun summary(): String {
             upMultishot + upRapid + upGreed) +
         " elites=" + toString(elitesSlain) +
         " achievements=" + toString(achievementsUnlocked) +
-        " mode=" + toString(gameMode)
+        " mode=" + toString(gameMode) +
+        " contract=" + toString(contractKind) + ":" +
+        toString(contractProgress) + "/" + toString(contractTarget) +
+        " mods=" + toString(modPierce + modNova + modMagnet) +
+        " pylons=" + toString(pylonsCaptured)
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,6 +1600,7 @@ scene game {
         }
         updatePlayer(dt)
         updateWave7(dt)
+        updateWave8(dt)
         updateEnemies(dt)
         updateProjectiles(dt)
         physicsStep(dt)
