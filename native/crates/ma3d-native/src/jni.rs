@@ -764,6 +764,221 @@ pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeEcsAdvanceTic
     unsafe { super::ma3d_native_ecs_advance_tick(handle as *mut c_void) }
 }
 
+// ---- Wave 8 batch surface -----------------------------------------
+// One JNI transition per batch: spawn records in, body states out,
+// step-N, sleeping, stats, LZ4. Layouts match batch.rs / Kotlin.
+
+/// `NativeCore.nativePhysicsAddSpheresBatch(handle, data): IntArray?`
+/// Null on error; reason in `nativeLastError`.
+///
+/// # Safety
+/// `env` valid; handle live; `data` a Java `float[]` whose length is
+/// a multiple of the spawn stride (10).
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativePhysicsAddSpheresBatch(
+    env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    data: JObject,
+) -> JObject {
+    // SAFETY: caller contract above.
+    let Some(flat) = (unsafe { read_float_array(env, data) }) else {
+        set_last_error("null spawn data array");
+        return std::ptr::null_mut();
+    };
+    if flat.len() % super::batch::SPAWN_STRIDE != 0 {
+        set_last_error("spawn data length must be a multiple of 10");
+        return std::ptr::null_mut();
+    }
+    let count = flat.len() / super::batch::SPAWN_STRIDE;
+    let mut ids = vec![-1i32; count];
+    // SAFETY: caller contract above; buffers sized from the array.
+    let status = unsafe {
+        super::batch::ma3d_native_physics_add_spheres_batch(
+            handle as *mut c_void,
+            flat.as_ptr(),
+            count,
+            ids.as_mut_ptr(),
+        )
+    };
+    if status != STATUS_OK {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller contract above.
+    unsafe { new_int_array(env, &ids) }
+}
+
+/// `NativeCore.nativePhysicsStepN(handle, count): Int` (status)
+///
+/// # Safety
+/// Handle must be live.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativePhysicsStepN(
+    _env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    count: i32,
+) -> i32 {
+    if count < 0 {
+        set_last_error("step count must be >= 0");
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller contract above.
+    unsafe { super::batch::ma3d_native_physics_step_n(handle as *mut c_void, count as u32) }
+}
+
+/// `NativeCore.nativePhysicsBodyStates(handle, out): Int`
+/// Returns body count written, or -1 when `out` is too small (the
+/// needed body count is then in `nativeLastError` text only;
+/// Kotlin sizes from its own spawn bookkeeping), -2 on bad handle.
+///
+/// # Safety
+/// `env` valid; handle live; `out` a Java `float[]`.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativePhysicsBodyStates(
+    env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    out: JObject,
+) -> i32 {
+    // SAFETY: caller contract above.
+    let Some(capacity) = (unsafe { array_length(env, out) }) else {
+        set_last_error("null body states array");
+        return -2;
+    };
+    let mut flat = vec![0.0f32; capacity];
+    let mut count = 0i32;
+    // SAFETY: caller contract above; buffer sized from the array.
+    let status = unsafe {
+        super::batch::ma3d_native_physics_body_states(
+            handle as *mut c_void,
+            flat.as_mut_ptr(),
+            capacity,
+            &mut count,
+        )
+    };
+    if status == super::STATUS_BUFFER_TOO_SMALL {
+        return -1;
+    }
+    if status != STATUS_OK {
+        return -2;
+    }
+    let written = count as usize * ma3d_physics::BODY_STATE_STRIDE;
+    // SAFETY: caller contract above.
+    unsafe { write_float_array(env, out, &flat[..written.min(capacity)]) };
+    count
+}
+
+/// `NativeCore.nativePhysicsSetSleeping(handle, enabled, threshold,
+/// timeToSleep, wakeSpeed): Int` (status)
+///
+/// # Safety
+/// Handle must be live.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativePhysicsSetSleeping(
+    _env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    enabled: i32,
+    linear_speed_threshold: f32,
+    time_to_sleep: f32,
+    wake_impact_speed: f32,
+) -> i32 {
+    // SAFETY: caller contract above.
+    unsafe {
+        super::batch::ma3d_native_physics_set_sleeping(
+            handle as *mut c_void,
+            enabled,
+            linear_speed_threshold,
+            time_to_sleep,
+            wake_impact_speed,
+        )
+    }
+}
+
+/// `NativeCore.nativePhysicsWakeBody(handle, bodyId): Int`
+///
+/// # Safety
+/// Handle must be live.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativePhysicsWakeBody(
+    _env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    body_id: i32,
+) -> i32 {
+    // SAFETY: caller contract above.
+    unsafe { super::batch::ma3d_native_physics_wake_body(handle as *mut c_void, body_id) }
+}
+
+/// `NativeCore.nativePhysicsLastStepStats(handle): IntArray?`
+///
+/// # Safety
+/// `env` valid; handle live.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativePhysicsLastStepStats(
+    env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+) -> JObject {
+    let mut stats = [0i32; 6];
+    // SAFETY: caller contract above.
+    let status = unsafe {
+        super::batch::ma3d_native_physics_last_step_stats(handle as *mut c_void, stats.as_mut_ptr())
+    };
+    if status != STATUS_OK {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller contract above.
+    unsafe { new_int_array(env, &stats) }
+}
+
+/// `NativeCore.nativeLz4Compress(data: ByteArray): ByteArray?`
+///
+/// # Safety
+/// `env` valid; `data` a Java `byte[]`.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeLz4Compress(
+    env: JniEnv,
+    _receiver: JObject,
+    data: JObject,
+) -> JObject {
+    // SAFETY: caller contract above.
+    let Some(bytes) = (unsafe { read_byte_array(env, data) }) else {
+        set_last_error("null byte array");
+        return std::ptr::null_mut();
+    };
+    let packed = ma3d_codecs::lz4::compress_framed(&bytes);
+    // SAFETY: caller contract above.
+    unsafe { new_byte_array(env, &packed) }
+}
+
+/// `NativeCore.nativeLz4Decompress(data: ByteArray): ByteArray?`
+/// Null on corrupt input; reason in `nativeLastError`.
+///
+/// # Safety
+/// `env` valid; `data` a Java `byte[]`.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeLz4Decompress(
+    env: JniEnv,
+    _receiver: JObject,
+    data: JObject,
+) -> JObject {
+    // SAFETY: caller contract above.
+    let Some(bytes) = (unsafe { read_byte_array(env, data) }) else {
+        set_last_error("null byte array");
+        return std::ptr::null_mut();
+    };
+    match ma3d_codecs::lz4::decompress_framed(&bytes) {
+        // SAFETY: caller contract above.
+        Ok(restored) => unsafe { new_byte_array(env, &restored) },
+        Err(error) => {
+            set_last_error(error.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

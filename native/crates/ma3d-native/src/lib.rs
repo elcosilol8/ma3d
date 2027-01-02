@@ -24,6 +24,7 @@
 //! Header: `native/include/ma3d_native.h`. Kotlin side:
 //! `native/kotlin-bindings/` (`dev.ma3d.nativecore.NativeCore`).
 
+pub mod batch;
 pub mod jni;
 
 use ma3d_physics::Broadphase;
