@@ -41,14 +41,14 @@ import kotlin.math.tan
  * history ping-pong, velocity, SSR output, normal buffer, depth
  * SSBO and the Hi-Z pyramid.
  *
- * Pass order: depth unpack (view depth + camera-motion velocity)
+ * Pass order: velocity prepass (object motion, wave 9) -> opaque ->
+ * depth unpack/merge (view depth + camera velocity for background,
+ * object velocity kept where the prepass wrote) -> velocity dilation
  * -> decals -> froxel volumetrics -> SSR (from HDR + reconstructed
- * normals) -> TAA resolve into history -> composite (+ SSR).
- * Velocity is camera-motion reprojection (previous view-projection
- * applied to the reconstructed world position); object motion
- * vectors are not produced by the forward renderer yet and are not
- * faked — the depth-disocclusion rejection covers moving geometry
- * conservatively.
+ * normals) -> object-aware TAA resolve into history -> composite.
+ * When the prepass cannot be created on the device, the stack keeps
+ * the wave-7 camera-only velocity + depth-rejection TAA and reports
+ * the exact reason in velocityFallbackReason — never a silent fake.
  *
  * Creation failure is a declared fallback: createOrNull returns the
  * exact driver rejection and the presenter keeps the direct path.
@@ -72,6 +72,12 @@ public data class PostStackSettings(
     public val volumetricLights: List<VolumetricLight> = emptyList(),
     public val decalsEnabled: Boolean = false,
     public val decalStack: DecalStack = DecalStack(emptyList()),
+    /** Object-velocity prepass + dilation + object-aware TAA (wave 9). */
+    public val objectVelocityEnabled: Boolean = true,
+    /** Tile-dilate velocity/id before the TAA resolve. */
+    public val velocityDilationEnabled: Boolean = true,
+    /** Prepass object-block capacity (instances per frame). */
+    public val maxVelocityObjects: Int = VulkanVelocityPrepass.DEFAULT_MAX_OBJECTS,
 ) {
     init {
         require(historyWeight in 0f..0.99f) { "historyWeight must be in [0, 0.99]" }
@@ -80,6 +86,7 @@ public data class PostStackSettings(
         require(froxelAnisotropyG > -1f && froxelAnisotropyG < 1f) {
             "froxelAnisotropyG must be in (-1, 1)"
         }
+        require(maxVelocityObjects > 0) { "maxVelocityObjects must be positive" }
     }
 
     /** True when any pass needs the HDR intermediate at all. */
@@ -88,7 +95,8 @@ public data class PostStackSettings(
 
     public fun describe(): String =
         "post taa=$taaEnabled ssr=$ssrEnabled volumetrics=$volumetricsEnabled " +
-            "decals=$decalsEnabled jitter=$jitterEnabled"
+            "decals=$decalsEnabled jitter=$jitterEnabled " +
+            "objectVelocity=$objectVelocityEnabled dilation=$velocityDilationEnabled"
 }
 
 /** Per-frame inputs the presenter hands to the post stack. */
@@ -154,14 +162,21 @@ public object DepthUnpackShader {
     }
 
     @Suppress("LongMethod")
-    public fun unpack(apiVersion: VulkanVersion = VulkanVersion(1, 0, 0)): IntArray {
+    public fun unpack(
+        apiVersion: VulkanVersion = VulkanVersion(1, 0, 0),
+        mergeObjectVelocity: Boolean = false,
+    ): IntArray {
         val builder =
             ComputeShaderBuilder(apiVersion, PostKernelShape.LOCAL_X, PostKernelShape.LOCAL_Y)
         val depthImage = builder.sampledImage(DEPTH_IMAGE_BINDING, "depthImage")
         val depthBuffer =
             builder.bufferFloat(DEPTH_BUFFER_BINDING, "viewDepth", ComputeAccess.WRITE_ONLY)
         val velocity =
-            builder.storageImage(VELOCITY_BINDING, "velocity", access = ComputeAccess.WRITE_ONLY)
+            builder.storageImage(
+                VELOCITY_BINDING,
+                "velocity",
+                access = if (mergeObjectVelocity) ComputeAccess.READ_WRITE else ComputeAccess.WRITE_ONLY,
+            )
         val matrices =
             builder.bufferStructVec4(
                 MATRICES_BINDING,
@@ -272,11 +287,39 @@ public object DepthUnpackShader {
                 builder.selectFloat(valid, builder.fSub(u, previousU), builder.constFloat(0f))
             val velocityY =
                 builder.selectFloat(valid, builder.fSub(v, previousV), builder.constFloat(0f))
-            builder.imageWrite(
-                velocity,
-                builder.imageCoordinate(x, y),
-                builder.vec4Of(velocityX, velocityY, viewDepth, builder.constFloat(0f)),
-            )
+            if (mergeObjectVelocity) {
+                // Wave-9 merge: the velocity prepass already wrote
+                // object texels (w in [0, 1]); background cleared to
+                // the sentinel w = 2. Keep object xy/reactive, stamp
+                // view depth into z for dilation/resolve; background
+                // gets camera-motion velocity with reactive 0 so sky
+                // still accumulates through camera moves.
+                val existing = builder.imageRead(velocity, builder.imageCoordinate(x, y))
+                val existingReactive = builder.extract(existing, 3)
+                val isObject =
+                    builder.fn.binary(
+                        SpirvOp.F_ORD_LESS_THAN_EQUAL,
+                        builder.boolType,
+                        existingReactive,
+                        builder.constFloat(1f),
+                    )
+                builder.imageWrite(
+                    velocity,
+                    builder.imageCoordinate(x, y),
+                    builder.vec4Of(
+                        builder.selectFloat(isObject, builder.extract(existing, 0), velocityX),
+                        builder.selectFloat(isObject, builder.extract(existing, 1), velocityY),
+                        viewDepth,
+                        builder.selectFloat(isObject, existingReactive, builder.constFloat(0f)),
+                    ),
+                )
+            } else {
+                builder.imageWrite(
+                    velocity,
+                    builder.imageCoordinate(x, y),
+                    builder.vec4Of(velocityX, velocityY, viewDepth, builder.constFloat(0f)),
+                )
+            }
         }
         return builder.finish()
     }
@@ -765,12 +808,36 @@ public class VulkanPostStack private constructor(
     private val compositeLayout: VulkanPipelineLayout,
     private val compositePool: VulkanDescriptorPool,
     private val compositeSets: List<Long>,
+    /** Object-velocity prepass, null when disabled or rejected. */
+    public val velocityPrepass: VulkanVelocityPrepass? = null,
+    /** Exact reason object velocity fell back to camera-only. */
+    public val velocityFallbackReason: String? = null,
+    private val dilatedVelocityImage: VulkanImage? = null,
+    private val dilatedIdImage: VulkanImage? = null,
+    private val historyIdImages: List<VulkanImage> = emptyList(),
+    private val dilationPass: VulkanComputePass? = null,
+    private val objectTaaPass: VulkanComputePass? = null,
+    private val mergeUnpackPass: VulkanComputePass? = null,
 ) : AutoCloseable {
     private var closed: Boolean = false
     private var historyParity: Int = 0
     private var historyValid: Boolean = false
     private var previousViewProjection: Mat4? = null
     private var resolvedImage: VulkanImage = hdrTarget
+    private var velocityRecordedThisFrame: Boolean = false
+
+    /** True when object velocity + object-aware TAA will run. */
+    public val objectVelocityActive: Boolean
+        get() = velocityPrepass != null && objectTaaPass != null && mergeUnpackPass != null
+
+    /** Velocity mode actually in use this stack, for honest reports. */
+    public val velocityMode: VelocityMode
+        get() =
+            when {
+                !settings.taaEnabled -> VelocityMode.NO_TAA
+                objectVelocityActive -> VelocityMode.OBJECT_VELOCITY
+                else -> VelocityMode.CAMERA_ONLY
+            }
     private val compositePipelines: MutableMap<String, VulkanGraphicsPipeline> = mutableMapOf()
 
     public var framesRecorded: Long = 0
@@ -791,6 +858,29 @@ public class VulkanPostStack private constructor(
     public fun jitterNdc(frameIndex: Long): Vec2 {
         val pixels = jitterPixels(frameIndex)
         return Vec2(pixels.x * 2f / width, pixels.y * 2f / height)
+    }
+
+    /**
+     * Records the object-velocity prepass for [slot] from [plan].
+     * Call before the opaque pass (outside any rendering scope);
+     * [drawInstances] records instance draws in plan order. Returns
+     * false when object velocity is inactive (camera-only fallback),
+     * in which case nothing was recorded and the caller just renders
+     * opaque as before.
+     */
+    public fun recordVelocityPrepass(
+        commandBuffer: VkCommandBuffer,
+        slot: Int,
+        plan: VelocityPassPlan,
+        dynamicRendering: Boolean,
+        drawInstances: (VulkanGraphicsPipeline) -> Unit,
+    ): Boolean {
+        check(!closed) { "post stack closed" }
+        val prepass = velocityPrepass ?: return false
+        if (!objectVelocityActive) return false
+        prepass.record(commandBuffer, slot, plan, dynamicRendering, drawInstances)
+        velocityRecordedThisFrame = true
+        return true
     }
 
     /**
@@ -837,17 +927,22 @@ public class VulkanPostStack private constructor(
                 dstAccessMask = VK10.VK_ACCESS_SHADER_READ_BIT,
             ),
         )
-        depthUnpackPass.writeSampledImage(
+        val useObjectVelocity = objectVelocityActive && velocityRecordedThisFrame
+        velocityRecordedThisFrame = false
+        val unpackPass = if (useObjectVelocity) mergeUnpackPass!! else depthUnpackPass
+        val activeVelocityImage =
+            if (useObjectVelocity) velocityPrepass!!.velocityImage else velocityImage
+        unpackPass.writeSampledImage(
             slot,
             DepthUnpackShader.DEPTH_IMAGE_BINDING,
             depthTarget,
             depthSampler,
         )
-        depthUnpackPass.writeBuffer(slot, DepthUnpackShader.DEPTH_BUFFER_BINDING, depthBuffer)
-        depthUnpackPass.writeStorageImage(slot, DepthUnpackShader.VELOCITY_BINDING, velocityImage)
-        depthUnpackPass.writeBuffer(slot, DepthUnpackShader.MATRICES_BINDING, matricesBuffers[slot])
-        velocityImage.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
-        depthUnpackPass.recordDispatch(
+        unpackPass.writeBuffer(slot, DepthUnpackShader.DEPTH_BUFFER_BINDING, depthBuffer)
+        unpackPass.writeStorageImage(slot, DepthUnpackShader.VELOCITY_BINDING, activeVelocityImage)
+        unpackPass.writeBuffer(slot, DepthUnpackShader.MATRICES_BINDING, matricesBuffers[slot])
+        activeVelocityImage.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+        unpackPass.recordDispatch(
             commandBuffer,
             slot,
             groupsX,
@@ -856,6 +951,51 @@ public class VulkanPostStack private constructor(
                 DepthUnpackShader.packPushConstants(width, height, camera.near, camera.far),
         )
         ComputeSync.computeToCompute(commandBuffer)
+        // Tile dilation: foreground velocity/id wins its 8x8 tile so
+        // disoccluded background pixels reproject with the occluder.
+        var resolveVelocityImage = activeVelocityImage
+        var resolveIdImage: VulkanImage? = if (useObjectVelocity) velocityPrepass!!.idImage else null
+        if (useObjectVelocity &&
+            settings.velocityDilationEnabled &&
+            dilationPass != null &&
+            dilatedVelocityImage != null &&
+            dilatedIdImage != null
+        ) {
+            dilatedVelocityImage.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+            dilatedIdImage.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+            velocityPrepass!!.idImage.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+            dilationPass.writeStorageImage(
+                slot,
+                VelocityDilationShader.VELOCITY_IN_BINDING,
+                activeVelocityImage,
+            )
+            dilationPass.writeStorageImage(
+                slot,
+                VelocityDilationShader.ID_IN_BINDING,
+                velocityPrepass!!.idImage,
+            )
+            dilationPass.writeStorageImage(
+                slot,
+                VelocityDilationShader.VELOCITY_OUT_BINDING,
+                dilatedVelocityImage,
+            )
+            dilationPass.writeStorageImage(
+                slot,
+                VelocityDilationShader.ID_OUT_BINDING,
+                dilatedIdImage,
+            )
+            val (dilateGroupsX, dilateGroupsY) = VelocityDispatch.dilationGroups(width, height)
+            dilationPass.recordDispatch(
+                commandBuffer,
+                slot,
+                dilateGroupsX,
+                dilateGroupsY,
+                pushBytes = VelocityDilationShader.packPushConstants(width, height),
+            )
+            ComputeSync.computeToCompute(commandBuffer)
+            resolveVelocityImage = dilatedVelocityImage
+            resolveIdImage = dilatedIdImage
+        }
         hdrTarget.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
         var current = hdrTarget
         var scratchIndex = 0
@@ -1049,29 +1189,94 @@ public class VulkanPostStack private constructor(
                 VK10.VK_ACCESS_SHADER_READ_BIT,
             )
         }
-        // TAA resolve into the next history image.
+        // TAA resolve into the next history image. Object-aware when
+        // the prepass ran: history texels whose object id differs are
+        // rejected outright, and the id history ping-pongs alongside
+        // the colour history.
         if (settings.taaEnabled && taaPass != null) {
             val historyIn = history[historyParity]
             val historyOut = history[1 - historyParity]
             historyIn.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
             historyOut.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
-            taaPass.writeStorageImage(slot, TaaResolveShader.CURRENT_BINDING, current)
-            taaPass.writeStorageImage(slot, TaaResolveShader.HISTORY_BINDING, historyIn)
-            taaPass.writeStorageImage(slot, TaaResolveShader.VELOCITY_BINDING, velocityImage)
-            taaPass.writeStorageImage(slot, TaaResolveShader.OUTPUT_BINDING, historyOut)
-            taaPass.recordDispatch(
-                commandBuffer,
-                slot,
-                groupsX,
-                groupsY,
-                pushBytes =
-                    TaaResolveShader.packPushConstants(
-                        width,
-                        height,
-                        settings.historyWeight,
-                        resetHistory = !historyValid,
-                    ),
-            )
+            if (useObjectVelocity &&
+                objectTaaPass != null &&
+                resolveIdImage != null &&
+                historyIdImages.size == 2
+            ) {
+                val historyIdIn = historyIdImages[historyParity]
+                val historyIdOut = historyIdImages[1 - historyParity]
+                historyIdIn.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+                historyIdOut.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+                objectTaaPass.writeStorageImage(
+                    slot,
+                    ObjectTaaResolveShader.CURRENT_BINDING,
+                    current,
+                )
+                objectTaaPass.writeStorageImage(
+                    slot,
+                    ObjectTaaResolveShader.HISTORY_BINDING,
+                    historyIn,
+                )
+                objectTaaPass.writeStorageImage(
+                    slot,
+                    ObjectTaaResolveShader.VELOCITY_BINDING,
+                    resolveVelocityImage,
+                )
+                objectTaaPass.writeStorageImage(
+                    slot,
+                    ObjectTaaResolveShader.CURRENT_ID_BINDING,
+                    resolveIdImage,
+                )
+                objectTaaPass.writeStorageImage(
+                    slot,
+                    ObjectTaaResolveShader.HISTORY_ID_BINDING,
+                    historyIdIn,
+                )
+                objectTaaPass.writeStorageImage(
+                    slot,
+                    ObjectTaaResolveShader.OUTPUT_BINDING,
+                    historyOut,
+                )
+                objectTaaPass.recordDispatch(
+                    commandBuffer,
+                    slot,
+                    groupsX,
+                    groupsY,
+                    pushBytes =
+                        ObjectTaaResolveShader.packPushConstants(
+                            width,
+                            height,
+                            settings.historyWeight,
+                            resetHistory = !historyValid,
+                        ),
+                )
+                // The resolve does not write id history; copy the
+                // current (dilated) id into the history slot so the
+                // next frame compares against this frame's objects.
+                recordImageCopy(commandBuffer, resolveIdImage, historyIdOut)
+            } else {
+                taaPass.writeStorageImage(slot, TaaResolveShader.CURRENT_BINDING, current)
+                taaPass.writeStorageImage(slot, TaaResolveShader.HISTORY_BINDING, historyIn)
+                taaPass.writeStorageImage(
+                    slot,
+                    TaaResolveShader.VELOCITY_BINDING,
+                    resolveVelocityImage,
+                )
+                taaPass.writeStorageImage(slot, TaaResolveShader.OUTPUT_BINDING, historyOut)
+                taaPass.recordDispatch(
+                    commandBuffer,
+                    slot,
+                    groupsX,
+                    groupsY,
+                    pushBytes =
+                        TaaResolveShader.packPushConstants(
+                            width,
+                            height,
+                            settings.historyWeight,
+                            resetHistory = !historyValid,
+                        ),
+                )
+            }
             historyOut.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             ComputeSync.memoryBarrier(
                 commandBuffer,
@@ -1092,6 +1297,48 @@ public class VulkanPostStack private constructor(
         }
         previousViewProjection = viewProjection
         framesRecorded++
+    }
+
+    /** Copies one extent-sized RGBA16F image into another (id history). */
+    private fun recordImageCopy(
+        commandBuffer: VkCommandBuffer,
+        source: VulkanImage,
+        destination: VulkanImage,
+    ) {
+        source.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        destination.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+        org.lwjgl.system.MemoryStack.stackPush().use { stack ->
+            val region =
+                org.lwjgl.vulkan.VkImageCopy
+                    .calloc(1, stack)
+            region
+                .srcSubresource()
+                .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+                .mipLevel(0)
+                .baseArrayLayer(0)
+                .layerCount(1)
+            region
+                .dstSubresource()
+                .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+                .mipLevel(0)
+                .baseArrayLayer(0)
+                .layerCount(1)
+            region
+                .extent()
+                .width(width)
+                .height(height)
+                .depth(1)
+            VK10.vkCmdCopyImage(
+                commandBuffer,
+                source.handle,
+                VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                destination.handle,
+                VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                region,
+            )
+        }
+        destination.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+        source.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
     }
 
     private fun recordBufferCopy(
@@ -1187,7 +1434,11 @@ public class VulkanPostStack private constructor(
         previousViewProjection = null
     }
 
-    public fun describe(): String = "postStack ${width}x$height slots=$slots frames=$framesRecorded ${settings.describe()}"
+    public fun describe(): String =
+        "postStack ${width}x$height slots=$slots frames=$framesRecorded ${settings.describe()} " +
+            "velocityMode=$velocityMode" +
+            (velocityFallbackReason?.let { " velocityFallback=$it" } ?: "") +
+            (velocityPrepass?.let { " ${it.describe()}" } ?: "")
 
     override fun close() {
         if (closed) return
@@ -1200,6 +1451,9 @@ public class VulkanPostStack private constructor(
         compositeVertex.close()
         listOfNotNull(
             depthUnpackPass,
+            mergeUnpackPass,
+            dilationPass,
+            objectTaaPass,
             normalPass,
             taaPass,
             ssrPass,
@@ -1221,6 +1475,10 @@ public class VulkanPostStack private constructor(
         ).forEach { backend.destroyBuffer(it) }
         backend.destroyBuffer(hiZBuffer)
         backend.destroyBuffer(depthBuffer)
+        velocityPrepass?.close()
+        historyIdImages.forEach { it.close() }
+        dilatedIdImage?.close()
+        dilatedVelocityImage?.close()
         normalImage.close()
         ssrImage.close()
         velocityImage.close()
@@ -1322,6 +1580,49 @@ public class VulkanPostStack private constructor(
                         VK10.VK_IMAGE_USAGE_STORAGE_BIT or VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
                     )
                 val normal = image("post-normal", VK10.VK_IMAGE_USAGE_STORAGE_BIT)
+                // Wave-9 object velocity: prepass + dilated targets +
+                // id history. A rejected prepass is a declared
+                // camera-only fallback, not a stack failure.
+                val wantObjectVelocity = settings.taaEnabled && settings.objectVelocityEnabled
+                val (velocityPrepass, velocityReason) =
+                    if (wantObjectVelocity) {
+                        VulkanVelocityPrepass.createOrNull(
+                            backend,
+                            width,
+                            height,
+                            slots,
+                            settings.maxVelocityObjects,
+                        )
+                    } else {
+                        null to null
+                    }
+                if (velocityPrepass != null) track(velocityPrepass)
+                if (velocityReason != null) {
+                    System.err.println("ma3d post stack: $velocityReason")
+                }
+                val transferUsage =
+                    VK10.VK_IMAGE_USAGE_STORAGE_BIT or
+                        VK10.VK_IMAGE_USAGE_SAMPLED_BIT or
+                        VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT or
+                        VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                val dilatedVelocity =
+                    if (velocityPrepass != null) {
+                        image("post-velocity-dilated", transferUsage)
+                    } else {
+                        null
+                    }
+                val dilatedId =
+                    if (velocityPrepass != null) {
+                        image("post-id-dilated", transferUsage)
+                    } else {
+                        null
+                    }
+                val historyIds =
+                    if (velocityPrepass != null) {
+                        List(2) { index -> image("post-history-id-$index", transferUsage) }
+                    } else {
+                        emptyList()
+                    }
                 val depthBuffer =
                     buffer(
                         width.toLong() * height * 4L,
@@ -1547,6 +1848,39 @@ public class VulkanPostStack private constructor(
                     } else {
                         null
                     }
+                val mergeUnpackPass =
+                    if (velocityPrepass != null) {
+                        pass(
+                            "post-depth-unpack-merge",
+                            DepthUnpackShader.unpack(apiVersion, mergeObjectVelocity = true),
+                            DepthUnpackShader.bindings(),
+                            DepthUnpackShader.PUSH_CONSTANT_BYTES,
+                        )
+                    } else {
+                        null
+                    }
+                val dilationPass =
+                    if (velocityPrepass != null && settings.velocityDilationEnabled) {
+                        pass(
+                            "post-velocity-dilation",
+                            VelocityDilationShader.dilate(apiVersion),
+                            VelocityDilationShader.bindings(),
+                            VelocityDilationShader.PUSH_CONSTANT_BYTES,
+                        )
+                    } else {
+                        null
+                    }
+                val objectTaaPass =
+                    if (velocityPrepass != null) {
+                        pass(
+                            "post-taa-object",
+                            ObjectTaaResolveShader.resolve(apiVersion),
+                            ObjectTaaResolveShader.bindings(),
+                            ObjectTaaResolveShader.PUSH_CONSTANT_BYTES,
+                        )
+                    } else {
+                        null
+                    }
                 val compositeVertex =
                     track(
                         VulkanShaderModule.create(
@@ -1599,6 +1933,11 @@ public class VulkanPostStack private constructor(
                         it.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
                     }
                     velocity.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+                    dilatedVelocity?.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+                    dilatedId?.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+                    historyIds.forEach {
+                        it.transition(commandBuffer, VK10.VK_IMAGE_LAYOUT_GENERAL)
+                    }
                 }
                 return VulkanPostStack(
                     backend = backend,
@@ -1638,6 +1977,14 @@ public class VulkanPostStack private constructor(
                     compositeLayout = compositeLayout,
                     compositePool = compositePool,
                     compositeSets = compositeSets,
+                    velocityPrepass = velocityPrepass,
+                    velocityFallbackReason = velocityReason,
+                    dilatedVelocityImage = dilatedVelocity,
+                    dilatedIdImage = dilatedId,
+                    historyIdImages = historyIds,
+                    dilationPass = dilationPass,
+                    objectTaaPass = objectTaaPass,
+                    mergeUnpackPass = mergeUnpackPass,
                 )
             } catch (failure: Throwable) {
                 buffers.forEach { runCatching { backend.destroyBuffer(it) } }
