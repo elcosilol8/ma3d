@@ -979,6 +979,321 @@ pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeLz4Decompress
     }
 }
 
+// ---- 6DOF world (wave 9) -------------------------------------------
+// Same batch discipline as the translation-only world: one JNI
+// crossing per spawn/step/state/impulse batch, never per body.
+
+/// `NativeCore.nativeWorld6Create(gx, gy, gz, dt): Long`
+#[no_mangle]
+pub extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6Create(
+    _env: JniEnv,
+    _receiver: JObject,
+    gravity_x: f32,
+    gravity_y: f32,
+    gravity_z: f32,
+    fixed_time_step: f32,
+) -> i64 {
+    super::world6::ma3d_native_world6_create(gravity_x, gravity_y, gravity_z, fixed_time_step)
+        as i64
+}
+
+/// `NativeCore.nativeWorld6Destroy(handle)`
+///
+/// # Safety
+/// Handle must be live or zero.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6Destroy(
+    _env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+) {
+    // SAFETY: caller contract above.
+    unsafe { super::world6::ma3d_native_world6_destroy(handle as *mut c_void) };
+}
+
+/// `NativeCore.nativeWorld6AddStaticPlane(...): Int`
+///
+/// # Safety
+/// Handle must be live.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6AddStaticPlane(
+    _env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    normal_x: f32,
+    normal_y: f32,
+    normal_z: f32,
+    distance: f32,
+    restitution: f32,
+    friction: f32,
+) -> i32 {
+    // SAFETY: caller contract above.
+    unsafe {
+        super::world6::ma3d_native_world6_add_static_plane(
+            handle as *mut c_void,
+            normal_x,
+            normal_y,
+            normal_z,
+            distance,
+            restitution,
+            friction,
+        )
+    }
+}
+
+/// `NativeCore.nativeWorld6AddStaticBox(handle, record): Int`
+/// Record: 12 floats (see `world6` module docs).
+///
+/// # Safety
+/// `env` valid; handle live; `record` a Java `float[]`.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6AddStaticBox(
+    env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    record: JObject,
+) -> i32 {
+    // SAFETY: caller contract above.
+    let Some(flat) = (unsafe { read_float_array(env, record) }) else {
+        set_last_error("null static box record array");
+        return -1;
+    };
+    if flat.len() != 12 {
+        set_last_error("static box record must hold 12 floats");
+        return -1;
+    }
+    // SAFETY: caller contract above; length checked.
+    unsafe {
+        super::world6::ma3d_native_world6_add_static_box(handle as *mut c_void, flat.as_ptr())
+    }
+}
+
+/// `NativeCore.nativeWorld6AddBodiesBatch(handle, data): IntArray?`
+///
+/// # Safety
+/// `env` valid; handle live; `data` a Java `float[]` whose length
+/// is a multiple of the spawn stride (20).
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6AddBodiesBatch(
+    env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    data: JObject,
+) -> JObject {
+    // SAFETY: caller contract above.
+    let Some(flat) = (unsafe { read_float_array(env, data) }) else {
+        set_last_error("null world6 spawn data array");
+        return std::ptr::null_mut();
+    };
+    if flat.len() % ma3d_physics::BODY6_SPAWN_STRIDE != 0 {
+        set_last_error("world6 spawn data length must be a multiple of 20");
+        return std::ptr::null_mut();
+    }
+    let count = flat.len() / ma3d_physics::BODY6_SPAWN_STRIDE;
+    let mut ids = vec![-1i32; count];
+    // SAFETY: caller contract above; buffers sized from the array.
+    let status = unsafe {
+        super::world6::ma3d_native_world6_add_bodies_batch(
+            handle as *mut c_void,
+            flat.as_ptr(),
+            count,
+            ids.as_mut_ptr(),
+        )
+    };
+    if status != STATUS_OK {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller contract above.
+    unsafe { new_int_array(env, &ids) }
+}
+
+/// `NativeCore.nativeWorld6ApplyImpulsesBatch(handle, data): Int`
+/// Records of 7 floats: `bodyId, px, py, pz, ix, iy, iz`.
+///
+/// # Safety
+/// `env` valid; handle live; `data` a Java `float[]`.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6ApplyImpulsesBatch(
+    env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    data: JObject,
+) -> i32 {
+    // SAFETY: caller contract above.
+    let Some(flat) = (unsafe { read_float_array(env, data) }) else {
+        set_last_error("null impulse data array");
+        return STATUS_INVALID_ARGUMENT;
+    };
+    if flat.len() % super::world6::IMPULSE_STRIDE != 0 {
+        set_last_error("impulse data length must be a multiple of 7");
+        return STATUS_INVALID_ARGUMENT;
+    }
+    let count = flat.len() / super::world6::IMPULSE_STRIDE;
+    // SAFETY: caller contract above; buffer sized from the array.
+    unsafe {
+        super::world6::ma3d_native_world6_apply_impulses_batch(
+            handle as *mut c_void,
+            flat.as_ptr(),
+            count,
+        )
+    }
+}
+
+/// `NativeCore.nativeWorld6StepN(handle, count): Int` (status)
+///
+/// # Safety
+/// Handle must be live.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6StepN(
+    _env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    count: i32,
+) -> i32 {
+    if count < 0 {
+        set_last_error("step count must be >= 0");
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller contract above.
+    unsafe { super::world6::ma3d_native_world6_step_n(handle as *mut c_void, count as u32) }
+}
+
+/// `NativeCore.nativeWorld6BodyStates(handle, out): Int`
+/// Returns body count, -1 when `out` is too small, -2 on error.
+///
+/// # Safety
+/// `env` valid; handle live; `out` a Java `float[]`.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6BodyStates(
+    env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    out: JObject,
+) -> i32 {
+    // SAFETY: caller contract above.
+    let Some(capacity) = (unsafe { array_length(env, out) }) else {
+        set_last_error("null world6 body states array");
+        return -2;
+    };
+    let mut flat = vec![0.0f32; capacity];
+    let mut count = 0i32;
+    // SAFETY: caller contract above; buffer sized from the array.
+    let status = unsafe {
+        super::world6::ma3d_native_world6_body_states(
+            handle as *mut c_void,
+            flat.as_mut_ptr(),
+            capacity,
+            &mut count,
+        )
+    };
+    if status == super::STATUS_BUFFER_TOO_SMALL {
+        return -1;
+    }
+    if status != STATUS_OK {
+        return -2;
+    }
+    let written = count as usize * ma3d_physics::BODY6_STATE_STRIDE;
+    // SAFETY: caller contract above.
+    unsafe { write_float_array(env, out, &flat[..written.min(capacity)]) };
+    count
+}
+
+/// `NativeCore.nativeWorld6StateHash(handle): Long`
+///
+/// # Safety
+/// Handle must be live.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6StateHash(
+    _env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+) -> i64 {
+    // SAFETY: caller contract above.
+    unsafe { super::world6::ma3d_native_world6_state_hash(handle as *mut c_void) }
+}
+
+/// `NativeCore.nativeWorld6SetSleeping(...): Int` (status)
+///
+/// # Safety
+/// Handle must be live.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6SetSleeping(
+    _env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    enabled: i32,
+    linear_speed_threshold: f32,
+    angular_speed_threshold: f32,
+    time_to_sleep: f32,
+    wake_impact_speed: f32,
+) -> i32 {
+    // SAFETY: caller contract above.
+    unsafe {
+        super::world6::ma3d_native_world6_set_sleeping(
+            handle as *mut c_void,
+            enabled,
+            linear_speed_threshold,
+            angular_speed_threshold,
+            time_to_sleep,
+            wake_impact_speed,
+        )
+    }
+}
+
+/// `NativeCore.nativeWorld6WakeBody(handle, bodyId): Int`
+///
+/// # Safety
+/// Handle must be live.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6WakeBody(
+    _env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    body_id: i32,
+) -> i32 {
+    // SAFETY: caller contract above.
+    unsafe { super::world6::ma3d_native_world6_wake_body(handle as *mut c_void, body_id) }
+}
+
+/// `NativeCore.nativeWorld6RemoveBody(handle, bodyId): Int`
+///
+/// # Safety
+/// Handle must be live.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6RemoveBody(
+    _env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+    body_id: i32,
+) -> i32 {
+    // SAFETY: caller contract above.
+    unsafe { super::world6::ma3d_native_world6_remove_body(handle as *mut c_void, body_id) }
+}
+
+/// `NativeCore.nativeWorld6LastStepStats(handle): IntArray?`
+///
+/// # Safety
+/// `env` valid; handle live.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ma3d_nativecore_NativeCore_nativeWorld6LastStepStats(
+    env: JniEnv,
+    _receiver: JObject,
+    handle: i64,
+) -> JObject {
+    let mut stats = [0i32; 6];
+    // SAFETY: caller contract above.
+    let status = unsafe {
+        super::world6::ma3d_native_world6_last_step_stats(handle as *mut c_void, stats.as_mut_ptr())
+    };
+    if status != STATUS_OK {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller contract above.
+    unsafe { new_int_array(env, &stats) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
