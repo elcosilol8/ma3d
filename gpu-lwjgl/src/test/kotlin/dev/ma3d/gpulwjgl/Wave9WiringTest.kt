@@ -655,10 +655,18 @@ public class Wave9WiringTest {
             val renderer = PbrGlRenderer(gl)
             renderer.use {
                 val scene = animatedScene(0f)
+                val dummyColor =
+                    gl.createTexture(
+                        TextureDesc(1, 1, GpuFormat.RGBA8_UNORM, setOf(TextureUsage.COLOR_ATTACHMENT), label = "test-color"),
+                    )
+                val dummyDepth =
+                    gl.createTexture(
+                        TextureDesc(1, 1, GpuFormat.DEPTH24_STENCIL8, setOf(TextureUsage.DEPTH_ATTACHMENT), label = "test-depth"),
+                    )
                 val framebuffer =
                     gl.createDefaultFramebuffer(
                         it.sceneRenderPass(),
-                        emptyList(),
+                        listOf(dummyColor, dummyDepth),
                         64,
                         64,
                     )
