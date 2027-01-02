@@ -21,9 +21,9 @@ import kotlin.math.sqrt
  * budget is better spent on base-color refinement.
  *
  * Block layout notes (Khronos ETC2): pixels are numbered column-major
- * (pixel index = x * 4 + y). In an RGB block the pixel-index MSB plane
- * lives in bytes 4..5 and the LSB plane in bytes 6..7, most significant
- * bit first. A pixel index of 0/1 adds modifier a/b of the subblock's
+ * (texel i = x * 4 + y). In the big-endian 64-bit RGB block, texel
+ * i's index MSB is bit 16+i and its LSB is bit i. A pixel index of
+ * 0/1 adds modifier a/b of the subblock's
  * table, 2/3 subtracts a/b. In an EAC block, sixteen 3-bit indices are
  * packed MSB-first into bytes 2..7 in the same column-major order.
  */
@@ -124,9 +124,9 @@ public object Etc2Codec {
                         Etc2Format.RGB8 -> encodeRgbBlock(pixels)
                         Etc2Format.RGBA8 -> encodeEacBlock(pixels, channel = 3) + encodeRgbBlock(pixels)
                         Etc2Format.PUNCHTHROUGH_ALPHA1 -> encodePunchthroughBlock(pixels)
-                        Etc2Format.EAC_R11 -> encodeEacBlock(pixels, channel = 0)
+                        Etc2Format.EAC_R11 -> encodeEacR11Block(pixels, channel = 0)
                         Etc2Format.EAC_RG11 ->
-                            encodeEacBlock(pixels, channel = 0) + encodeEacBlock(pixels, channel = 1)
+                            encodeEacR11Block(pixels, channel = 0) + encodeEacR11Block(pixels, channel = 1)
                     }
                 block.copyInto(out, offset)
                 offset += block.size
@@ -155,7 +155,7 @@ public object Etc2Codec {
                         }
                         Etc2Format.PUNCHTHROUGH_ALPHA1 -> decodeRgbBlock(block, punchthrough = true)
                         Etc2Format.EAC_R11 -> {
-                            val red = decodeEacBlock(block)
+                            val red = decodeEacR11Block(block)
                             val px = ByteArray(64)
                             for (i in 0 until 16) {
                                 px[i * 4] = red[i].toByte()
@@ -164,8 +164,8 @@ public object Etc2Codec {
                             px
                         }
                         Etc2Format.EAC_RG11 -> {
-                            val red = decodeEacBlock(block.copyOfRange(0, 8))
-                            val green = decodeEacBlock(block.copyOfRange(8, 16))
+                            val red = decodeEacR11Block(block.copyOfRange(0, 8))
+                            val green = decodeEacR11Block(block.copyOfRange(8, 16))
                             val px = ByteArray(64)
                             for (i in 0 until 16) {
                                 px[i * 4] = red[i].toByte()
@@ -271,7 +271,13 @@ public object Etc2Codec {
         val table1 = (b[3] shr 5) and 7
         val table2 = (b[3] shr 2) and 7
         val out = ByteArray(64)
-        if (diff == 1) {
+        // Punchthrough replaces the diff bit with an opaque bit:
+        // mode selection always runs as if diff were set (so
+        // individual mode does not exist in punchthrough), and
+        // when opaque is clear, index-2 texels are transparent.
+        // Verified against reference decoder vectors (Wave 9).
+        val transparentIndex2 = punchthrough && diff == 0
+        if (diff == 1 || punchthrough) {
             val r = b[0] shr 3
             val dr = signExtend3(b[0] and 7)
             val g = b[1] shr 3
@@ -279,13 +285,13 @@ public object Etc2Codec {
             val blue = b[2] shr 3
             val db = signExtend3(b[2] and 7)
             when {
-                r + dr !in 0..31 -> return decodeTMode(b, out)
-                g + dg !in 0..31 -> return decodeHMode(b, out)
+                r + dr !in 0..31 -> return decodeTMode(b, out, transparentIndex2)
+                g + dg !in 0..31 -> return decodeHMode(b, out, transparentIndex2)
                 blue + db !in 0..31 -> return decodePlanarMode(b, out)
             }
             val base1 = intArrayOf(extend5to8(r), extend5to8(g), extend5to8(blue))
             val base2 = intArrayOf(extend5to8(r + dr), extend5to8(g + dg), extend5to8(blue + db))
-            paintSubblocks(b, out, base1, base2, table1, table2, flip, punchthrough, opaque = true)
+            paintSubblocks(b, out, base1, base2, table1, table2, flip, transparentIndex2)
             return out
         }
         val base1 =
@@ -300,9 +306,7 @@ public object Etc2Codec {
                 extend4to8(b[1] and 15),
                 extend4to8(b[2] and 15),
             )
-        // Punchthrough: diff=0 with the flip bit reinterpreted — when the
-        // block is not opaque, one subblock's index 2 pixels are clear.
-        paintSubblocks(b, out, base1, base2, table1, table2, flip, punchthrough, opaque = !punchthrough)
+        paintSubblocks(b, out, base1, base2, table1, table2, flip, transparentIndex2 = false)
         return out
     }
 
@@ -314,8 +318,7 @@ public object Etc2Codec {
         table1: Int,
         table2: Int,
         flip: Int,
-        punchthrough: Boolean,
-        opaque: Boolean,
+        transparentIndex2: Boolean,
     ) {
         for (x in 0 until 4) {
             for (y in 0 until 4) {
@@ -323,174 +326,170 @@ public object Etc2Codec {
                 val base = if (second) base2 else base1
                 val table = MODIFIERS[if (second) table2 else table1]
                 val index = pixelIndex(b, x, y)
+                // Non-opaque punchthrough remaps the modifier
+                // table to [0, +b, transparent, -b].
                 val modifier =
-                    when (index) {
-                        0 -> table[0]
-                        1 -> table[1]
-                        2 -> -table[0]
-                        else -> -table[1]
+                    if (transparentIndex2) {
+                        when (index) {
+                            1 -> table[1]
+                            3 -> -table[1]
+                            else -> 0
+                        }
+                    } else {
+                        when (index) {
+                            0 -> table[0]
+                            1 -> table[1]
+                            2 -> -table[0]
+                            else -> -table[1]
+                        }
                     }
                 val pixel = (y * 4 + x) * 4
-                if (punchthrough && !opaque && index == 2) {
-                    out[pixel + 3] = 0
-                    continue
-                }
                 for (channel in 0 until 3) {
                     out[pixel + channel] = clamp255(base[channel] + modifier).toByte()
+                }
+                if (transparentIndex2 && index == 2) {
+                    // Reference decoders keep the painted RGB and
+                    // only clear alpha for punchthrough texels.
+                    out[pixel + 3] = 0
+                    continue
                 }
                 out[pixel + 3] = 0xFF.toByte()
             }
         }
     }
 
+    // T, H and planar modes use bit fields that do not align with
+    // the ETC1 byte layout; they are extracted from the 64-bit
+    // big-endian block value (byte 0 = bits 63..56), following
+    // Khronos Data Format Specification table 128. Wave 9 verified
+    // these layouts against an independent ETC2 decoder: the
+    // previous byte-aligned extraction decoded T/H/planar blocks
+    // from other encoders incorrectly.
+
+    private fun blockBits(
+        b: IntArray,
+        offset: Int,
+        count: Int,
+    ): Int {
+        var value = 0L
+        for (byte in b) value = (value shl 8) or (byte.toLong() and 0xFF)
+        return ((value ushr offset) and ((1L shl count) - 1)).toInt()
+    }
+
     /**
-     * T mode: two base colors and a distance table; pixels choose among
-     * color1, color2 + d, color2, color2 - d by index.
+     * T mode: R1 = bits 60..59 and 57..56, G1 55..52, B1 51..48,
+     * R2 47..44, G2 43..40, B2 39..36; distance index from bits
+     * 35..34 and bit 32. Paints: base1, base2 + d, base2, base2 - d.
      */
     private fun decodeTMode(
         b: IntArray,
         out: ByteArray,
+        transparentIndex2: Boolean = false,
     ): ByteArray {
         val color1 =
             intArrayOf(
-                extend4to8(((b[0] shr 3) and 0xC) or ((b[0] shr 1) and 0x3)),
-                extend4to8(b[1] shr 4),
-                extend4to8(b[2] shr 4),
+                extend4to8((blockBits(b, 59, 2) shl 2) or blockBits(b, 56, 2)),
+                extend4to8(blockBits(b, 52, 4)),
+                extend4to8(blockBits(b, 48, 4)),
             )
         val color2 =
             intArrayOf(
-                extend4to8(b[0] and 15),
-                extend4to8(b[1] and 15),
-                extend4to8(b[2] and 15),
+                extend4to8(blockBits(b, 44, 4)),
+                extend4to8(blockBits(b, 40, 4)),
+                extend4to8(blockBits(b, 36, 4)),
             )
-        val tableIndex = ((b[3] shr 2) and 0x6) or ((b[3] shr 1) and 0x1)
-        val distance = DISTANCES[tableIndex]
+        val distance = DISTANCES[(blockBits(b, 34, 2) shl 1) or blockBits(b, 32, 1)]
         val paints =
             arrayOf(
                 color1,
-                intArrayOf(
-                    clamp255(color2[0] + distance),
-                    clamp255(color2[1] + distance),
-                    clamp255(color2[2] + distance),
-                ),
+                offsetColor(color2, distance),
                 color2,
-                intArrayOf(
-                    clamp255(color2[0] - distance),
-                    clamp255(color2[1] - distance),
-                    clamp255(color2[2] - distance),
-                ),
+                offsetColor(color2, -distance),
             )
-        paintIndexed(b, out, paints)
+        paintIndexed(b, out, paints, transparentIndex2)
         return out
     }
 
-    /** H mode: like T, but the two base colors are ordered by luminance. */
+    /**
+     * H mode: R1 62..59, G1 bits 58..56 and 52, B1 bit 51 and
+     * 49..47, R2 46..43, G2 42..39, B2 38..35. The distance
+     * index's low bit is whether base1's packed RGB value is at
+     * least base2's. Paints: base1 + d, base1 - d, base2 + d,
+     * base2 - d.
+     */
     private fun decodeHMode(
         b: IntArray,
         out: ByteArray,
+        transparentIndex2: Boolean = false,
     ): ByteArray {
         val color1 =
             intArrayOf(
-                extend4to8(b[0] shr 4),
-                extend4to8(((b[1] shr 3) and 0xC) or ((b[1] shr 1) and 0x3)),
-                extend4to8(b[2] shr 4),
+                extend4to8(blockBits(b, 59, 4)),
+                extend4to8((blockBits(b, 56, 3) shl 1) or blockBits(b, 52, 1)),
+                extend4to8((blockBits(b, 51, 1) shl 3) or blockBits(b, 47, 3)),
             )
         val color2 =
             intArrayOf(
-                extend4to8(b[0] and 15),
-                extend4to8(b[1] and 15),
-                extend4to8(b[2] and 15),
+                extend4to8(blockBits(b, 43, 4)),
+                extend4to8(blockBits(b, 39, 4)),
+                extend4to8(blockBits(b, 35, 4)),
             )
-        val tableIndex = ((b[3] shr 2) and 0x6) or ((b[3] shr 1) and 0x1)
-        val distance = DISTANCES[tableIndex]
-        val firstIsBrighter =
-            color1[0] * 299 + color1[1] * 587 + color1[2] * 114 >
-                color2[0] * 299 + color2[1] * 587 + color2[2] * 114
+        val value1 = (color1[0] shl 16) or (color1[1] shl 8) or color1[2]
+        val value2 = (color2[0] shl 16) or (color2[1] shl 8) or color2[2]
+        val distanceIndex =
+            (blockBits(b, 34, 1) shl 2) or (blockBits(b, 32, 1) shl 1) or (if (value1 >= value2) 1 else 0)
+        val distance = DISTANCES[distanceIndex]
         val paints =
-            if (firstIsBrighter) {
-                arrayOf(
-                    intArrayOf(
-                        clamp255(color1[0] + distance),
-                        clamp255(color1[1] + distance),
-                        clamp255(color1[2] + distance),
-                    ),
-                    intArrayOf(
-                        clamp255(color1[0] - distance),
-                        clamp255(color1[1] - distance),
-                        clamp255(color1[2] - distance),
-                    ),
-                    intArrayOf(
-                        clamp255(color2[0] + distance),
-                        clamp255(color2[1] + distance),
-                        clamp255(color2[2] + distance),
-                    ),
-                    intArrayOf(
-                        clamp255(color2[0] - distance),
-                        clamp255(color2[1] - distance),
-                        clamp255(color2[2] - distance),
-                    ),
-                )
-            } else {
-                arrayOf(
-                    intArrayOf(
-                        clamp255(color1[0] + distance),
-                        clamp255(color1[1] + distance),
-                        clamp255(color1[2] + distance),
-                    ),
-                    intArrayOf(
-                        clamp255(color1[0] - distance),
-                        clamp255(color1[1] - distance),
-                        clamp255(color1[2] - distance),
-                    ),
-                    intArrayOf(
-                        clamp255(color2[0] - distance),
-                        clamp255(color2[1] - distance),
-                        clamp255(color2[2] - distance),
-                    ),
-                    intArrayOf(
-                        clamp255(color2[0] + distance),
-                        clamp255(color2[1] + distance),
-                        clamp255(color2[2] + distance),
-                    ),
-                )
-            }
-        paintIndexed(b, out, paints)
+            arrayOf(
+                offsetColor(color1, distance),
+                offsetColor(color1, -distance),
+                offsetColor(color2, distance),
+                offsetColor(color2, -distance),
+            )
+        paintIndexed(b, out, paints, transparentIndex2)
         return out
     }
 
-    /** Planar mode: a smooth gradient defined by origin, horizontal and vertical colors. */
+    private fun offsetColor(
+        color: IntArray,
+        offset: Int,
+    ): IntArray = IntArray(3) { clamp255(color[it] + offset) }
+
+    /**
+     * Planar mode: RGB676 origin/horizontal/vertical colors in
+     * scattered bit fields (see the extraction below); each pixel
+     * is clamp((x*(H-O) + y*(V-O) + 4*O + 2) / 4).
+     */
     private fun decodePlanarMode(
         b: IntArray,
         out: ByteArray,
     ): ByteArray {
         val origin =
             intArrayOf(
-                extend6to8((b[0] shr 1) and 0x3F),
-                extend7to8(((b[0] and 1) shl 6) or (b[1] shr 2)),
-                extend6to8(((b[1] and 0x3) shl 4) or (b[2] shr 4)),
+                extend6to8(blockBits(b, 57, 6)),
+                extend7to8((blockBits(b, 56, 1) shl 6) or blockBits(b, 49, 6)),
+                extend6to8((blockBits(b, 48, 1) shl 5) or (blockBits(b, 43, 2) shl 3) or blockBits(b, 39, 3)),
             )
         val horizontal =
             intArrayOf(
-                extend6to8(((b[2] and 0xF) shl 2) or (b[3] shr 6)),
-                extend7to8(b[3] and 0x7F),
-                extend6to8(b[4] shr 2),
+                extend6to8((blockBits(b, 34, 5) shl 1) or blockBits(b, 32, 1)),
+                extend7to8(blockBits(b, 25, 7)),
+                extend6to8(blockBits(b, 19, 6)),
             )
         val vertical =
             intArrayOf(
-                extend6to8(((b[4] and 0x3) shl 4) or (b[5] shr 4)),
-                extend7to8(((b[5] and 0xF) shl 3) or (b[6] shr 5)),
-                extend6to8(((b[6] and 0x1F) shl 1) or (b[7] shr 7)),
+                extend6to8(blockBits(b, 13, 6)),
+                extend7to8(blockBits(b, 6, 7)),
+                extend6to8(blockBits(b, 0, 6)),
             )
         for (x in 0 until 4) {
             for (y in 0 until 4) {
                 val pixel = (y * 4 + x) * 4
                 for (channel in 0 until 3) {
-                    val value =
-                        (
-                            x * (horizontal[channel] - origin[channel]) +
-                                y * (vertical[channel] - origin[channel]) + 4 * origin[channel] + 2
-                        ) / 4
-                    out[pixel + channel] = clamp255(value).toByte()
+                    val sum =
+                        x * (horizontal[channel] - origin[channel]) +
+                            y * (vertical[channel] - origin[channel]) + 4 * origin[channel] + 2
+                    out[pixel + channel] = clamp255(if (sum < 0) 0 else sum / 4).toByte()
                 }
                 out[pixel + 3] = 0xFF.toByte()
             }
@@ -502,15 +501,17 @@ public object Etc2Codec {
         b: IntArray,
         out: ByteArray,
         paints: Array<IntArray>,
+        transparentIndex2: Boolean = false,
     ) {
         for (x in 0 until 4) {
             for (y in 0 until 4) {
-                val paint = paints[pixelIndex(b, x, y)]
+                val index = pixelIndex(b, x, y)
+                val paint = paints[index]
                 val pixel = (y * 4 + x) * 4
                 out[pixel] = paint[0].toByte()
                 out[pixel + 1] = paint[1].toByte()
                 out[pixel + 2] = paint[2].toByte()
-                out[pixel + 3] = 0xFF.toByte()
+                out[pixel + 3] = if (transparentIndex2 && index == 2) 0 else 0xFF.toByte()
             }
         }
     }
@@ -520,9 +521,12 @@ public object Etc2Codec {
         x: Int,
         y: Int,
     ): Int {
+        // Texel i = x*4+y (column-major): its index MSB is block
+        // bit 16+i and its LSB is block bit i, counting from the
+        // least significant bit of the big-endian 64-bit block.
         val p = x * 4 + y
-        val msb = (b[4 + p / 8] shr (7 - p % 8)) and 1
-        val lsb = (b[6 + p / 8] shr (7 - p % 8)) and 1
+        val msb = (b[7 - (16 + p) / 8] shr ((16 + p) % 8)) and 1
+        val lsb = (b[7 - p / 8] shr (p % 8)) and 1
         return (msb shl 1) or lsb
     }
 
@@ -539,6 +543,31 @@ public object Etc2Codec {
             val x = p / 4
             val y = p % 4
             out[y * 4 + x] = clamp255(base + table[index] * multiplier)
+        }
+        return out
+    }
+
+    /**
+     * EAC R11/RG11 decode: unlike the A8 alpha block, the value is
+     * 11-bit. The base byte expands to base*8+4, the multiplier
+     * scales by 8 (multiplier 0 means a step of 1 in 11-bit
+     * space), and the result clamps to [0, 2047] before mapping
+     * back to 8 bits by shifting right 3. Verified against reference
+     * decoder vectors in Wave9Etc2VectorsTest.
+     */
+    internal fun decodeEacR11Block(block: ByteArray): IntArray {
+        require(block.size == 8)
+        val base = (block[0].toInt() and 0xFF) * 8 + 4
+        val multiplierNibble = (block[1].toInt() and 0xFF) shr 4
+        val multiplier = if (multiplierNibble == 0) 1 else multiplierNibble * 8
+        val table = EAC_TABLES[block[1].toInt() and 15]
+        val out = IntArray(16)
+        for (p in 0 until 16) {
+            val index = eacIndex(block, p)
+            val x = p / 4
+            val y = p % 4
+            val value11 = (base + table[index] * multiplier).coerceIn(0, 2047)
+            out[y * 4 + x] = value11 shr 3
         }
         return out
     }
@@ -585,24 +614,38 @@ public object Etc2Codec {
     }
 
     private fun encodePunchthroughBlock(pixels: ByteArray): ByteArray {
-        // Individual mode (diff bit clear = punchthrough active), so
-        // opaque pixels must avoid index 2 even when the whole block is
-        // opaque; buildRgbCandidate enforces that.
-        // Flip chosen by which half holds transparency;
-        // transparent pixels take index 2 in their subblock.
+        // Punchthrough has no individual mode: the diff bit is the
+        // opaque flag and mode selection runs as differential, so
+        // the encoder emits differential subblocks and clears the
+        // opaque bit when any texel is transparent (transparent
+        // texels take index 2; opaque texels avoid it).
+        val hasTransparent =
+            (0 until 16).any { (pixels[it * 4 + 3].toInt() and 0xFF) < 128 }
         var best: RgbCandidate? = null
         for (flip in 0..1) {
             val subblocks = subblockPixels(pixels, flip)
-            val bases = subblocks.map { refineBaseColor(pixels, it, differential = false) }
+            val refined = subblocks.map { refineBaseColor(pixels, it, differential = true) }
+            val bases =
+                listOf(
+                    refined[0],
+                    IntArray(3) { channel ->
+                        val delta = (refined[1][channel] - refined[0][channel]).coerceIn(-4, 3)
+                        (refined[0][channel] + delta).coerceIn(0, 31)
+                    },
+                )
             for (table1 in 0 until 8) {
                 for (table2 in 0 until 8) {
                     val candidate =
-                        buildRgbCandidate(pixels, bases, table1, table2, flip, differential = false, punchthrough = true)
+                        buildRgbCandidate(pixels, bases, table1, table2, flip, differential = true, punchthrough = hasTransparent)
                     if (best == null || candidate.error < best.error) best = candidate
                 }
             }
         }
-        return best!!.block
+        val block = best!!.block
+        if (hasTransparent) {
+            block[3] = (block[3].toInt() and 0xFD).toByte()
+        }
+        return block
     }
 
     private fun subblockPixels(
@@ -762,11 +805,19 @@ public object Etc2Codec {
             if (transparent && index != 2) continue
             if (!transparent && punchthrough && index == 2) continue
             val modifier =
-                when (index) {
-                    0 -> table[0]
-                    1 -> table[1]
-                    2 -> -table[0]
-                    else -> -table[1]
+                if (punchthrough) {
+                    when (index) {
+                        1 -> table[1]
+                        3 -> -table[1]
+                        else -> 0
+                    }
+                } else {
+                    when (index) {
+                        0 -> table[0]
+                        1 -> table[1]
+                        2 -> -table[0]
+                        else -> -table[1]
+                    }
                 }
             var pixelError = 0.0
             if (!transparent) {
@@ -792,12 +843,13 @@ public object Etc2Codec {
         index: Int,
     ) {
         val p = x * 4 + y
-        val bit = 7 - p % 8
         if ((index shr 1) and 1 == 1) {
-            block[4 + p / 8] = (block[4 + p / 8].toInt() or (1 shl bit)).toByte()
+            val byteIndex = 7 - (16 + p) / 8
+            block[byteIndex] = (block[byteIndex].toInt() or (1 shl ((16 + p) % 8))).toByte()
         }
         if (index and 1 == 1) {
-            block[6 + p / 8] = (block[6 + p / 8].toInt() or (1 shl bit)).toByte()
+            val byteIndex = 7 - p / 8
+            block[byteIndex] = (block[byteIndex].toInt() or (1 shl (p % 8))).toByte()
         }
     }
 
@@ -816,6 +868,54 @@ public object Etc2Codec {
                     if (error < bestError) {
                         bestError = error
                         bestBlock = packEacBlock(base, multiplier, tableIndex, indices)
+                        if (error == 0.0) return bestBlock
+                    }
+                }
+            }
+        }
+        return bestBlock!!
+    }
+
+    /**
+     * EAC R11/RG11 encode: searches base, multiplier and table
+     * under the 11-bit reconstruction in [decodeEacR11Block], so
+     * multiplier 0 (fine 11-bit steps) is available for smooth
+     * single-channel data.
+     */
+    @Suppress("NestedBlockDepth") // exhaustive encoder search loops
+    internal fun encodeEacR11Block(
+        pixels: ByteArray,
+        channel: Int,
+    ): ByteArray {
+        val values = IntArray(16) { pixels[it * 4 + channel].toInt() and 0xFF }
+        val mean = values.average().toInt()
+        var bestBlock: ByteArray? = null
+        var bestError = Double.MAX_VALUE
+        for (base in max(0, mean - 16)..min(255, mean + 16)) {
+            for (multiplierNibble in 0..15) {
+                val multiplier = if (multiplierNibble == 0) 1 else multiplierNibble * 8
+                for (tableIndex in 0 until 16) {
+                    val table = EAC_TABLES[tableIndex]
+                    var error = 0.0
+                    val indices = IntArray(16)
+                    for (i in 0 until 16) {
+                        var bestIndex = 0
+                        var bestPixelError = Int.MAX_VALUE
+                        for (index in 0 until 8) {
+                            val value11 = (base * 8 + 4 + table[index] * multiplier).coerceIn(0, 2047)
+                            val decoded = value11 shr 3
+                            val diff = values[i] - decoded
+                            if (diff * diff < bestPixelError) {
+                                bestPixelError = diff * diff
+                                bestIndex = index
+                            }
+                        }
+                        indices[i] = bestIndex
+                        error += bestPixelError
+                    }
+                    if (error < bestError) {
+                        bestError = error
+                        bestBlock = packEacBlock(base, multiplierNibble, tableIndex, indices)
                         if (error == 0.0) return bestBlock
                     }
                 }
