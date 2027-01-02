@@ -1,6 +1,8 @@
 package dev.ma3d.content
 
 import dev.ma3d.assets.Deflate
+import dev.ma3d.assets.Zstd
+import dev.ma3d.assets.ZstdEncoder
 import kotlin.math.max
 
 /**
@@ -9,8 +11,10 @@ import kotlin.math.max
  * KTX2 is the interchange container for cooked textures: the cooker emits
  * BC/ASTC/ETC payloads with a full mip chain, a basic Data Format Descriptor
  * and key/value metadata (`KTXwriter`, `KTXorientation`, color space), with
- * optional zlib supercompression (scheme 3). BasisLZ/Zstd payloads are
- * recognized and reported, not silently mis-decoded.
+ * optional zlib (scheme 3) or Zstd (scheme 2) supercompression, both
+ * decoded on read and written on request. BasisLZ payloads (scheme 1)
+ * are inspected and reported via [BasisLzInspector], not silently
+ * mis-decoded: ETC1S transcoding is not implemented.
  *
  * EXR support covers scanline images with HALF/FLOAT/UINT channels and
  * NO_COMPRESSION / RLE / ZIP (via the in-house DEFLATE) — the subset DCC
@@ -182,8 +186,8 @@ public object Ktx2Codec {
         require(width > 0 && height > 0) { "KTX2 dimensions must be positive" }
         require(levels.isNotEmpty()) { "KTX2 needs at least one level" }
         require(faceCount == 1 || faceCount == 6) { "faceCount must be 1 or 6" }
-        require(supercompression == Ktx2Supercompression.NONE || supercompression == Ktx2Supercompression.ZLIB) {
-            "cooker writes NONE or ZLIB supercompression, not $supercompression"
+        require(supercompression != Ktx2Supercompression.BASIS_LZ) {
+            "cooker does not write BasisLZ supercompression (no ETC1S encoder)"
         }
         for ((level, data) in levels.withIndex()) {
             val levelWidth = max(1, width shr level)
@@ -198,7 +202,11 @@ public object Ktx2Codec {
         }
         val storedLevels =
             levels.map { data ->
-                if (supercompression == Ktx2Supercompression.ZLIB) Deflate.zlibCompress(data) else data
+                when (supercompression) {
+                    Ktx2Supercompression.ZLIB -> Deflate.zlibCompress(data)
+                    Ktx2Supercompression.ZSTD -> ZstdEncoder.compress(data)
+                    else -> data
+                }
             }
         val dfd = buildDfd(format)
         val kvd = buildKeyValues(keyValues)
@@ -318,9 +326,11 @@ public object Ktx2Codec {
                     Ktx2Supercompression.NONE -> stored
                     Ktx2Supercompression.ZLIB -> Deflate.zlibDecompress(stored, uncompressedLength.toInt())
                     Ktx2Supercompression.BASIS_LZ ->
-                        throw ImportException("KTX2 BasisLZ supercompression needs the Basis transcoder")
-                    Ktx2Supercompression.ZSTD ->
-                        throw ImportException("KTX2 Zstd supercompression is not decoded by the cooker")
+                        throw ImportException(
+                            "KTX2 BasisLZ supercompression needs the ETC1S transcoder; " +
+                                "inspect the file with BasisLzInspector for codebook/slice metadata",
+                        )
+                    Ktx2Supercompression.ZSTD -> Zstd.decompress(stored)
                 }
             if (data.size.toLong() != uncompressedLength) {
                 throw ImportException("KTX2 level $level decoded to ${data.size}, expected $uncompressedLength")
@@ -610,7 +620,10 @@ public class ExrImage(
 }
 
 public object ExrCodec {
-    private const val MAGIC: Int = 0x762F3101
+    // File bytes are 76 2F 31 01; read/written little-endian this is
+    // the integer below. (The previous value byte-swapped the magic:
+    // self-consistent, but no reference EXR reader accepted it.)
+    private const val MAGIC: Int = 0x01312F76
 
     private class ExrHeader(
         val channels: List<ExrChannel>,

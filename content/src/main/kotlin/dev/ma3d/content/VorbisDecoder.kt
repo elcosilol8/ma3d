@@ -21,16 +21,14 @@ import kotlin.math.sin
  * is bounded by the block sizes declared in the identification header;
  * malformed packets raise [ImportException], never index crashes.
  *
- * Verification status (wave 7): setup-header parsing is verified
- * bit-exact against libvorbis output (codebooks, floors, residues,
- * mappings and modes consume the setup packet exactly, framing bit
- * included) and floor-1 Y decoding produces stable, plausible curves
- * across packets. Residue packet decoding is NOT yet interop-verified:
- * against libvorbis-encoded files it currently overruns the packet, so
- * [decodeFile] on real-world Vorbis raises [ImportException] instead
- * of returning PCM. That is the remaining gap; do not claim Vorbis
- * playback/cooking works until the residue bit-consumption mismatch
- * is found and a reference-vector test passes.
+ * Verification status (wave 8): interop-verified against libvorbis
+ * (ffmpeg `libvorbis` encoder) reference files — mono and stereo
+ * sine/noise streams decode through [decodeFile] to PCM matching the
+ * reference decoder's frame count, RMS and peak within lossy-codec
+ * tolerance; see Wave8InteropTest, which embeds the reference files.
+ * The wave-7 residue overrun was the codebook table construction:
+ * Vorbis assigns canonical codewords in entry order (spec 3.2.1),
+ * not sorted by codeword length.
  *
  * The IMDCT is a direct O(n^2) evaluation with a precomputed cosine
  * table per block size. At the block sizes Vorbis uses (256..8192) and
@@ -233,29 +231,82 @@ public class VorbisDecoder private constructor(
             }
             offset += dimensions
         }
-        // Render the curve: points sorted by x, line segments between them.
+        // Curve computation (spec 7.2.3): coded Y values after the
+        // first two are not absolute — each is a delta from the value
+        // predicted by linear interpolation between its already-decoded
+        // low/high x neighbours, interleaved so small deltas of either
+        // sign get small codewords. A coded zero means "on the line":
+        // the point takes the predicted value and is not rendered
+        // (step2 flag false), which is how the encoder spends no bits
+        // on points the line already describes.
+        val step2 = BooleanArray(y.size) { it < 2 }
+        for (i in 2 until y.size) {
+            var low = 0
+            var high = 1
+            for (j in 0 until i) {
+                if (floor.x[j] < floor.x[i] && floor.x[j] > floor.x[low]) low = j
+                if (floor.x[j] > floor.x[i] && floor.x[j] < floor.x[high]) high = j
+            }
+            val predicted = renderPoint(floor.x[low], y[low], floor.x[high], y[high], floor.x[i])
+            val highRoom = range - predicted
+            val lowRoom = predicted
+            val room = min(highRoom, lowRoom) * 2
+            val value = y[i]
+            if (value != 0) {
+                step2[i] = true
+                y[i] =
+                    when {
+                        value >= room ->
+                            if (highRoom > lowRoom) {
+                                value - lowRoom * 2 + predicted
+                            } else {
+                                predicted - value + highRoom * 2 - 1
+                            }
+                        value and 1 == 1 -> predicted - (value + 1) / 2
+                        else -> predicted + value / 2
+                    }
+            } else {
+                y[i] = predicted
+            }
+        }
+        // Render in increasing x, skipping non-step2 points; Y scaled
+        // by the multiplier gives inverse-dB indices directly.
         val points = floor.x.indices.sortedBy { floor.x[it] }
         val curveDb = IntArray(half)
         var previousX = 0
-        var previousY = y[points[0]]
-        for (pointIndex in points.indices) {
-            val x = floor.x[points[pointIndex]]
-            val pointY = y[points[pointIndex]]
-            if (pointIndex == 0) {
-                for (i in 0 until min(x, half)) curveDb[i] = pointY
-            } else if (x > previousX) {
+        var previousY = y[points[0]] * floor.multiplier
+        curveDb[0] = previousY
+        for (pointIndex in 1 until points.size) {
+            val point = points[pointIndex]
+            val x = floor.x[point]
+            val pointY = y[point] * floor.multiplier
+            if (step2[point] && x > previousX) {
                 renderLine(previousX, previousY, x, pointY, curveDb)
+                previousX = x
+                previousY = pointY
             }
-            previousX = x
-            previousY = pointY
         }
         for (i in min(previousX, half) until half) curveDb[i] = previousY
         val curve = FloatArray(half)
         for (i in 0 until half) {
-            val dbIndex = min(255, curveDb[i] * floor.multiplier)
-            curve[i] = INVERSE_DB[dbIndex]
+            curve[i] = INVERSE_DB[min(255, curveDb[i])]
         }
         return curve
+    }
+
+    /** Linear interpolation of Y at [x] between two floor points. */
+    private fun renderPoint(
+        x0: Int,
+        y0: Int,
+        x1: Int,
+        y1: Int,
+        x: Int,
+    ): Int {
+        val dy = y1 - y0
+        val adx = x1 - x0
+        if (adx == 0) return y0
+        val offset = abs(dy) * (x - x0) / adx
+        return if (dy < 0) y0 - offset else y0 + offset
     }
 
     private fun renderLine(
@@ -269,7 +320,7 @@ public class VorbisDecoder private constructor(
         val adx = x1 - x0
         var ady = abs(dy)
         val base = dy / adx
-        val sy = if (base < 0) base - 1 else base + 1
+        val sy = base + if (dy < 0) -1 else 1
         ady -= abs(base) * adx
         var err = 0
         var y = y0
@@ -603,7 +654,11 @@ public class VorbisDecoder private constructor(
         val half = blockSize / 2
         val table = cosineTable(blockSize)
         val out = FloatArray(blockSize)
-        val scale = 2.0 / blockSize
+        // Vorbis IMDCT is unnormalized: the spectrum the floor/residue
+        // product produces already carries the 1/n scaling, so the
+        // inverse transform is a plain cosine sum (spec 1.3.2). A
+        // textbook 2/n factor makes output blockSize/2 too quiet.
+        val scale = 1.0
         for (i in 0 until blockSize) {
             var sum = 0.0
             val row = table[i]
@@ -985,17 +1040,42 @@ public class VorbisDecoder private constructor(
         /** Canonical Huffman decode table: length -> (code -> entry). */
         val decodeTable: Map<Int, Map<Int, Int>> = buildDecodeTable(lengths)
 
+        /**
+         * Vorbis canonical Huffman assignment (spec 3.2.1): codewords
+         * are handed out in entry order, not sorted by length. A marker
+         * per length tracks the next free codeword; assigning a code
+         * advances every shorter marker that the code's prefix blocks.
+         * Sorting by length first (textbook canonical Huffman) assigns
+         * different codewords and desynchronizes residue decoding on
+         * real libvorbis files — that was the wave-7 residue bug.
+         */
         private fun buildDecodeTable(lengths: IntArray): Map<Int, Map<Int, Int>> {
             val table = mutableMapOf<Int, MutableMap<Int, Int>>()
-            var code = 0
-            for (length in 1..maxLength) {
-                for (entry in lengths.indices) {
-                    if (lengths[entry] == length) {
-                        table.getOrPut(length) { mutableMapOf() }[code] = entry
-                        code++
+            val markers = IntArray(33)
+            for (entry in lengths.indices) {
+                val length = lengths[entry]
+                if (length == 0) continue
+                val code = markers[length]
+                if (code >= (1 shl length)) {
+                    throw ImportException("Vorbis codebook is oversubscribed")
+                }
+                table.getOrPut(length) { mutableMapOf() }[code] = entry
+                for (j in length downTo 1) {
+                    if (markers[j] and 1 == 1) {
+                        markers[j] = if (j == 1) markers[1] + 1 else markers[j - 1] shl 1
+                        break
+                    }
+                    markers[j]++
+                }
+                var assigned = code
+                for (j in length + 1..32) {
+                    if ((markers[j] ushr 1) == assigned) {
+                        assigned = markers[j]
+                        markers[j] = markers[j - 1] shl 1
+                    } else {
+                        break
                     }
                 }
-                code = code shl 1
             }
             return table
         }
