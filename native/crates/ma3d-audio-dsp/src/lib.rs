@@ -17,10 +17,14 @@
 //! state, no locks, safe to run on the audio thread while Kotlin
 //! owns device I/O and graph topology.
 
+pub mod dynamics;
 pub mod reverb;
 pub mod svf;
 pub mod wav;
 
+pub use dynamics::{
+    EnvelopeFollower, LookaheadLimiter, LoudnessMeter, NoiseGate, StereoCompressor, TruePeakMeter,
+};
 pub use reverb::SchroederReverb;
 pub use svf::{DcBlocker, StateVariableFilter, SvfMode, SvfOutputs, Waveshaper};
 pub use wav::{decode_wav, encode_wav, WavData, WavFormat};
