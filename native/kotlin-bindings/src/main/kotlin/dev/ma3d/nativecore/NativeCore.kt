@@ -83,6 +83,29 @@ public class NativeCore private constructor(
         }
     }
 
+    /**
+     * LZ4-framed compression (4-byte length + LZ4 block), for save
+     * blobs and snapshots where decompression speed matters.
+     */
+    public fun lz4Compress(data: ByteArray): NativeResult<ByteArray> {
+        val out = nativeLz4Compress(data)
+        return if (out != null) {
+            NativeResult.Ok(out)
+        } else {
+            NativeResult.Failed(nativeLastError())
+        }
+    }
+
+    /** Inverse of [lz4Compress]; typed failure on corrupt input. */
+    public fun lz4Decompress(data: ByteArray): NativeResult<ByteArray> {
+        val out = nativeLz4Decompress(data)
+        return if (out != null) {
+            NativeResult.Ok(out)
+        } else {
+            NativeResult.Failed(nativeLastError())
+        }
+    }
+
     // ---- handle factories ------------------------------------------
 
     /** Creates a native RBJ biquad (see [NativeBiquad]). */
@@ -189,7 +212,7 @@ public class NativeCore private constructor(
         private external fun nativeAbiVersion(): Int
 
         @JvmStatic
-        private external fun nativeLastError(): String
+        internal external fun nativeLastError(): String
 
         @JvmStatic
         private external fun nativeCrc32(data: ByteArray): Int
@@ -268,6 +291,48 @@ public class NativeCore private constructor(
 
         @JvmStatic
         internal external fun nativePhysicsStep(handle: Long): Int
+
+        @JvmStatic
+        private external fun nativeLz4Compress(data: ByteArray): ByteArray?
+
+        @JvmStatic
+        private external fun nativeLz4Decompress(data: ByteArray): ByteArray?
+
+        @JvmStatic
+        internal external fun nativePhysicsAddSpheresBatch(
+            handle: Long,
+            data: FloatArray,
+        ): IntArray?
+
+        @JvmStatic
+        internal external fun nativePhysicsStepN(
+            handle: Long,
+            count: Int,
+        ): Int
+
+        @JvmStatic
+        internal external fun nativePhysicsBodyStates(
+            handle: Long,
+            out: FloatArray,
+        ): Int
+
+        @JvmStatic
+        internal external fun nativePhysicsSetSleeping(
+            handle: Long,
+            enabled: Int,
+            linearSpeedThreshold: Float,
+            timeToSleep: Float,
+            wakeImpactSpeed: Float,
+        ): Int
+
+        @JvmStatic
+        internal external fun nativePhysicsWakeBody(
+            handle: Long,
+            bodyId: Int,
+        ): Int
+
+        @JvmStatic
+        internal external fun nativePhysicsLastStepStats(handle: Long): IntArray?
 
         @JvmStatic
         internal external fun nativePhysicsStateHash(handle: Long): Long
@@ -400,6 +465,92 @@ public class NativePhysicsWorld internal constructor(
     /** Advances one fixed step; false after close or on error. */
     public fun step(): Boolean = handle != 0L && NativeCore.nativePhysicsStep(handle) == 0
 
+    /**
+     * Batch spawn: [data] holds [SPAWN_STRIDE] floats per sphere
+     * (`x, y, z, vx, vy, vz, radius, mass, restitution, friction`).
+     * One JNI crossing for the whole batch, all-or-nothing.
+     * Returns the new body ids in spawn order.
+     */
+    public fun addSpheresBatch(data: FloatArray): NativeResult<IntArray> {
+        if (handle == 0L) {
+            return NativeResult.Failed("physics world is closed")
+        }
+        if (data.size % SPAWN_STRIDE != 0) {
+            return NativeResult.Failed(
+                "spawn data must hold $SPAWN_STRIDE floats per sphere, got ${data.size}",
+            )
+        }
+        val ids = NativeCore.nativePhysicsAddSpheresBatch(handle, data)
+        return if (ids != null) {
+            NativeResult.Ok(ids)
+        } else {
+            NativeResult.Failed(NativeCore.nativeLastError())
+        }
+    }
+
+    /** Advances [count] fixed steps in one crossing. */
+    public fun step(count: Int): Boolean = handle != 0L && count >= 0 && NativeCore.nativePhysicsStepN(handle, count) == 0
+
+    /**
+     * Reads every body state into [out] as [BODY_STATE_STRIDE]-float
+     * records (`x, y, z, vx, vy, vz, radius, flags`; flags bit0
+     * grounded, bit1 sleeping, bit2 removed) in id order. Returns
+     * the body count written, or -1 when [out] is too small.
+     * One crossing per frame feeds the renderer.
+     */
+    public fun bodyStates(out: FloatArray): Int = if (handle == 0L) -1 else NativeCore.nativePhysicsBodyStates(handle, out)
+
+    /**
+     * Opt-in sleeping: calm, supported contact islands fall asleep
+     * and skip integration until a hard impact, force or neighbour
+     * removal wakes them. Off by default (hash parity with the
+     * Kotlin world); disabling wakes every body.
+     */
+    public fun setSleeping(
+        enabled: Boolean,
+        linearSpeedThreshold: Float = 0.08f,
+        timeToSleep: Float = 0.5f,
+        wakeImpactSpeed: Float = 1f,
+    ): Boolean =
+        handle != 0L &&
+            NativeCore.nativePhysicsSetSleeping(
+                handle,
+                if (enabled) 1 else 0,
+                linearSpeedThreshold,
+                timeToSleep,
+                wakeImpactSpeed,
+            ) == 0
+
+    /** Wakes a body and its contact island; true when it exists. */
+    public fun wakeBody(bodyId: Int): Boolean = handle != 0L && NativeCore.nativePhysicsWakeBody(handle, bodyId) == 1
+
+    /** Diagnostics from the most recent step, or null after close. */
+    public fun lastStepStats(): NativeStepStats? {
+        if (handle == 0L) {
+            return null
+        }
+        val raw = NativeCore.nativePhysicsLastStepStats(handle) ?: return null
+        if (raw.size < 6) {
+            return null
+        }
+        return NativeStepStats(
+            candidatePairs = raw[0],
+            resolvedPairs = raw[1],
+            awakeBodies = raw[2],
+            sleepingBodies = raw[3],
+            islands = raw[4],
+            usedSpatialHash = raw[5] != 0,
+        )
+    }
+
+    public companion object {
+        /** Floats per spawn record in [addSpheresBatch]. */
+        public const val SPAWN_STRIDE: Int = 10
+
+        /** Floats per body record in [bodyStates]. */
+        public const val BODY_STATE_STRIDE: Int = 8
+    }
+
     /** Deterministic state hash, bit-equal to the Kotlin world. */
     public fun stateHash(): Long = if (handle == 0L) 0L else NativeCore.nativePhysicsStateHash(handle)
 
@@ -457,3 +608,17 @@ public class NativeEcsWorld internal constructor(
         }
     }
 }
+
+/** Per-step physics diagnostics from the native world. */
+public data class NativeStepStats(
+    /** Candidate pairs the broadphase generated this step. */
+    val candidatePairs: Int,
+    /** Penetrating pairs resolved, summed over solver iterations. */
+    val resolvedPairs: Int,
+    val awakeBodies: Int,
+    val sleepingBodies: Int,
+    /** Contact islands found by the sleep update (0 when disabled). */
+    val islands: Int,
+    /** True when the spatial hash generated the pairs. */
+    val usedSpatialHash: Boolean,
+)
