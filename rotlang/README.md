@@ -16,3 +16,9 @@ wherever the declared type says Float (`rotTypeMatches`,
 exception crossing into script code. The language itself (lexer,
 parser, checker, VM, AOT) lives in `rotlang-vm`; the game host API
 and source-level std modules live in `rotlang-stdlib`.
+
+Wave 9 adds `RotBinary`, the canonical binary encoding of `RotValue` data
+(sorted map keys, zigzag varints, exact float bits, CRC-32 frame, typed
+errors, size/depth limits) for save games, replays and snapshots, plus
+`HostCompat`, which classifies host-API signature changes as compatible or
+breaking and suggests the semantic-version bump they require.
