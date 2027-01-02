@@ -77,3 +77,57 @@ fun tick(dt: Float): Float {
     return x
 }
 ```
+
+## Checker semantics (wave 8)
+
+- **Numeric flavour is preserved.** `min`/`max`/`abs`/`clamp` of Ints
+  type and evaluate as `Int` (exact past 2^53, on the VM, in AOT and
+  in the Kotlin transpiler); any `Float` operand widens the result
+  to `Float`. The same rule covers `sum`/`product`/`reverse`, and
+  `floor`/`ceil` return `Int`. These are builtins: host registries
+  must not re-register them as Float host functions, because host
+  functions shadow builtins and silently break the flavour.
+- **Declared members are checked.** An `object` singleton and an
+  `enum` name are typed as their declared type, so `Audio.volme`,
+  `player.mana`, `Kind.DRAGON` and `Audio.stop()` are compile-time
+  errors with did-you-mean hints and the member list — never runtime
+  nulls. Field assignment checks existence, `var`-ness (a `val`
+  field changes through `copy(field = ...)`) and the stored type;
+  `player["hp"]` is checked like `player.hp`, a computed key on a
+  declared type is an error pointing at the field form. Generic
+  declared types substitute (`Box<Int>.value` is `Int`), method
+  dispatch and `copy` keep the receiver type, and calling a method
+  the receiver's type does not have fails at compile time.
+- **Inference is bidirectional.** Lambda parameters infer from the
+  expected function type (`val heal: (Player) -> Int = { it.hp }`),
+  generic returns infer from the slot (`val xs: List<Int> =
+  emptyList()`), generic function references instantiate from the
+  slot (`val smaller: (Int, Int) -> Int = min`), and short-circuit
+  narrowing works inside conditions (`name != null &&
+  name.length > 0`, `shape !is Circle || shape.radius > 0`).
+  `x !is T` and `x !in list` parse as the negated tests.
+- **Declarations are validated.** Duplicate types/fields/methods/
+  enum entries, field/method clashes, unknown or non-sealed
+  supertypes and mistyped property initializers
+  (`object Audio { var volume: Float = "loud" }`) are errors.
+  Shadowing a builtin/host/intrinsic name, self-assignment,
+  self-comparison and duplicate `when` type branches warn.
+- **Errors are typed data.** Gameplay code returns result maps
+  (`std/result`, `std/option`); expected failures are values a
+  script `when`s over, never exceptions across the host boundary.
+
+## Source-level std modules
+
+`rotlang-stdlib` ships Rotlang modules a game imports by name —
+`std/result`, `std/seq`, `std/async`, `std/option`, `std/math`,
+`std/text`, `std/grid`, `std/easing`, `std/vec`, `std/random`,
+`std/color`, `std/fsm`, `std/timer`, `std/inventory` — typed with generics, pure and
+deterministic, running identically on the VM and through linked
+AOT export. Combinators that take closures live there, not in host
+functions, because a host function cannot invoke a script closure:
+that is the one-path rule in practice. `std/random` is seeded and
+explicit (`{value, rng}` draws) so replays reproduce exactly;
+`std/fsm` machines are immutable values whose missing transitions
+are typed error results; `std/color` parses hex as a typed result.
+The LSP resolves members against declared types for completion,
+hover, signature help, definition and did-you-mean quick fixes.

@@ -211,20 +211,41 @@ public object Builtins {
         listOf(
             BuiltinSignature(Builtin.PRINT, "print", listOf(ANY), UNIT, category = "io", summary = "Append a line to script output"),
             BuiltinSignature(Builtin.LOG, "log", listOf(ANY), UNIT, category = "io", summary = "Append a line to script output"),
-            BuiltinSignature(Builtin.ABS, "abs", listOf(ANY), ANY, category = "math", summary = "Absolute value"),
-            BuiltinSignature(Builtin.MIN, "min", listOf(ANY, ANY), ANY, category = "math", summary = "Smaller of two numbers"),
-            BuiltinSignature(Builtin.MAX, "max", listOf(ANY, ANY), ANY, category = "math", summary = "Larger of two numbers"),
+            BuiltinSignature(
+                Builtin.ABS,
+                "abs",
+                listOf(v("T")),
+                v("T"),
+                category = "math",
+                summary = "Absolute value, keeping Int/Float flavour",
+            ),
+            BuiltinSignature(
+                Builtin.MIN,
+                "min",
+                listOf(v("T"), v("T")),
+                v("T"),
+                category = "math",
+                summary = "Smaller of two numbers; Int+Int is Int, any Float widens to Float",
+            ),
+            BuiltinSignature(
+                Builtin.MAX,
+                "max",
+                listOf(v("T"), v("T")),
+                v("T"),
+                category = "math",
+                summary = "Larger of two numbers; Int+Int is Int, any Float widens to Float",
+            ),
             BuiltinSignature(
                 Builtin.CLAMP,
                 "clamp",
-                listOf(ANY, ANY, ANY),
-                ANY,
+                listOf(v("T"), v("T"), v("T")),
+                v("T"),
                 category = "math",
-                summary = "Clamp value into [low, high]",
+                summary = "Clamp value into [low, high], keeping Int/Float flavour",
             ),
-            BuiltinSignature(Builtin.SQRT, "sqrt", listOf(ANY), FLOAT, category = "math", summary = "Square root"),
-            BuiltinSignature(Builtin.FLOOR, "floor", listOf(ANY), INT, category = "math", summary = "Round toward negative infinity"),
-            BuiltinSignature(Builtin.CEIL, "ceil", listOf(ANY), INT, category = "math", summary = "Round toward positive infinity"),
+            BuiltinSignature(Builtin.SQRT, "sqrt", listOf(FLOAT), FLOAT, category = "math", summary = "Square root"),
+            BuiltinSignature(Builtin.FLOOR, "floor", listOf(FLOAT), INT, category = "math", summary = "Round toward negative infinity"),
+            BuiltinSignature(Builtin.CEIL, "ceil", listOf(FLOAT), INT, category = "math", summary = "Round toward positive infinity"),
             BuiltinSignature(Builtin.LEN, "len", listOf(ANY), INT, category = "core", summary = "Length of a string, list or map"),
             BuiltinSignature(Builtin.STR, "str", listOf(ANY), STRING, category = "core", summary = "Canonical string form"),
             BuiltinSignature(Builtin.INT, "int", listOf(ANY), INT, category = "core", summary = "Convert to Int"),
@@ -280,7 +301,7 @@ public object Builtins {
             BuiltinSignature(Builtin.LOG2, "log2", listOf(FLOAT), FLOAT, category = "math", summary = "Base-2 logarithm"),
             BuiltinSignature(Builtin.LOG10, "log10", listOf(FLOAT), FLOAT, category = "math", summary = "Base-10 logarithm"),
             BuiltinSignature(Builtin.POW_FN, "pow", listOf(FLOAT, FLOAT), FLOAT, category = "math", summary = "Float power"),
-            BuiltinSignature(Builtin.SIGN, "sign", listOf(ANY), INT, category = "math", summary = "-1, 0 or 1"),
+            BuiltinSignature(Builtin.SIGN, "sign", listOf(FLOAT), INT, category = "math", summary = "-1, 0 or 1"),
             BuiltinSignature(Builtin.ROUND, "round", listOf(FLOAT), INT, category = "math", summary = "Round to nearest Int"),
             BuiltinSignature(Builtin.TRUNC, "trunc", listOf(FLOAT), INT, category = "math", summary = "Truncate toward zero"),
             BuiltinSignature(Builtin.FRACT, "fract", listOf(FLOAT), FLOAT, category = "math", summary = "Fractional part"),
@@ -405,7 +426,14 @@ public object Builtins {
                 category = "string",
                 summary = "Character from code point",
             ),
-            BuiltinSignature(Builtin.REVERSE, "reverse", listOf(ANY), ANY, category = "core", summary = "Reverse a list or string"),
+            BuiltinSignature(
+                Builtin.REVERSE,
+                "reverse",
+                listOf(v("T")),
+                v("T"),
+                category = "core",
+                summary = "Reverse a list or string, keeping its type",
+            ),
             BuiltinSignature(
                 Builtin.FIRST,
                 "first",
@@ -463,8 +491,22 @@ public object Builtins {
                 category = "list",
                 summary = "Sorted copy (natural order)",
             ),
-            BuiltinSignature(Builtin.SUM, "sum", listOf(listType(ANY)), ANY, category = "list", summary = "Sum of numbers"),
-            BuiltinSignature(Builtin.PRODUCT, "product", listOf(listType(ANY)), ANY, category = "list", summary = "Product of numbers"),
+            BuiltinSignature(
+                Builtin.SUM,
+                "sum",
+                listOf(listType(v("T"))),
+                v("T"),
+                category = "list",
+                summary = "Sum of numbers, keeping Int/Float flavour",
+            ),
+            BuiltinSignature(
+                Builtin.PRODUCT,
+                "product",
+                listOf(listType(v("T"))),
+                v("T"),
+                category = "list",
+                summary = "Product of numbers, keeping Int/Float flavour",
+            ),
             BuiltinSignature(
                 Builtin.ZIP,
                 "zip",
@@ -761,12 +803,17 @@ public object Builtins {
      * Checker-side result type of a builtin call given argument types, with
      * generic inference. Numeric builtins keep the operand flavour.
      */
+    @Suppress("CyclomaticComplexMethod") // exhaustive builtin flavour dispatch
     internal fun resultType(
         signature: BuiltinSignature,
         argumentTypes: List<TypeExpr>,
+        expectedType: TypeExpr? = null,
     ): TypeExpr {
         when (signature.builtin) {
-            Builtin.ABS -> return argumentTypes.firstOrNull() ?: ANY
+            Builtin.ABS -> {
+                val arg = argumentTypes.firstOrNull() ?: ANY
+                return if (arg == INT || arg == FLOAT) arg else ANY
+            }
             Builtin.MIN, Builtin.MAX -> {
                 val a = argumentTypes.getOrElse(0) { ANY }
                 val b = argumentTypes.getOrElse(1) { ANY }
@@ -780,7 +827,7 @@ public object Builtins {
                 val types = argumentTypes.take(3)
                 return when {
                     types.any { it == FLOAT } -> FLOAT
-                    types.all { it == INT } && types.isNotEmpty() -> INT
+                    types.size == 3 && types.all { it == INT } -> INT
                     else -> ANY
                 }
             }
@@ -789,17 +836,34 @@ public object Builtins {
                 val element = (list as? TypeExpr.Generic)?.arguments?.firstOrNull() ?: ANY
                 return if (element == INT || element == FLOAT) element else ANY
             }
-            Builtin.REVERSE -> return argumentTypes.firstOrNull() ?: ANY
+            Builtin.REVERSE -> {
+                val arg = argumentTypes.firstOrNull() ?: ANY
+                return if (arg == STRING ||
+                    (arg is TypeExpr.Generic && arg.name == "List")
+                ) {
+                    arg
+                } else {
+                    ANY
+                }
+            }
             else -> Unit
         }
         val bindings = mutableMapOf<String, TypeExpr>()
+        // Bidirectional inference: an expected type binds type
+        // variables the arguments leave open (`val xs: List<Int> =
+        // first(...)` style slots, `identity` in a typed position).
+        if (expectedType != null && expectedType != ANY) {
+            unifyType(signature.returnType, expectedType, bindings)
+        }
         signature.parameterTypes.zip(argumentTypes).forEach { (param, arg) ->
             unifyType(param, arg, bindings)
         }
-        return signature.returnType.substitute(bindings)
+        val result = signature.returnType.substitute(bindings)
+        return if (result is TypeExpr.Variable) ANY else result
     }
 
     /** Checker-side argument validation beyond plain assignability. */
+    @Suppress("CyclomaticComplexMethod") // exhaustive builtin argument dispatch
     internal fun argumentError(
         signature: BuiltinSignature,
         argumentTypes: List<TypeExpr>,
@@ -822,10 +886,47 @@ public object Builtins {
                 }
             if (bad != null) return "expects numeric arguments, got ${bad.render()}"
         }
+        if (signature.builtin == Builtin.REVERSE) {
+            val type = argumentTypes.firstOrNull() ?: ANY
+            val ok =
+                type == ANY ||
+                    type is TypeExpr.Variable ||
+                    type == STRING ||
+                    (type is TypeExpr.Generic && type.name == "List") ||
+                    type == t("List")
+            if (!ok) return "expects a String or List, got ${type.render()}"
+        }
+        if (signature.builtin == Builtin.SUM || signature.builtin == Builtin.PRODUCT) {
+            val list = argumentTypes.firstOrNull()
+            val element = (list as? TypeExpr.Generic)?.arguments?.firstOrNull()
+            if (element != null &&
+                element != ANY &&
+                element != INT &&
+                element != FLOAT &&
+                element !is TypeExpr.Variable
+            ) {
+                return "expects a List of numbers, got ${list.render()}"
+            }
+        }
+        if (signature.builtin == Builtin.CONTAINS ||
+            signature.builtin == Builtin.INDEX_OF ||
+            signature.builtin == Builtin.LAST_INDEX_OF
+        ) {
+            val type = argumentTypes.firstOrNull() ?: ANY
+            val ok =
+                type == ANY ||
+                    type is TypeExpr.Variable ||
+                    type == STRING ||
+                    (type is TypeExpr.Generic && (type.name == "List" || type.name == "Map")) ||
+                    type == t("List") ||
+                    type == t("Map")
+            if (!ok) return "expects a String, List or Map, got ${type.render()}"
+        }
         if (signature.builtin == Builtin.LEN || signature.builtin == Builtin.IS_EMPTY_FN) {
             val type = argumentTypes.firstOrNull() ?: ANY
             val ok =
                 type == ANY ||
+                    type is TypeExpr.Variable ||
                     type == STRING ||
                     (type is TypeExpr.Generic && (type.name == "List" || type.name == "Map")) ||
                     type == t("List") ||
@@ -885,13 +986,6 @@ private fun asMap(
     (value as? RotValue.MapValue)?.entries
         ?: throw BuiltinFailure("Builtin '$builtin' expects a Map, got ${value.typeName}")
 
-private fun isFloaty(values: List<RotValue>): Boolean = values.any { it is RotValue.FloatValue }
-
-private fun numericResult(
-    values: List<RotValue>,
-    result: Double,
-): RotValue = if (isFloaty(values)) RotValue.FloatValue(result) else RotValue.IntValue(result.toLong())
-
 /** Executes a non-higher-order builtin. Throws [BuiltinFailure] on type/domain errors. */
 internal fun executeBuiltin(
     builtin: Builtin,
@@ -916,16 +1010,43 @@ internal fun executeBuiltin(
                 else -> throw BuiltinFailure("Builtin 'abs' expects a number, got ${value.typeName}")
             }
         Builtin.MIN, Builtin.MAX -> {
-            val a = asDouble(args[0], name())
-            val b = asDouble(args[1], name())
-            numericResult(args, if (builtin == Builtin.MIN) min(a, b) else max(a, b))
+            // Int+Int stays exact Int: routing through Double would
+            // lose precision past 2^53 and silently change the value.
+            val aInt = args[0] as? RotValue.IntValue
+            val bInt = args[1] as? RotValue.IntValue
+            if (aInt != null && bInt != null) {
+                RotValue.IntValue(
+                    if (builtin == Builtin.MIN) {
+                        minOf(aInt.value, bInt.value)
+                    } else {
+                        maxOf(aInt.value, bInt.value)
+                    },
+                )
+            } else {
+                val a = asDouble(args[0], name())
+                val b = asDouble(args[1], name())
+                RotValue.FloatValue(if (builtin == Builtin.MIN) min(a, b) else max(a, b))
+            }
         }
         Builtin.CLAMP -> {
-            val value = asDouble(args[0], name())
-            val low = asDouble(args[1], name())
-            val high = asDouble(args[2], name())
-            if (low > high) throw BuiltinFailure("Builtin 'clamp' requires low <= high, got $low > $high")
-            numericResult(args, value.coerceIn(low, high))
+            val ints = args.map { it as? RotValue.IntValue }
+            if (ints.all { it != null }) {
+                val value = ints[0]!!.value
+                val low = ints[1]!!.value
+                val high = ints[2]!!.value
+                if (low > high) {
+                    throw BuiltinFailure("Builtin 'clamp' requires low <= high, got $low > $high")
+                }
+                RotValue.IntValue(value.coerceIn(low, high))
+            } else {
+                val value = asDouble(args[0], name())
+                val low = asDouble(args[1], name())
+                val high = asDouble(args[2], name())
+                if (low > high) {
+                    throw BuiltinFailure("Builtin 'clamp' requires low <= high, got $low > $high")
+                }
+                RotValue.FloatValue(value.coerceIn(low, high))
+            }
         }
         Builtin.SQRT -> {
             val value = asDouble(args[0], name())
@@ -1201,12 +1322,35 @@ internal fun executeBuiltin(
             )
         Builtin.SUM, Builtin.PRODUCT -> {
             val values = asList(args[0], name())
-            var total = if (builtin == Builtin.SUM) 0.0 else 1.0
-            for (value in values) {
-                val number = asDouble(value, name())
-                total = if (builtin == Builtin.SUM) total + number else total * number
+            if (values.all { it is RotValue.IntValue }) {
+                // Exact Int accumulation with checked overflow: a sum
+                // that leaves the Int range is a typed error, never a
+                // silently rounded Float or a wrapped value.
+                var total = if (builtin == Builtin.SUM) 0L else 1L
+                for (value in values) {
+                    val number = (value as RotValue.IntValue).value
+                    total =
+                        try {
+                            if (builtin == Builtin.SUM) {
+                                Math.addExact(total, number)
+                            } else {
+                                Math.multiplyExact(total, number)
+                            }
+                        } catch (overflow: ArithmeticException) {
+                            throw BuiltinFailure(
+                                "Builtin '${name()}' overflowed the Int range",
+                            )
+                        }
+                }
+                RotValue.IntValue(total)
+            } else {
+                var total = if (builtin == Builtin.SUM) 0.0 else 1.0
+                for (value in values) {
+                    val number = asDouble(value, name())
+                    total = if (builtin == Builtin.SUM) total + number else total * number
+                }
+                RotValue.FloatValue(total)
             }
-            numericResult(values, total)
         }
         Builtin.ZIP -> {
             val a = asList(args[0], name())
