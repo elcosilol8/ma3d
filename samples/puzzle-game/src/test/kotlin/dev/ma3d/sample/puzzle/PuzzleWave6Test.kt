@@ -8,24 +8,24 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 /**
- * Wave-6 2D flagship: eight-world campaign (32 levels, wave 7), daily challenge
+ * Wave-6 2D flagship: campaign (32 levels in wave 7, 40 in wave 8), daily challenge
  * + medals + streaks, seeded procedural levels with solvability proof,
  * the Rotlang endless mode, and the new Rotlang menu surfaces
  * (world map / achievements / daily / help, EN/ES).
  */
 public class PuzzleWave6Test {
     @Test
-    public fun campaignHasEightWorldsAndThirtyTwoLevels() {
-        assertEquals(32, PuzzleCampaign.levelCount())
-        assertEquals(8, PuzzleCampaign.worldCount())
-        for (world in 1..8) {
+    public fun campaignHasTenWorldsAndFortyLevels() {
+        assertEquals(40, PuzzleCampaign.levelCount())
+        assertEquals(10, PuzzleCampaign.worldCount())
+        for (world in 1..10) {
             assertEquals(4, PuzzleCampaign.levelsInWorld(world).size, "world $world")
             assertTrue(PuzzleCampaign.starsAvailableInWorld(world) > 0)
             assertEquals((world - 1) * 4, PuzzleCampaign.firstLevelOfWorld(world))
         }
         assertEquals(PuzzleTheme.FROST, PuzzleCampaign.themeOfWorld(4))
         assertEquals(PuzzleTheme.SKY, PuzzleCampaign.themeOfWorld(5))
-        assertEquals("Dawn Eternal", PuzzleCampaign.LEVELS.last().name)
+        assertEquals("Oathbound Dawn", PuzzleCampaign.LEVELS.last().name)
     }
 
     @Test
@@ -33,7 +33,7 @@ public class PuzzleWave6Test {
         val first = runCampaign(seed = 42L)
         val second = runCampaign(seed = 42L)
         assertTrue(first.allCompleted, first.levels.toString())
-        assertEquals(32, first.levels.size)
+        assertEquals(40, first.levels.size)
         assertEquals(first.stateHash, second.stateHash)
         assertEquals(first.totalTicks, second.totalTicks)
     }
@@ -41,7 +41,7 @@ public class PuzzleWave6Test {
     @Test
     public fun everyCampaignLevelValidates() {
         val reports = PuzzleLevelValidator.validateCampaign()
-        assertEquals(32, reports.size)
+        assertEquals(40, reports.size)
         for (report in reports) {
             assertTrue(report.isValid, report.summary())
         }
@@ -200,7 +200,7 @@ public class PuzzleWave6Test {
         assertTrue(game.setGlobal("bestScore", RotValue.IntValue(4321L)))
         assertTrue(game.setGlobal("achievementsUnlocked", RotValue.IntValue(3L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":4"), save)
+        assertTrue(save.contains("\"version\":5"), save)
         val restored = PuzzleEndlessHost(seed = 1L)
         assertTrue(restored.loadGame(save))
         assertEquals(4321L, restored.bestScore())
@@ -227,10 +227,10 @@ public class PuzzleWave6Test {
         val daily = PuzzleDaily.forDate("2027-01-01")
         val streak = DailyStreak(currentStreak = 3, bestStreak = 7)
         ui.feedState(PuzzleRotHost.Screen.TITLE, progress = meta.progress)
-        ui.feedMeta(meta = meta, daily = daily, streak = streak)
+        ui.feedMeta(meta = meta, daily = daily, streak = streak, language = 0)
         ui.tick()
         assertTrue(
-            ui.drawnTexts().any { it.contains("thirty-two levels, eight worlds") },
+            ui.drawnTexts().any { it.contains("forty levels, ten worlds") },
             ui.drawnTexts().toString(),
         )
         // Title -> world map event, then draw it.
@@ -279,7 +279,7 @@ public class PuzzleWave6Test {
         ui.tick()
         assertEquals(1L, ui.language())
         assertTrue(
-            ui.drawnTexts().any { it.contains("treinta y dos niveles") },
+            ui.drawnTexts().any { it.contains("cuarenta niveles") },
             ui.drawnTexts().toString(),
         )
     }

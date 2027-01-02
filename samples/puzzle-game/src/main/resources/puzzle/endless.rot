@@ -391,6 +391,7 @@ fun buildRoom() {
         playMusic("endless-theme", 0.5)
     }
     buildWave7RoomFeatures()
+    buildWave8RoomFeatures()
     announceCursedRoom()
     emitEvent("room", room)
 }
@@ -595,6 +596,7 @@ fun hurtPlayer(amount: Float) {
         emitEvent("shield-block", shieldCharges)
         return
     }
+    hurtThisWorld += 1
     health -= amount * damageTakenMultiplier()
     setHealth(playerId, max(0.0, health))
     invulnTimer = invulnerableSeconds
@@ -1119,6 +1121,7 @@ fun nextRoom() {
     }
     score += max(0, 600 - int(roomTimer) * 4)
     earnCoins(10 + room, playerId.pos())
+    onRoomClearedWave8()
     onRoomClearedGhost()
     room += 1
     if (room > bestRoom) { bestRoom = room }
@@ -1170,7 +1173,7 @@ fun checkAchievements() {
 // --- Save / load (v2; v1 saves migrate with defaults) ------------------------
 
 fun saveGame(): String {
-    saveSetVersion(4)
+    saveSetVersion(5)
     saveSet("bestScore", bestScore)
     saveSet("bestRoom", bestRoom)
     saveSet("starsBanked", starsBanked)
@@ -1218,6 +1221,16 @@ fun saveGame(): String {
     saveSet("achCursed", achCursed)
     saveSet("dailyBestRoom", dailyBestRoom)
     saveSet("dailyRuns", dailyRuns)
+    // Wave-8 worlds meta (v5).
+    saveSet("worldsCleared", worldsCleared)
+    saveSet("worldsMastered", worldsMastered)
+    saveSet("bestWorld", bestWorld)
+    saveSet("shardsCollected", shardsCollected)
+    saveSet("shrinesTouched", shrinesTouched)
+    saveSet("achWorldFive", achWorldFive)
+    saveSet("achWorldTen", achWorldTen)
+    saveSet("achShardHunter", achShardHunter)
+    saveSet("achWellRider", achWellRider)
     persistSet("bestScore", bestScore)
     persistSet("bestRoom", bestRoom)
     return saveExport()
@@ -1225,8 +1238,8 @@ fun saveGame(): String {
 
 fun loadGame(text: String): Bool {
     if (!saveImport(text)) { return false }
-    migratedFromVersion = if (saveHas("draftsTaken")) { 4 } else if (saveHas("coins")) { 3 } else if (saveHas("achievementsUnlocked")) { 2 } else { 1 }
-    if (migratedFromVersion < 4) {
+    migratedFromVersion = if (saveHas("worldsCleared")) { 5 } else if (saveHas("draftsTaken")) { 4 } else if (saveHas("coins")) { 3 } else if (saveHas("achievementsUnlocked")) { 2 } else { 1 }
+    if (migratedFromVersion < 5) {
         emitEvent("save-migrated", migratedFromVersion)
     }
     bestScore = int(saveGet("bestScore", 0))
@@ -1274,6 +1287,15 @@ fun loadGame(text: String): Bool {
     achCursed = int(saveGet("achCursed", 0))
     dailyBestRoom = int(saveGet("dailyBestRoom", 0))
     dailyRuns = int(saveGet("dailyRuns", 0))
+    worldsCleared = int(saveGet("worldsCleared", 0))
+    worldsMastered = int(saveGet("worldsMastered", 0))
+    bestWorld = int(saveGet("bestWorld", 1))
+    shardsCollected = int(saveGet("shardsCollected", 0))
+    shrinesTouched = int(saveGet("shrinesTouched", 0))
+    achWorldFive = int(saveGet("achWorldFive", 0))
+    achWorldTen = int(saveGet("achWorldTen", 0))
+    achShardHunter = int(saveGet("achShardHunter", 0))
+    achWellRider = int(saveGet("achWellRider", 0))
     maxHealth = 100.0 + upHealth * 20.0
     setMasterVolume(masterVolumeSetting)
     emitEvent("loaded", bestRoom)
@@ -1774,9 +1796,9 @@ fun mutatorDescription(): String = when (roomMutator) {
 }
 
 fun gravityNow(): Float = when (roomMutator) {
-    1 -> gravity * 0.55
-    6 -> gravity * 1.45
-    else -> gravity
+    1 -> gravity * 0.55 * worldGravityMultiplier()
+    6 -> gravity * 1.45 * worldGravityMultiplier()
+    else -> gravity * worldGravityMultiplier()
 }
 
 fun jumpVelocityNow(): Float = when (roomMutator) {
@@ -1788,15 +1810,16 @@ fun jumpVelocityNow(): Float = when (roomMutator) {
 fun foeSpeedMultiplier(): Float {
     var mult = if (roomMutator == 3) { 1.35 } else { 1.0 }
     if (isCursedRoom()) { mult = mult * 1.25 }
+    mult = mult * worldFoeSpeedMultiplier()
     return mult
 }
 
 fun damageTakenMultiplier(): Float = if (roomMutator == 2) { 2.0 } else { 1.0 }
 
 fun scoreMultiplier(): Int = when (roomMutator) {
-    2 -> (2 + relicGreed) * dailyScoreMultiplier()
-    6 -> (2 + relicGreed) * dailyScoreMultiplier()
-    else -> (1 + relicGreed) * dailyScoreMultiplier()
+    2 -> (2 + relicGreed + worldScoreBonus()) * dailyScoreMultiplier()
+    6 -> (2 + relicGreed + worldScoreBonus()) * dailyScoreMultiplier()
+    else -> (1 + relicGreed + worldScoreBonus()) * dailyScoreMultiplier()
 }
 
 fun magnetRadiusNow(): Float =
@@ -2046,6 +2069,7 @@ fun updateWave7(dt: Float) {
             hurtPlayer(13.0)
         }
     }
+    updateWave8(dt)
 }
 
 // --- New foes: dasher, splitter, sniper ------------------------------------------
@@ -2120,6 +2144,7 @@ fun drawWave7Layer() {
         drawCircle(entityX(playerId), entityY(playerId), 30.0,
             "#336ee7ff", 11)
     }
+    drawWave8Layer()
 }
 
 fun drawWave7Hud() {
@@ -2137,6 +2162,454 @@ fun drawWave7Hud() {
     val dashFraction = 1.0 - dashCd / 1.15
     drawBar(32.0, 132.0, 120.0, 7.0, dashFraction, Palette.player,
         "#2a2340", 21)
+    drawWave8Hud()
+}
+
+// ---------------------------------------------------------------------------
+// Wave 8 — ten worlds of endless. Rooms group into worlds of five (the
+// fifth is the Warden finale, as always); each world bends one rule
+// and builds one signature feature into the room: gravity wells in
+// the Cavern, ember vents in the Deep, ice in Frostveil, updrafts in
+// Skyfall, lantern dark in the Depths, conveyors on the Shardhold
+// Road, star shards at Dawn, echoes in the Echo Deep and an oath
+// shrine in the Oathbound Dawn. Past world 10 the descent loops with
+// a depth tier, so endless stays endless. Save v5 carries the meta.
+// ---------------------------------------------------------------------------
+
+var worldsCleared = 0
+var worldsMastered = 0
+var hurtThisWorld = 0
+var achMastery = 0
+var bestWorld = 1
+var depthTier = 0
+var shardsCollected = 0
+var wellsRidden = 0
+var ventsSurvived = 0
+var updraftsRidden = 0
+var shrinesTouched = 0
+var echoesSpawned = 0
+var iceSlides = 0
+var conveyorRides = 0
+var echoTimer = 14.0
+var shrineUsedThisRoom = 0
+var achWorldFive = 0
+var achWorldTen = 0
+var achShardHunter = 0
+var achWellRider = 0
+
+fun worldForRoom(roomNumber: Int): Int = (roomNumber - 1) / 5 % 10 + 1
+
+fun depthTierForRoom(roomNumber: Int): Int = (roomNumber - 1) / 50
+
+fun currentWorld(): Int = worldForRoom(room)
+
+fun roomInWorld(): Int = (room - 1) % 5 + 1
+
+fun worldName(world: Int): String = when (world) {
+    1 -> tr("Meadow Drop", "Caida del prado")
+    2 -> tr("Cavern Shelf", "Repisa de caverna")
+    3 -> tr("Ember Deep", "Profundidad de brasas")
+    4 -> tr("Frostveil", "Velo de escarcha")
+    5 -> tr("Skyfall", "Caida del cielo")
+    6 -> tr("Emberfall Depths", "Profundidades de Emberfall")
+    7 -> tr("Shardhold Road", "Camino de Shardhold")
+    8 -> tr("Dawn Eternal", "Alba eterna")
+    9 -> tr("Echo Deep", "Profundidad del eco")
+    else -> tr("Oathbound Dawn", "Alba jurada")
+}
+
+fun worldRule(world: Int): String = when (world) {
+    1 -> tr("Learn the drop. No tricks yet.",
+        "Aprende la caida. Sin trucos todavia.")
+    2 -> tr("Gravity wells pull you sideways.",
+        "Pozos de gravedad te tiran de lado.")
+    3 -> tr("Ember vents erupt on a cycle.",
+        "Respiraderos de brasas erupcionan en ciclo.")
+    4 -> tr("Ice patches keep your momentum.",
+        "El hielo conserva tu impulso.")
+    5 -> tr("Updrafts lift you to high stars.",
+        "Corrientes ascendentes te suben a las estrellas.")
+    6 -> tr("Lantern dark: foes are bolder, score is richer.",
+        "Oscuridad de farol: enemigos audaces, puntaje rico.")
+    7 -> tr("Conveyor belts push along the road.",
+        "Cintas transportadoras empujan por el camino.")
+    8 -> tr("Star shards pay bonus score and coins.",
+        "Fragmentos estelares pagan puntaje y monedas.")
+    9 -> tr("The deep echoes: extra foes answer.",
+        "La profundidad hace eco: enemigos extra responden.")
+    else -> tr("An oath shrine grants shield and score.",
+        "Un santuario de juramento da escudo y puntaje.")
+}
+
+fun worldAccent(world: Int): String = when (world) {
+    1 -> "#5da85f"
+    2 -> "#9d7bff"
+    3 -> "#ff7a33"
+    4 -> "#bfe6ff"
+    5 -> "#ffb37a"
+    6 -> "#ffb347"
+    7 -> "#ffd24d"
+    8 -> "#fff3c4"
+    9 -> "#ff7a33"
+    else -> "#ffd24d"
+}
+
+// World rule multipliers, folded into the existing mutator functions
+// so a room's physics is mutator x world, never a second path.
+fun worldGravityMultiplier(): Float = when (currentWorld()) {
+    5 -> 0.82
+    9 -> 1.12
+    else -> 1.0
+}
+
+fun worldFoeSpeedMultiplier(): Float = when (currentWorld()) {
+    6 -> 1.15
+    9 -> 1.10
+    else -> 1.0
+}
+
+fun worldScoreBonus(): Int = when (currentWorld()) {
+    6 -> 1
+    8 -> 1
+    10 -> 1
+    else -> 0
+}
+
+fun worldLine(): String =
+    tr("World ", "Mundo ") + toString(currentWorld()) + "/10 " +
+        worldName(currentWorld()) + " · " +
+        toString(roomInWorld()) + "/5" +
+        if (depthTier > 0) {
+            tr(" · depth +", " · profundidad +") + toString(depthTier)
+        } else {
+            ""
+        }
+
+fun onEnterWorld() {
+    hurtThisWorld = 0
+    depthTier = depthTierForRoom(room)
+    if (currentWorld() > bestWorld) { bestWorld = currentWorld() }
+    banner(worldLine())
+    toast(worldRule(currentWorld()))
+    playSound("world-enter", 0.85, 0.9 + currentWorld() * 0.03)
+    emitEvent("world", currentWorld())
+    if (currentWorld() >= 5) {
+        achWorldFive = unlockAchievement(achWorldFive,
+            tr("Skyfaller", "Caido del cielo"))
+    }
+    if (currentWorld() >= 10) {
+        achWorldTen = unlockAchievement(achWorldTen,
+            tr("Oathbound", "Atado por juramento"))
+    }
+}
+
+// Called from nextRoom before the room counter moves: clearing a
+// Warden finale clears the world and pays the world bonus.
+fun onRoomClearedWave8() {
+    if (!isBossRoom()) { return }
+    worldsCleared += 1
+    val bonus = 400 + currentWorld() * 120 + depthTier * 300
+    score += bonus
+    earnCoins(20 + currentWorld() * 4, playerId.pos())
+    banner(tr("World cleared: ", "Mundo completo: ") +
+        worldName(currentWorld()) + " +" + toString(bonus))
+    playArpeggio(1.3)
+    emitEvent("world-cleared", worldsCleared)
+    if (hurtThisWorld == 0) {
+        // Flawless world: no unshielded hit across all five rooms.
+        worldsMastered += 1
+        val masteryBonus = 600 + currentWorld() * 150
+        score += masteryBonus
+        earnCoins(30, playerId.pos())
+        toast(tr("FLAWLESS WORLD +", "MUNDO IMPECABLE +") +
+            toString(masteryBonus))
+        achMastery = unlockAchievement(achMastery,
+            tr("Flawless Descent", "Descenso impecable"))
+        emitEvent("world-mastered", worldsMastered)
+    }
+}
+
+// --- Signature room features ---------------------------------------------------
+// One feature kind per world, placed on platforms with the room RNG
+// stream so a seed still describes the whole descent.
+
+fun spawnFeature(kind: String, platform: Int, lift: Float) {
+    val id = spawnEntity(kind, platformX(platform),
+        platformY(platform) - lift, 44.0, 44.0)
+    setSprite(id, "world-" + kind)
+    setEntityData(id, "phase", rngRange(0.0, 6.28, "room"))
+    setEntityData(id, "dir", if (platform % 2 == 0) { 1.0 } else { -1.0 })
+}
+
+fun buildWave8RoomFeatures() {
+    shrineUsedThisRoom = 0
+    echoTimer = 14.0
+    when (currentWorld()) {
+        2 -> {
+            spawnFeature("well", 1, 90.0)
+            spawnFeature("well", 4, 90.0)
+        }
+        3 -> {
+            spawnFeature("vent", 0, 26.0)
+            spawnFeature("vent", 3, 26.0)
+            spawnFeature("vent", 5, 26.0)
+        }
+        4 -> {
+            spawnFeature("ice", 1, 14.0)
+            spawnFeature("ice", 4, 14.0)
+        }
+        5 -> {
+            spawnFeature("updraft", 2, 60.0)
+            spawnFeature("updraft", 5, 60.0)
+        }
+        7 -> {
+            spawnFeature("conveyor", 0, 14.0)
+            spawnFeature("conveyor", 3, 14.0)
+        }
+        8 -> {
+            spawnFeature("shard", 1, 70.0)
+            spawnFeature("shard", 3, 70.0)
+            spawnFeature("shard", 5, 70.0)
+        }
+        10 -> {
+            spawnFeature("shrine", 2, 40.0)
+        }
+        else -> {
+            // Meadow, Depths and Echo Deep change rules, not geometry:
+            // lantern dark and echo spawns live in the update below.
+        }
+    }
+    if (roomInWorld() == 1) { onEnterWorld() }
+}
+
+fun updateWave8(dt: Float) {
+    if (!entityAlive(playerId)) { return }
+    val px = entityX(playerId)
+    val py = entityY(playerId)
+    // Gravity wells: a sideways pull that rewards riding the rim.
+    for (id in queryEntities("well")) {
+        val dx = entityX(id) - px
+        val dy = entityY(id) - py
+        val dist = sqrt(dx * dx + dy * dy)
+        if (dist < 190.0 && dist > 24.0) {
+            velX += dx / dist * 620.0 * dt
+            velY += dy / dist * 380.0 * dt
+            if (dist < 70.0) { wellsRidden += 1 }
+        }
+    }
+    // Ember vents: telegraphed cycle, damage only while erupting.
+    for (id in queryEntities("vent")) {
+        val phase = (id.dataFloat("phase", 0.0) + dt) % 3.2
+        setEntityData(id, "phase", phase)
+        val erupting = phase > 2.4
+        setEntityData(id, "erupting", if (erupting) { 1 } else { 0 })
+        if (erupting && entityDistance(id, playerId) < 52.0 &&
+            py < entityY(id) + 10.0) {
+            ventsSurvived += 1
+            hurtPlayer(11.0)
+        }
+    }
+    // Ice: momentum is kept and amplified while standing on a patch.
+    for (id in queryEntities("ice")) {
+        if (entityDistance(id, playerId) < 64.0 && grounded == 1) {
+            velX = velX * (1.0 + dt * 1.6)
+            iceSlides += 1
+        }
+    }
+    // Updrafts: a column that lifts, capped so it never launches.
+    for (id in queryEntities("updraft")) {
+        val dx = px - entityX(id)
+        if (dx * dx < 56.0 * 56.0 && py > entityY(id) - 260.0 &&
+            py < entityY(id) + 60.0) {
+            velY = max(velY - 2600.0 * dt, -430.0)
+            updraftsRidden += 1
+            if (rngChance(0.25, "fx")) {
+                burst(playerId.pos(), 1, "frost-particle", 90.0)
+            }
+        }
+    }
+    // Conveyors: the road itself moves you.
+    for (id in queryEntities("conveyor")) {
+        if (entityDistance(id, playerId) < 78.0 && grounded == 1) {
+            velX += id.dataFloat("dir", 1.0) * 520.0 * dt
+            conveyorRides += 1
+        }
+    }
+    // Star shards: optional detours that pay like the campaign's.
+    for (id in queryEntities("shard")) {
+        if (entityAlive(id) && entityDistance(id, playerId) < 44.0) {
+            despawnEntity(id)
+            shardsCollected += 1
+            val gained = 180 * scoreMultiplier()
+            score += gained
+            earnCoins(6, playerId.pos())
+            floatText(playerId.pos(), "+" + toString(gained), Palette.accent)
+            burst(playerId.pos(), 16, "star-particle", 180.0)
+            playSound("shard", 0.85, 1.2)
+            emitEvent("shard", shardsCollected)
+            if (shardsCollected >= 12) {
+                achShardHunter = unlockAchievement(achShardHunter,
+                    tr("Shard Hunter", "Cazador de fragmentos"))
+            }
+        }
+    }
+    // Oath shrine: once per room, shield and score for stopping.
+    for (id in queryEntities("shrine")) {
+        if (shrineUsedThisRoom == 0 &&
+            entityDistance(id, playerId) < 58.0) {
+            shrineUsedThisRoom = 1
+            shrinesTouched += 1
+            shieldCharges += 1
+            score += 250 * scoreMultiplier()
+            banner(tr("The oath shrine answers: +shield",
+                "El santuario responde: +escudo"))
+            playArpeggio(1.22)
+            burst(id.pos(), 26, "ember-particle", 210.0)
+            emitEvent("shrine", shrinesTouched)
+        }
+    }
+    // Echo Deep: the room answers kills with company.
+    if (currentWorld() == 9 && doorOpen == 0) {
+        echoTimer -= dt
+        if (echoTimer <= 0.0 && entityCount("enemy") < 9) {
+            echoTimer = 16.0
+            echoesSpawned += 1
+            val foe = spawnFoe(Foe.WALKER, spawnPoint())
+            setEntityData(foe, "echo", 1)
+            banner(tr("The deep echoes...", "La profundidad hace eco..."))
+            playSound("echo-spawn", 0.7, 0.8)
+            emitEvent("echo", echoesSpawned)
+        }
+    }
+    if (wellsRidden >= 240) {
+        achWellRider = unlockAchievement(achWellRider,
+            tr("Well Rider", "Jinete de pozos"))
+    }
+}
+
+fun drawWave8Layer() {
+    for (id in queryEntities("well")) {
+        val pulse = 0.8 + 0.2 * sin(timeSeconds() * 3.0 +
+            id.dataFloat("phase", 0.0))
+        drawCircle(entityX(id), entityY(id), 46.0 * pulse, "#339d7bff", 7)
+        drawCircle(entityX(id), entityY(id), 18.0, "#669d7bff", 8)
+        drawText(entityX(id) - 22.0, entityY(id) - 58.0, "WELL",
+            13.0, Palette.muted, 9)
+    }
+    for (id in queryEntities("vent")) {
+        val erupting = id.dataInt("erupting", 0) == 1
+        val color = if (erupting) { Palette.danger } else { Palette.accent }
+        drawRect(entityX(id) - 26.0, entityY(id) - 10.0, 52.0, 14.0,
+            color, 8)
+        if (erupting) {
+            drawRect(entityX(id) - 12.0, entityY(id) - 96.0, 24.0, 86.0,
+                "#66ff7a33", 7)
+        }
+        drawText(entityX(id) - 22.0, entityY(id) - 112.0, "VENT",
+            13.0, color, 9)
+    }
+    for (id in queryEntities("ice")) {
+        drawRect(entityX(id) - 70.0, entityY(id) - 8.0, 140.0, 12.0,
+            "#88bfe6ff", 8)
+        drawText(entityX(id) - 14.0, entityY(id) - 24.0, "ICE",
+            13.0, Palette.text, 9)
+    }
+    for (id in queryEntities("updraft")) {
+        drawRect(entityX(id) - 30.0, entityY(id) - 240.0, 60.0, 240.0,
+            "#226ee7ff", 6)
+        drawText(entityX(id) - 30.0, entityY(id) - 256.0, "UPDRAFT",
+            13.0, Palette.muted, 9)
+    }
+    for (id in queryEntities("conveyor")) {
+        drawRect(entityX(id) - 80.0, entityY(id) - 8.0, 160.0, 12.0,
+            "#664a3a2c", 8)
+        val arrow = if (id.dataFloat("dir", 1.0) > 0.0) { ">>>" } else { "<<<" }
+        drawText(entityX(id) - 18.0, entityY(id) - 24.0, arrow,
+            15.0, Palette.accent, 9)
+    }
+    for (id in queryEntities("shard")) {
+        val bob = sin(timeSeconds() * 3.4 + id.dataFloat("phase", 0.0)) * 6.0
+        drawCircle(entityX(id), entityY(id) + bob, 15.0, Palette.accent, 8)
+        drawText(entityX(id) - 6.0, entityY(id) + bob + 6.0, "S",
+            16.0, Palette.background, 9)
+    }
+    for (id in queryEntities("shrine")) {
+        val used = shrineUsedThisRoom == 1
+        val color = if (used) { Palette.muted } else { Palette.accent }
+        drawCircle(entityX(id), entityY(id), 30.0, color, 8)
+        drawText(entityX(id) - 34.0, entityY(id) - 48.0,
+            tr("OATH SHRINE", "SANTUARIO"), 13.0, color, 9)
+    }
+    // Lantern dark in the Depths: a vignette the player carries.
+    if (currentWorld() == 6) {
+        drawCircle(entityX(playerId), entityY(playerId), 240.0,
+            "#22000000", 5)
+        drawText(32.0, 156.0,
+            tr("Lantern dark — score x2, foes bold",
+                "Oscuridad de farol — puntaje x2"),
+            15.0, Palette.muted, 21)
+    }
+}
+
+fun drawWave8Hud() {
+    drawText(880.0, 44.0, worldLine(), 16.0,
+        worldAccent(currentWorld()), 21)
+    drawText(880.0, 154.0,
+        tr("Worlds cleared ", "Mundos completos ") +
+            toString(worldsCleared) +
+            tr(" · shards ", " · fragmentos ") +
+            toString(shardsCollected),
+        15.0, Palette.muted, 21)
+}
+
+// World map: the ten worlds, where the descent stands, what each
+// world does. Opened with W from the menu; pure Rotlang drawing.
+scene worldmap {
+    enter {
+        playSound("menu-open", 0.6, 1.05)
+    }
+    tick {
+        if (keyPressed("escape") || keyPressed("w") ||
+            keyPressed("enter")) {
+            scenePop()
+        }
+    }
+    draw {
+        drawBackground()
+        drawRect(150.0, 60.0, 980.0, 620.0, Palette.panel, 10)
+        drawText(430.0, 124.0, tr("TEN WORLDS", "DIEZ MUNDOS"),
+            42.0, Palette.accent, 11)
+        drawText(300.0, 158.0,
+            tr("Five rooms each. The fifth is the Warden.",
+                "Cinco salas cada uno. La quinta es el Guardian."),
+            17.0, Palette.muted, 11)
+        for (world in 1 until 11) {
+            val col = int((world - 1) / 5)
+            val row = (world - 1) % 5
+            val x = 220.0 + col * 480.0
+            val y = 206.0 + row * 84.0
+            val reached = world <= bestWorld || worldsCleared >= world - 1
+            val marker = if (world == currentWorld()) { ">" } else { " " }
+            drawCircle(x + 14.0, y - 8.0, 13.0,
+                if (reached) { worldAccent(world) } else { "#3a2f57" }, 11)
+            drawText(x + 40.0, y,
+                marker + toString(world) + ". " +
+                    if (reached) { worldName(world) } else { "???" },
+                20.0, Palette.text, 11)
+            drawText(x + 40.0, y + 28.0,
+                if (reached) { worldRule(world) } else {
+                    tr("Descend to learn", "Desciende para saber")
+                },
+                15.0, Palette.muted, 11)
+        }
+        drawText(430.0, 650.0,
+            tr("Worlds cleared ", "Mundos completos ") +
+                toString(worldsCleared) +
+                tr(" · best world ", " · mejor mundo ") +
+                toString(bestWorld) +
+                tr(" · ESC/W back", " · ESC/W volver"),
+            17.0, Palette.accent, 11)
+    }
 }
 
 scene shop {
@@ -2274,6 +2747,10 @@ scene menu {
             scenePush("codex")
             sceneEnter("codex")
         }
+        if (keyPressed("w")) {
+            scenePush("worldmap")
+            sceneEnter("worldmap")
+        }
     }
     draw {
         drawBackground()
@@ -2289,7 +2766,7 @@ scene menu {
                 "Flechas/A,D mover · ESPACIO saltar · F disparar"),
             20.0, Palette.text, 10)
         drawText(400.0, 440.0,
-            tr("L language · F reduced flash · M mute · Y daily",
+            tr("L language · F flash · M mute · Y daily · W worlds",
                 "L idioma · F destellos · M silencio"),
             19.0, Palette.muted, 10)
         if (bestRoom > 0) {
@@ -2405,7 +2882,7 @@ scene gameover {
 
 // Entry points the Kotlin shell calls.
 fun boot() {
-    saveSetVersion(4)
+    saveSetVersion(5)
     sceneGo("menu")
     sceneEnter("menu")
 }
@@ -2437,5 +2914,10 @@ fun summary(): String {
         " cursed=" + toString(isCursedRoom()) +
         " daily=" + toString(dailyMode) +
         " ghost=" + toString(ghostRoom) +
-        " ghostBeaten=" + toString(ghostBeatenRooms)
+        " ghostBeaten=" + toString(ghostBeatenRooms) +
+        " world=" + toString(currentWorld()) + "/" +
+        toString(roomInWorld()) +
+        " worldsCleared=" + toString(worldsCleared) +
+        " worldsMastered=" + toString(worldsMastered) +
+        " shards=" + toString(shardsCollected)
 }
