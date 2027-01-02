@@ -40,6 +40,37 @@ the root engine build: it needs the Android SDK and Google Maven.
 - `SoftwareRenderer` — interprets the draw list onto a locked Canvas;
   the GPU presenter replaces it behind the same boundary.
 - `DisplayPolicy` — immersive/refresh-rate/render-scale rules, pure.
+- `CompleteInput` + `GameInput` — every event family GameActivity can
+  deliver (multitouch with historical batches, stylus pressure/tilt/
+  hover, mouse buttons/wheel, hardware keyboard with modifiers,
+  gamepad sticks/triggers/hat/buttons) is translated by
+  `CompleteInputTranslator`, queued per frame in `InputFrameQueue`
+  (edges survive press+release between frames) and consumed by
+  `GameInputConsumer`: WASD/sticks/virtual touch stick pan, triggers/
+  wheel/bumpers zoom, space/A/mouse bursts, start/escape pauses,
+  back/B cancels. Focus loss, pause, surface destruction and input
+  device removal clear all held input (no stuck keys).
+- `TalkBackHost` — the game surface exposes a virtual view hierarchy
+  to TalkBack through an `AccessibilityNodeProvider` on the decor
+  view: heading, live-region status, Burst and Pause/Resume buttons
+  and a Zoom slider (click/scroll/set-progress actions mutate the
+  scene), accessibility focus tracking, and polite/assertive
+  announcements in English and Spanish by device locale.
+- Lifecycle: scene state survives recreation via saved instance
+  state, predictive back is registered on API 33+, configuration
+  changes (locale/font scale/ui mode) refresh semantics in place,
+  and `onTrimMemory` sheds transient input state under pressure.
+
+## Real-device limits
+
+No physical device is available in CI. Emulator tests
+(`MainActivityWiringTest`, `CompleteInputInstrumentedTest`) prove
+event plumbing with real `MotionEvent`/`KeyEvent` objects, TalkBack
+node materialization and actions, and scene effects. They cannot
+prove physical properties: stylus tilt/pressure curves, gyro bias,
+haptic strength, gamepad rumble, Bluetooth hotplug timing, or
+TalkBack speech timing with a real screen reader enabled. Those
+remain real-device checks before release.
 
 Unit tests for the pure logic live in `app/src/test` (run anywhere);
 emulator tests in `app/src/androidTest` verify the real GameActivity
