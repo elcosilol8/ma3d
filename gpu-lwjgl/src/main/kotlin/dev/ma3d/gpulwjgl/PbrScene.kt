@@ -11,6 +11,7 @@ import dev.ma3d.renderpbr.HemisphereAmbient
 import dev.ma3d.renderpbr.PbrMaterial
 import dev.ma3d.renderpbr.PointLight
 import dev.ma3d.renderpbr.SpotLight
+import dev.ma3d.renderpbr.VelocityObjectKind
 import kotlin.math.PI
 
 /**
@@ -71,7 +72,28 @@ public class PbrInstance(
     public val modelMatrix: Mat4 = Mat4.IDENTITY,
     public val albedoMap: RgbaImage? = null,
     public val label: String = "",
+    /**
+     * Motion class for the TAA velocity prepass (wave 9). RIGID is the
+     * safe default: the presenter tracks the previous model matrix per
+     * instance index, so a scene rebuilt with moved instances produces
+     * real object velocity; STATIC declares the matrix never changes.
+     */
+    public val velocityKind: VelocityObjectKind = VelocityObjectKind.RIGID,
+    /** Reactive TAA weight 0..1 (1 = always fresh colour). */
+    public val reactive: Float = 0f,
+    /** Dynamic shadow caster: forces near-cascade redraws (CSM cache). */
+    public val dynamicCaster: Boolean = false,
+    /**
+     * Virtual material id for VT feedback/streaming, -1 = not streamed
+     * (the instance samples its uploaded albedo texture as before).
+     */
+    public val virtualMaterialId: Int = -1,
 ) {
+    init {
+        require(reactive in 0f..1f) { "reactive must be in [0, 1]" }
+        require(virtualMaterialId >= -1) { "virtualMaterialId must be >= -1" }
+    }
+
     public val triangleCount: Int
         get() = mesh.triangleCount
 }
@@ -206,6 +228,7 @@ public class PbrScene(
                             ).toMatrix(),
                         albedoMap = checker,
                         label = "checker-cube",
+                        virtualMaterialId = 0,
                     ),
                     PbrInstance(
                         mesh = Mesh.plane(width = 14f, depth = 14f),
@@ -217,6 +240,7 @@ public class PbrScene(
                             ),
                         modelMatrix = Mat4.translation(Vec3(0f, 0f, 0f)),
                         label = "ground",
+                        velocityKind = VelocityObjectKind.STATIC,
                     ),
                     PbrInstance(
                         mesh = Mesh.sphere(radius = 0.32f, widthSegments = 28, heightSegments = 20),
@@ -229,6 +253,8 @@ public class PbrScene(
                             ),
                         modelMatrix = Transform(position = Vec3(0.15f, 2.15f, -0.8f)).toMatrix(),
                         label = "emissive-orb",
+                        reactive = 0.2f,
+                        dynamicCaster = true,
                     ),
                     PbrInstance(
                         mesh = Mesh.cylinder(radius = 0.45f, height = 1.6f, radialSegments = 36),

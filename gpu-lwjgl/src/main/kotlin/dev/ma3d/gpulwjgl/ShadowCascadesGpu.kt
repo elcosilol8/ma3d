@@ -568,3 +568,79 @@ public object ShadowCascadeMetrics {
     /** sqrt helper kept local so metrics stay allocation-free. */
     internal fun length(value: Float): Float = sqrt(max(value, 0f))
 }
+
+/** Depth statistics of one cascade quadrant in an atlas readback. */
+public data class CascadeAtlasStats(
+    public val cascadeIndex: Int,
+    public val texels: Int,
+    public val occluderTexels: Int,
+    public val minDepth: Float,
+    public val meanDepth: Float,
+) {
+    public val occluderFraction: Float
+        get() = if (texels == 0) 0f else occluderTexels.toFloat() / texels
+
+    public fun describe(): String =
+        "cascade${
+            cascadeIndex
+        } occluders=$occluderTexels/$texels (${"%.3f".format(occluderFraction)}) " +
+            "minDepth=${"%.4f".format(minDepth)} meanDepth=${"%.4f".format(meanDepth)}"
+}
+
+/**
+ * Analyzes a shadow-atlas depth readback (float per texel, row-major)
+ * per cascade quadrant. Capture/test evidence that CSM rasterized
+ * casters into the right quadrants — and, across frames, that cached
+ * cascades kept their depth while redrawn ones changed.
+ */
+public object CascadeAtlasAnalysis {
+    public fun analyze(
+        depth: FloatArray,
+        layout: ShadowAtlasLayout,
+    ): List<CascadeAtlasStats> {
+        require(depth.size >= layout.atlasSize * layout.atlasSize) {
+            "depth readback ${depth.size} smaller than atlas ${layout.atlasSize}x${layout.atlasSize}"
+        }
+        return (0 until layout.cascadeCount).map { cascadeIndex ->
+            val rect = layout.rectFor(cascadeIndex)
+            var occluders = 0
+            var minDepth = 1f
+            var sum = 0.0
+            for (y in rect.y until rect.y + rect.size) {
+                for (x in rect.x until rect.x + rect.size) {
+                    val value = depth[y * layout.atlasSize + x]
+                    if (value < 0.999f) occluders++
+                    if (value < minDepth) minDepth = value
+                    sum += value
+                }
+            }
+            val texels = rect.size * rect.size
+            CascadeAtlasStats(
+                cascadeIndex = cascadeIndex,
+                texels = texels,
+                occluderTexels = occluders,
+                minDepth = minDepth,
+                meanDepth = (sum / texels).toFloat(),
+            )
+        }
+    }
+
+    /** Texels whose depth changed between two atlas readbacks. */
+    public fun changedTexels(
+        before: FloatArray,
+        after: FloatArray,
+        epsilon: Float = 1e-6f,
+    ): Int {
+        require(before.size == after.size) { "atlas readback size mismatch" }
+        var changed = 0
+        for (index in before.indices) {
+            if (kotlin.math.abs(before[index] - after[index]) > epsilon) changed++
+        }
+        return changed
+    }
+
+    public fun describeAll(
+        depth: FloatArray,
+        layout: ShadowAtlasLayout,
+    ): String = analyze(depth, layout).joinToString(" ") { it.describe() }
+}
