@@ -205,7 +205,7 @@ public class MainActivityWiringTest {
                 // Text search finds nodes by label.
                 val label = burstInfo.contentDescription.toString()
                 val found = provider.findAccessibilityNodeInfosByText(label, -1)
-                assertTrue(found.isNotEmpty())
+                assertTrue(found?.isNotEmpty() == true)
             }
         }
     }

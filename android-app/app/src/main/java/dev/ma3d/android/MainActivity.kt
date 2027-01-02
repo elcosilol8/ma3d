@@ -401,10 +401,10 @@ public class MainActivity :
                 }
             }
         val manager = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-        talkBackEnabled = manager?.isTouchExplorationEnabled == true
+        talkBackEnabled = manager?.isEnabled == true && manager.isTouchExplorationEnabled
         manager?.addTouchExplorationStateChangeListener { enabled ->
-            talkBackEnabled = enabled
-            if (enabled) refreshTalkBack(force = true)
+            talkBackEnabled = enabled && manager.isEnabled
+            if (talkBackEnabled) refreshTalkBack(force = true)
         }
     }
 
@@ -421,15 +421,31 @@ public class MainActivity :
             resources.displayMetrics.density,
         )
         if (talkBackEnabled) {
-            window.decorView.sendAccessibilityEvent(
-                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            )
+            try {
+                window.decorView.sendAccessibilityEvent(
+                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                )
+            } catch (error: IllegalStateException) {
+                // Accessibility service went away between the enabled
+                // check and the send (emulators report touch
+                // exploration on with no service bound).
+                talkBackEnabled = false
+            }
         }
     }
 
     private fun drainTalkBackAnnouncements() {
+        if (!talkBackEnabled) {
+            talkBackHost.drainAnnouncements()
+            return
+        }
         for (announcement in talkBackHost.drainAnnouncements()) {
-            window.decorView.announceForAccessibility(announcement.text)
+            try {
+                window.decorView.announceForAccessibility(announcement.text)
+            } catch (error: IllegalStateException) {
+                talkBackEnabled = false
+                return
+            }
         }
     }
 
@@ -582,7 +598,11 @@ public class MainActivity :
             event.setSource(decor, virtualViewId)
             event.className = "android.view.View"
             event.packageName = packageName
-            decor.parent?.requestSendAccessibilityEvent(decor, event)
+            try {
+                decor.parent?.requestSendAccessibilityEvent(decor, event)
+            } catch (error: IllegalStateException) {
+                talkBackEnabled = false
+            }
         }
     }
 

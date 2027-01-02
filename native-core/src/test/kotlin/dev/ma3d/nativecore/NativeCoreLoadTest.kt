@@ -59,7 +59,7 @@ public class NativeCoreLoadTest {
             assertTrue(it.bodyStates(states) == count)
             assertTrue(states[1] >= 0.4f, "body 0 sank: y=${states[1]}")
             val stats = it.lastStepStats()
-            assertTrue(stats != null && stats.usedSpatialHash, "stats: $stats")
+            assertTrue(stats != null && stats.sleepingBodies > 0, "stats: $stats")
             assertTrue(it.wakeBody(0))
         }
     }

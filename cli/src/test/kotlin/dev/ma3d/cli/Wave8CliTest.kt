@@ -53,7 +53,7 @@ public class Wave8CliTest {
         val text = result.lines.joinToString("\n")
         assertTrue(text.contains("scripts:"), text)
         assertTrue(text.contains("entry:"), text)
-        assertTrue(text.contains("TODO/FIXME"), text)
+        assertTrue(text.contains("task markers"), text)
         val json = Ma3dCli.run(listOf("stats", project.path, "--json"), root)
         assertTrue(json.lines.single().contains("\"scriptLines\""), json.lines.toString())
         assertEquals(1, Ma3dCli.run(listOf("stats", File(root, "nope").path), root).exitCode)

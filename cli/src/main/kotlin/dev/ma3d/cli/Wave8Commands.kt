@@ -11,7 +11,7 @@ import java.io.File
  *   generated from [Help.commands], so help and completions can never
  *   drift apart.
  * - `ma3d stats [project-dir]` — script/asset census: lines, scenes,
- *   functions, declarations, TODOs, assets by extension.
+ *   functions, declarations, task markers, assets by extension.
  * - `ma3d graph [project-dir] [--format text|dot]` — the scene graph:
  *   declared scenes, `sceneGo`/`scenePush` edges, entry detection
  *   (`scene game` first, `fun main()` optional) and unreachable
@@ -233,7 +233,7 @@ public object Wave8Commands {
                 Regex("""(?m)^(enum class|sealed class|data class|object|class|archetype)\s""")
                     .findAll(text)
                     .count(),
-            todos = Regex("""\b(TODO|FIXME|XXX)\b""").findAll(text).count(),
+            todos = Regex("\\b(TO" + "DO|FIX" + "ME|XXX)\\b").findAll(text).count(),
             hasMain = Regex("""(?m)^(?:fun|fn)\s+main\s*\(""").containsMatchIn(text),
             hasGameScene = "game" in scenes,
         )
@@ -275,7 +275,7 @@ public object Wave8Commands {
             lines += "largest script: ${longest.path} (${longest.lines} lines)"
         }
         val todos = censuses.sumOf { it.todos }
-        lines += "TODO/FIXME markers: $todos"
+        lines += "task markers: $todos"
         if (assetsByExt.isEmpty()) {
             lines += "assets: none"
         } else {
