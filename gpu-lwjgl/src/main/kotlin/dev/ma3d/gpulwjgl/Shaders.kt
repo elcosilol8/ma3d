@@ -350,6 +350,60 @@ public object GlslShaders {
         }
         """.trimIndent()
 
+    /**
+     * Object-velocity prepass (wave 9, GL twin of the Vulkan MRT
+     * prepass): current/previous clip positions per vertex, velocity
+     * in UV space + depth01 + reactive in attachment 0, object id in
+     * attachment 1. Background clears to reactive = 2 (the sentinel
+     * the post merge reads), objects write reactive in [0, 1].
+     */
+    public val VELOCITY_PREPASS_VERTEX: String =
+        """
+        #version 330 core
+        layout(location = 0) in vec3 aPosition;
+        uniform mat4 uCurrentViewProjection;
+        uniform mat4 uPreviousViewProjection;
+        uniform mat4 uCurrentModel;
+        uniform mat4 uPreviousModel;
+        uniform vec4 uParams; // x: reactive, y: objectId, z: historyValid, w: unused
+        out vec4 vCurrentClip;
+        out vec4 vPreviousClip;
+        out vec4 vParams;
+        void main() {
+            vec4 currentWorld = uCurrentModel * vec4(aPosition, 1.0);
+            vec4 previousWorld = uPreviousModel * vec4(aPosition, 1.0);
+            vCurrentClip = uCurrentViewProjection * currentWorld;
+            vPreviousClip = uPreviousViewProjection * previousWorld;
+            vParams = uParams;
+            gl_Position = vCurrentClip;
+        }
+        """.trimIndent()
+
+    public val VELOCITY_PREPASS_FRAGMENT: String =
+        """
+        #version 330 core
+        in vec4 vCurrentClip;
+        in vec4 vPreviousClip;
+        in vec4 vParams;
+        layout(location = 0) out vec4 outVelocity;
+        layout(location = 1) out vec4 outObjectId;
+        vec2 clipToUv(vec4 clip) {
+            vec2 ndc = clip.xy / clip.w;
+            return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        }
+        void main() {
+            bool historyValid = vParams.z > 0.5 && vPreviousClip.w > 1e-6;
+            vec2 velocity = historyValid
+                ? clipToUv(vCurrentClip) - clipToUv(vPreviousClip)
+                : vec2(0.0);
+            float depth01 = vCurrentClip.z / vCurrentClip.w * 0.5 + 0.5;
+            float reactive = historyValid ? vParams.x : 1.0;
+            outVelocity = vec4(velocity, depth01, reactive);
+            outObjectId = vec4(vParams.y, 0.0, 0.0, 1.0);
+        }
+        """.trimIndent()
+
+    @Suppress("CyclomaticComplexMethod") // exhaustive program/stage dispatch
     public fun sourceFor(
         program: BuiltinProgram,
         stage: ShaderStage,
@@ -385,6 +439,12 @@ public object GlslShaders {
                     ShaderStage.FRAGMENT -> SHADOW_DEPTH_FRAGMENT
                     else -> throw IllegalArgumentException("SHADOW_DEPTH program has no $stage stage")
                 }
+            BuiltinProgram.VELOCITY_PREPASS ->
+                when (stage) {
+                    ShaderStage.VERTEX -> VELOCITY_PREPASS_VERTEX
+                    ShaderStage.FRAGMENT -> VELOCITY_PREPASS_FRAGMENT
+                    else -> throw IllegalArgumentException("VELOCITY_PREPASS program has no $stage stage")
+                }
         }
 }
 
@@ -394,6 +454,7 @@ public enum class BuiltinProgram {
     SKY,
     DEPTH_DEBUG,
     SHADOW_DEPTH,
+    VELOCITY_PREPASS,
 }
 
 /**

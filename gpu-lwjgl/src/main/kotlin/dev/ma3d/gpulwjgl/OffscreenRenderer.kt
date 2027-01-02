@@ -152,6 +152,8 @@ public class PbrGlRenderer(
     /** Cascaded shadows for directional light 0 (wave 7). */
     public val shadowsEnabled: Boolean = true,
     public val shadowConfig: GlShadowConfig = GlShadowConfig(),
+    /** Object-velocity prepass for TAA (wave 9). */
+    public val velocityEnabled: Boolean = true,
 ) : AutoCloseable {
     private val renderPass: RenderPassHandle =
         backend.createRenderPass(
@@ -206,6 +208,79 @@ public class PbrGlRenderer(
     /** True when cascaded shadows actually render. */
     public val shadowsActive: Boolean
         get() = shadows != null
+
+    private var velocityPrepass: GlVelocityPrepass? = null
+    private var velocityExtent: Pair<Int, Int>? = null
+    private val velocityTracker = dev.ma3d.renderpbr.ObjectVelocityTracker()
+    private var previousViewProjection: dev.ma3d.math.Mat4? = null
+
+    /** Exact GL failure when the velocity prepass fell back. */
+    public var velocityFallbackReason: String? = null
+        private set
+
+    /** True when the object-velocity prepass actually renders. */
+    public val velocityActive: Boolean
+        get() = velocityEnabled && velocityFallbackReason == null
+
+    public fun velocityStatsDescribe(): String =
+        velocityPrepass?.describe()
+            ?: (velocityFallbackReason ?: "gl velocity prepass not created yet")
+
+    /** Camera cut: next frame's velocity is fully reactive. */
+    public fun notifyCameraCut() {
+        velocityTracker.notifyCameraCut()
+        previousViewProjection = null
+    }
+
+    /** Blocking velocity readback for captures/tests, or null. */
+    public fun velocityReadback(): GlVelocityReadback? = velocityPrepass?.readback()
+
+    private fun ensureVelocityPrepass(
+        width: Int,
+        height: Int,
+    ): GlVelocityPrepass? {
+        if (!velocityEnabled || velocityFallbackReason != null) return null
+        val existing = velocityPrepass
+        if (existing != null && velocityExtent == (width to height)) return existing
+        existing?.close()
+        velocityPrepass = null
+        val (created, reason) = GlVelocityPrepass.createOrNull(backend, width, height)
+        if (reason != null) {
+            velocityFallbackReason = reason
+            System.err.println("ma3d GL renderer: $reason; camera-only velocity")
+            return null
+        }
+        velocityPrepass = created
+        velocityExtent = width to height
+        return created
+    }
+
+    private fun renderVelocityPrepass(
+        scene: PbrScene,
+        width: Int,
+        height: Int,
+        aspect: Float,
+    ) {
+        val prepass = ensureVelocityPrepass(width, height) ?: return
+        val currentViewProjection = scene.camera.viewProjection(aspect)
+        val poses =
+            scene.instances.mapIndexed { index, instance ->
+                dev.ma3d.renderpbr.ObjectPose(
+                    objectId = index + 1,
+                    model = instance.modelMatrix,
+                    kind = instance.velocityKind,
+                    reactive = instance.reactive,
+                )
+            }
+        val states = velocityTracker.update(poses)
+        prepass.render(
+            scene = scene,
+            states = states,
+            currentViewProjection = currentViewProjection,
+            previousViewProjection = previousViewProjection ?: currentViewProjection,
+        ) { instance -> meshBuffers(instance.mesh) }
+        previousViewProjection = currentViewProjection
+    }
 
     private val meshCache: MutableMap<Int, GpuMeshBuffers> = mutableMapOf()
     private val textureCache: MutableMap<Int, Pair<RgbaImage, TextureHandle>> = mutableMapOf()
@@ -281,6 +356,7 @@ public class PbrGlRenderer(
         val timer = FrameTimer()
         timer.begin()
         val aspect = ViewportMath.aspect(width, height)
+        renderVelocityPrepass(scene, width, height, aspect)
         val shadowFrame = shadows?.plan(scene, aspect, enabled = true)
         if (shadows != null && shadowFrame != null) {
             shadows.renderCascades(scene, shadowFrame) { instance -> meshBuffers(instance.mesh) }
@@ -440,6 +516,7 @@ public class PbrGlRenderer(
         meshCache.clear()
         textureCache.values.forEach { backend.destroyTexture(it.second) }
         textureCache.clear()
+        velocityPrepass?.close()
         shadows?.close()
         backend.destroySampler(sampler)
         backend.destroyPipeline(pbrPipeline)

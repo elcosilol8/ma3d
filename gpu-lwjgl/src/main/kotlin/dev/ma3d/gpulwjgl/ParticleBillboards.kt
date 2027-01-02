@@ -852,6 +852,13 @@ public class ParticleBillboardRenderer private constructor(
     public val aliveCount: Int
         get() = system.readAliveCount()
 
+    /** Particle SSBO handle/size for frame-graph bindings. */
+    public val particleBufferHandle: Long
+        get() = system.particleBuffer.handle
+
+    public val particleBufferBytes: Long
+        get() = system.particleBuffer.sizeBytes
+
     /**
      * Records emission, integration and compaction. Call outside any
      * rendering scope, after the slot fence wait (host counter reset),
