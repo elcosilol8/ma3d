@@ -421,9 +421,16 @@ public class MainActivity :
             resources.displayMetrics.density,
         )
         if (talkBackEnabled) {
-            window.decorView.sendAccessibilityEvent(
-                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            )
+            try {
+                window.decorView.sendAccessibilityEvent(
+                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                )
+            } catch (error: IllegalStateException) {
+                // Accessibility service went away between the enabled
+                // check and the send (emulators report touch
+                // exploration on with no service bound).
+                talkBackEnabled = false
+            }
         }
     }
 
@@ -433,7 +440,12 @@ public class MainActivity :
             return
         }
         for (announcement in talkBackHost.drainAnnouncements()) {
-            window.decorView.announceForAccessibility(announcement.text)
+            try {
+                window.decorView.announceForAccessibility(announcement.text)
+            } catch (error: IllegalStateException) {
+                talkBackEnabled = false
+                return
+            }
         }
     }
 
