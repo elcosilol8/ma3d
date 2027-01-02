@@ -144,7 +144,10 @@ public class ExrTiledImage(
 }
 
 public object ExrTiledCodec {
-    private const val MAGIC: Int = 0x762F3101
+    // File bytes are 76 2F 31 01; read/written little-endian this is
+    // the integer below. (The previous value byte-swapped the magic:
+    // self-consistent, but no reference EXR reader accepted it.)
+    private const val MAGIC: Int = 0x01312F76
     private const val TILED_FLAG: Int = 0x200
 
     /**
