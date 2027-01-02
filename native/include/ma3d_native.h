@@ -22,6 +22,40 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* 6DOF rigid-body world (wave 9): dynamic oriented boxes/spheres
+ * with rotation and torque. Batch flat buffers only.
+ * Spawn record (20 floats): x y z qx qy qz qw hx hy hz vx vy vz
+ * wx wy wz mass restitution friction shapeKind (0 box, 1 sphere).
+ * State record (16 floats): x y z qx qy qz qw vx vy vz wx wy wz
+ * flags shapeKind size. Impulse record (7 floats):
+ * bodyId px py pz ix iy iz. */
+void *ma3d_native_world6_create(float gravity_x, float gravity_y,
+                                float gravity_z, float fixed_time_step);
+void ma3d_native_world6_destroy(void *handle);
+int32_t ma3d_native_world6_add_static_plane(void *handle, float normal_x,
+                                            float normal_y, float normal_z,
+                                            float distance, float restitution,
+                                            float friction);
+int32_t ma3d_native_world6_add_static_box(void *handle, const float *record12);
+int32_t ma3d_native_world6_add_bodies_batch(void *handle, const float *data,
+                                            size_t count, int32_t *out_ids);
+int32_t ma3d_native_world6_apply_impulses_batch(void *handle,
+                                                const float *data,
+                                                size_t count);
+int32_t ma3d_native_world6_step_n(void *handle, uint32_t count);
+int32_t ma3d_native_world6_body_states(void *handle, float *out,
+                                       size_t out_capacity,
+                                       int32_t *out_count);
+int64_t ma3d_native_world6_state_hash(void *handle);
+int32_t ma3d_native_world6_set_sleeping(void *handle, int32_t enabled,
+                                        float linear_speed_threshold,
+                                        float angular_speed_threshold,
+                                        float time_to_sleep,
+                                        float wake_impact_speed);
+int32_t ma3d_native_world6_wake_body(void *handle, int32_t body_id);
+int32_t ma3d_native_world6_remove_body(void *handle, int32_t body_id);
+int32_t ma3d_native_world6_last_step_stats(void *handle, int32_t *out6);
+
 #ifdef __cplusplus
 extern "C" {
 #endif
