@@ -598,7 +598,11 @@ public class MainActivity :
             event.setSource(decor, virtualViewId)
             event.className = "android.view.View"
             event.packageName = packageName
-            decor.parent?.requestSendAccessibilityEvent(decor, event)
+            try {
+                decor.parent?.requestSendAccessibilityEvent(decor, event)
+            } catch (error: IllegalStateException) {
+                talkBackEnabled = false
+            }
         }
     }
 
