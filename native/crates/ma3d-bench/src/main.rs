@@ -136,6 +136,110 @@ fn main() {
         black_box(world.state_hash())
     });
 
+    // Physics diagnostics: candidate-pair counts behind the step
+    // time above (honest counters from the world, not estimates).
+    {
+        let mut world =
+            ma3d_physics::PhysicsWorld::new(ma3d_physics::Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0)
+                .unwrap();
+        world
+            .add_static_plane(ma3d_physics::Plane::ground(0.0), 1.0, 1.0)
+            .unwrap();
+        for i in 0..2_000 {
+            world
+                .add_sphere(
+                    ma3d_physics::Vec3::new(
+                        (i % 50) as f32 * 1.2,
+                        2.0 + (i / 50) as f32 * 0.3,
+                        (i % 7) as f32,
+                    ),
+                    0.5,
+                    ma3d_physics::world::BodyParams::default(),
+                )
+                .unwrap();
+        }
+        for _ in 0..60 {
+            world.step();
+        }
+        let stats = world.last_step_stats();
+        println!(
+            "physics 2k step stats: {} candidate pairs (vs {} all-pairs), {} resolved, spatial_hash={}",
+            stats.candidate_pairs,
+            2_000 * 1_999 / 2,
+            stats.resolved_pairs,
+            stats.used_spatial_hash
+        );
+    }
+
+    // Pre-settled sleeping pile, cloned per run so the bench times
+    // sleeping steps only (plus a small clone).
+    let settled_pile = {
+        let mut world =
+            ma3d_physics::PhysicsWorld::new(ma3d_physics::Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0)
+                .unwrap();
+        world
+            .set_sleep_config(ma3d_physics::SleepConfig {
+                enabled: true,
+                ..ma3d_physics::SleepConfig::default()
+            })
+            .unwrap();
+        world
+            .add_static_plane(ma3d_physics::Plane::ground(0.0), 1.0, 1.0)
+            .unwrap();
+        for layer in 0..6 {
+            for gx in 0..8 {
+                for gz in 0..8 {
+                    world
+                        .add_sphere(
+                            ma3d_physics::Vec3::new(
+                                gx as f32 * 1.02,
+                                0.6 + layer as f32 * 1.02,
+                                gz as f32 * 1.02,
+                            ),
+                            0.5,
+                            ma3d_physics::world::BodyParams::default(),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        for _ in 0..900 {
+            world.step();
+            if world.sleeping_body_count() == 384 {
+                break;
+            }
+        }
+        assert_eq!(world.sleeping_body_count(), 384, "pile must fall asleep");
+        world
+    };
+    bench("physics sleeping pile 384 x60 steps", 20, quick, || {
+        let mut world = settled_pile.clone();
+        for _ in 0..60 {
+            world.step();
+        }
+        black_box(world.state_hash())
+    });
+
+    bench("physics grid pairs 10k spheres", 20, quick, || {
+        let n = 10_000usize;
+        let mut state = 0x2468_ACE0u32;
+        let mut px = Vec::with_capacity(n);
+        let mut py = Vec::with_capacity(n);
+        let mut pz = Vec::with_capacity(n);
+        for _ in 0..n {
+            px.push((xorshift(&mut state) % 10_000) as f32 / 100.0);
+            py.push((xorshift(&mut state) % 10_000) as f32 / 100.0);
+            pz.push((xorshift(&mut state) % 10_000) as f32 / 100.0);
+        }
+        let radius = vec![0.5f32; n];
+        let include = vec![true; n];
+        let mut grid = ma3d_physics::SpatialHashGrid::new(2.0);
+        grid.rebuild(&px, &py, &pz, &include);
+        let mut pairs = Vec::new();
+        grid.candidate_pairs(&px, &py, &pz, &radius, 1.0, &mut pairs);
+        black_box(pairs.len() as u64)
+    });
+
     // ---- Codecs: M3DZ compress/decompress, CRC, SHA-256 -----------
     let payload: Vec<u8> = (0..1_000_000u32).map(|i| ((i / 97) % 251) as u8).collect();
     bench("codecs M3DZ compress 1MB", 20, quick, || {
@@ -256,5 +360,124 @@ fn main() {
             ma3d_physics::Vec3::ZERO,
         );
         black_box((drawn.len() + stats.batches) as u64)
+    });
+
+    // ---- Wave 8 modules -------------------------------------------
+    bench("codecs lz4 compress 1MB", 20, quick, || {
+        let packed = ma3d_codecs::lz4::compress_framed(black_box(&payload));
+        black_box(packed.len() as u64)
+    });
+    let lz4_packed = ma3d_codecs::lz4::compress_framed(&payload);
+    bench("codecs lz4 decompress 1MB", 20, quick, || {
+        let back = ma3d_codecs::lz4::decompress_framed(black_box(&lz4_packed)).unwrap();
+        black_box(back.len() as u64)
+    });
+    bench("audio reverb stereo 48000 frames", 20, quick, || {
+        let mut reverb = ma3d_audio_dsp::SchroederReverb::new(48_000, 2.5, 0.5, 0.35).unwrap();
+        let mut buffer: Vec<f32> = (0..96_000)
+            .map(|i| ((i as f32) * 0.01).sin() * 0.5)
+            .collect();
+        reverb.process_block(&mut buffer);
+        black_box(u64::from(buffer[95_999].to_bits()))
+    });
+    bench("audio svf lowpass 48000 samples", 50, quick, || {
+        let mut filter = ma3d_audio_dsp::StateVariableFilter::new(
+            48_000,
+            2_000.0,
+            0.707,
+            ma3d_audio_dsp::SvfMode::Lowpass,
+        )
+        .unwrap();
+        let mut buffer: Vec<f32> = (0..48_000)
+            .map(|i| ((i as f32) * 0.01).sin() * 0.5)
+            .collect();
+        filter.process_block(&mut buffer);
+        black_box(u64::from(buffer[47_999].to_bits()))
+    });
+    bench("ecs hierarchy build+propagate 20k", 20, quick, || {
+        let mut hierarchy = ma3d_core_ecs::Hierarchy::new();
+        for id in 0..20_000u32 {
+            hierarchy
+                .insert(
+                    ma3d_core_ecs::Entity(id),
+                    ma3d_core_ecs::Transform::from_translation([0.01, 0.0, 0.0]).unwrap(),
+                )
+                .unwrap();
+            if id > 0 {
+                hierarchy
+                    .set_parent(
+                        ma3d_core_ecs::Entity(id),
+                        ma3d_core_ecs::Entity((id - 1) / 4),
+                    )
+                    .unwrap();
+            }
+        }
+        let recomputed = hierarchy.propagate();
+        let world = hierarchy
+            .world_translation(ma3d_core_ecs::Entity(19_999))
+            .unwrap();
+        black_box(recomputed as u64 ^ u64::from(world[0].to_bits()))
+    });
+    let mut sort_values: Vec<i64> = {
+        let mut state = 0x1357_9BDFu32;
+        (0..200_000)
+            .map(|_| i64::from(xorshift(&mut state) % 1_000_000))
+            .collect()
+    };
+    bench("jobs par_sort 200k i64 (8 lanes)", 10, quick, || {
+        let mut values = sort_values.clone();
+        ma3d_jobs::parallel::par_sort(&mut values, 8, Ord::cmp);
+        black_box(values[100_000] as u64)
+    });
+    sort_values.clear();
+    bench("net snapshot delta 1000 entities", 50, quick, || {
+        let build = |tick: u64, offset: f32| {
+            let mut snapshot = ma3d_net::Snapshot::new(tick);
+            for id in 0..1_000u32 {
+                snapshot.entities.insert(
+                    id,
+                    ma3d_net::EntityState {
+                        position: [id as f32 + offset, offset, 0.0],
+                        velocity: [1.0, 0.0, 0.0],
+                        flags: id % 4,
+                        scalar: 100.0,
+                    },
+                );
+            }
+            snapshot
+        };
+        let baseline = build(10, 0.0);
+        let current = build(11, 0.05);
+        let delta = ma3d_net::encode_delta(&baseline, &current, &ma3d_net::Quantization::default())
+            .unwrap();
+        black_box(delta.len() as u64)
+    });
+    bench("render hiz build+test 512x512/10k", 20, quick, || {
+        let depth = vec![0.5f32; 512 * 512];
+        let pyramid = ma3d_render_core::DepthPyramid::build(&depth, 512, 512);
+        let mut visible = 0u64;
+        for i in 0..10_000 {
+            let x = (i % 100) as f32 / 50.0 - 1.0;
+            let y = (i / 100) as f32 / 50.0 - 1.0;
+            if pyramid.is_visible([x, y], [x + 0.05, y + 0.05], 0.8) {
+                visible += 1;
+            }
+        }
+        black_box(visible)
+    });
+    bench("render mesh cache opt 40x40 grid", 20, quick, || {
+        let size = 40usize;
+        let stride = (size + 1) as u32;
+        let mut indices = Vec::new();
+        for y in 0..size as u32 {
+            for x in 0..size as u32 {
+                let a = y * stride + x;
+                indices.extend_from_slice(&[a, a + 1, a + stride]);
+                indices.extend_from_slice(&[a + 1, a + stride + 1, a + stride]);
+            }
+        }
+        let optimized =
+            ma3d_render_core::optimize_vertex_cache(&indices, (size + 1) * (size + 1), 32);
+        black_box(optimized.len() as u64)
     });
 }
