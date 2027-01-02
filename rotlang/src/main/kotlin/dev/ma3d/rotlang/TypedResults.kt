@@ -344,10 +344,7 @@ public fun checkRotType(
     expected: String,
     where: String,
 ): RotOutcome<RotValue> {
-    val matches =
-        expected == "Any" ||
-            expected == value.typeName ||
-            (expected == "Float" && value is RotValue.IntValue)
+    val matches = rotTypeMatches(expected, value)
     return if (matches) {
         RotResult.Ok(value)
     } else {
@@ -374,3 +371,122 @@ public fun checkRotTypes(
         }
     return validator.finish(checked.filterNotNull())
 }
+
+/**
+ * Encodes an option of script values as the map scripts receive
+ * from std/option: `{some: true, value: <anything>}` or
+ * `{some: false, value: null}`. One canonical encoding on both
+ * sides of the boundary, like [RotOutcome.toRotValue].
+ */
+public fun RotOption<RotValue>.toRotValue(): RotValue =
+    when (this) {
+        is RotOption.Some ->
+            RotValue.MapValue(
+                linkedMapOf(
+                    "some" to RotValue.BoolValue(true),
+                    "value" to RotValues.deepCopy(value),
+                ),
+            )
+        RotOption.None ->
+            RotValue.MapValue(
+                linkedMapOf(
+                    "some" to RotValue.BoolValue(false),
+                    "value" to RotValue.NullValue,
+                ),
+            )
+    }
+
+/** Decodes an option map produced by [RotOption.toRotValue]; null when malformed. */
+public fun rotOptionFromRotValue(value: RotValue): RotOption<RotValue>? {
+    val entries = (value as? RotValue.MapValue)?.entries ?: return null
+    val some = (entries["some"] as? RotValue.BoolValue)?.value ?: return null
+    return if (some) {
+        RotOption.Some(entries["value"]?.let { RotValues.deepCopy(it) } ?: RotValue.NullValue)
+    } else {
+        RotOption.None
+    }
+}
+
+/** Option to outcome: [RotOption.None] becomes [error]. */
+public fun <T> RotOption<T>.toOutcome(error: RotError): RotOutcome<T> =
+    when (this) {
+        is RotOption.Some -> RotResult.Ok(value)
+        RotOption.None -> RotResult.Err(error)
+    }
+
+/** Outcome to option: failure becomes [RotOption.None], dropping the error. */
+public fun <T> RotOutcome<T>.toOption(): RotOption<T> =
+    when (this) {
+        is RotResult.Ok -> RotOption.Some(value)
+        is RotResult.Err -> RotOption.None
+    }
+
+/** First success wins; when all fail, the last error is returned. */
+public fun <T> firstOkOutcome(outcomes: List<RotOutcome<T>>): RotOutcome<T> {
+    var last: RotOutcome<T> =
+        RotResult.Err(
+            RotError("validation.empty", "firstOkOutcome of no outcomes"),
+        )
+    for (outcome in outcomes) {
+        if (outcome is RotResult.Ok) return outcome
+        last = outcome
+    }
+    return last
+}
+
+/** Splits outcomes into success values and errors, preserving order. */
+public fun <T> partitionOutcomes(outcomes: List<RotOutcome<T>>): Pair<List<T>, List<RotError>> {
+    val values = mutableListOf<T>()
+    val errors = mutableListOf<RotError>()
+    for (outcome in outcomes) {
+        when (outcome) {
+            is RotResult.Ok -> values += outcome.value
+            is RotResult.Err -> errors += outcome.error
+        }
+    }
+    return values to errors
+}
+
+/**
+ * Accumulating traversal: runs [transform] over every element and
+ * collects *every* failure into one aggregate error (through
+ * [RotValidator]), unlike fail-fast [traverseOutcome]. For schema
+ * and content validation, where showing all problems at once is
+ * the point.
+ */
+public fun <T, R> Iterable<T>.traverseOutcomeAccumulating(transform: (T) -> RotOutcome<R>): RotOutcome<List<R>> {
+    val validator = RotValidator()
+    val out = mutableListOf<R>()
+    for (element in this) {
+        validator.absorb(transform(element))?.let { out += it }
+    }
+    return validator.finish(out)
+}
+
+/** Combines three outcomes; the first failure wins, left to right. */
+public fun <A, B, C, R> zipOutcomes3(
+    first: RotOutcome<A>,
+    second: RotOutcome<B>,
+    third: RotOutcome<C>,
+    combine: (A, B, C) -> R,
+): RotOutcome<R> =
+    when {
+        first is RotResult.Err -> RotResult.Err(first.error)
+        second is RotResult.Err -> RotResult.Err(second.error)
+        third is RotResult.Err -> RotResult.Err(third.error)
+        else ->
+            RotResult.Ok(
+                combine(
+                    (first as RotResult.Ok).value,
+                    (second as RotResult.Ok).value,
+                    (third as RotResult.Ok).value,
+                ),
+            )
+    }
+
+/**
+ * True when [code] follows the stable error-code shape: dotted
+ * lowercase segments (`net.peer_unknown`). Codes are script-facing
+ * API, so tooling validates them at registration time.
+ */
+public fun isValidRotErrorCode(code: String): Boolean = code.matches(Regex("[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+"))
