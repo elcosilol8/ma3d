@@ -16,6 +16,8 @@ import org.lwjgl.vulkan.VK10
 import org.lwjgl.vulkan.VK13
 import org.lwjgl.vulkan.VkAttachmentDescription
 import org.lwjgl.vulkan.VkAttachmentReference
+import org.lwjgl.vulkan.VkClearAttachment
+import org.lwjgl.vulkan.VkClearRect
 import org.lwjgl.vulkan.VkClearValue
 import org.lwjgl.vulkan.VkCommandBuffer
 import org.lwjgl.vulkan.VkDescriptorBufferInfo
@@ -463,6 +465,58 @@ public class VulkanRenderPass internal constructor(
                     clearValues[index].color().float32(1, clearColor[1])
                     clearValues[index].color().float32(2, clearColor[2])
                     clearValues[index].color().float32(3, clearColor[3])
+                }
+            }
+            val beginInfo =
+                VkRenderPassBeginInfo
+                    .calloc(stack)
+                    .sType(VK10.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO)
+                    .renderPass(handle)
+                    .framebuffer(framebuffer)
+                    .pClearValues(clearValues)
+            beginInfo
+                .renderArea()
+                .offset()
+                .x(0)
+                .y(0)
+            beginInfo
+                .renderArea()
+                .extent()
+                .width(width)
+                .height(height)
+            VK10.vkCmdBeginRenderPass(commandBuffer, beginInfo, VK10.VK_SUBPASS_CONTENTS_INLINE)
+        }
+    }
+
+    /**
+     * Begins the render pass with a distinct clear colour per color
+     * attachment (MRT velocity/id prepass on the render-pass path:
+     * velocity clears to the background sentinel, id clears to 0).
+     * [clearColors] is indexed by attachment order; depth attachments
+     * ignore their entry and clear to [clearDepth].
+     */
+    public fun beginWithClears(
+        commandBuffer: VkCommandBuffer,
+        framebuffer: Long,
+        width: Int,
+        height: Int,
+        clearColors: List<FloatArray>,
+        clearDepth: Float = 1f,
+    ) {
+        require(clearColors.size == attachments.size) {
+            "clear colours ${clearColors.size} != attachments ${attachments.size}"
+        }
+        MemoryStack.stackPush().use { stack ->
+            val clearValues = VkClearValue.calloc(attachments.size, stack)
+            attachments.forEachIndexed { index, attachment ->
+                if (attachment.isDepth) {
+                    clearValues[index].depthStencil().depth(clearDepth).stencil(0)
+                } else {
+                    val clear = clearColors[index]
+                    require(clear.size == 4) { "clear colour $index must be RGBA" }
+                    for (channel in 0..3) {
+                        clearValues[index].color().float32(channel, clear[channel])
+                    }
                 }
             }
             val beginInfo =
@@ -1050,6 +1104,7 @@ public object VulkanPipelines {
         clearColor: FloatArray,
         clearDepth: Float = 1f,
         depthStoreOp: Int = VK10.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        depthLoadOp: Int = VK10.VK_ATTACHMENT_LOAD_OP_CLEAR,
     ) {
         require(clearColor.size == 4) { "clearColor must be RGBA" }
         MemoryStack.stackPush().use { stack ->
@@ -1108,6 +1163,161 @@ public object VulkanPipelines {
                 renderingInfo.pDepthAttachment(depthAttachment)
             }
             VK13.vkCmdBeginRendering(commandBuffer, renderingInfo)
+        }
+    }
+
+    /**
+     * Begins dynamic rendering into several color attachments (MRT:
+     * velocity + object id in the wave-9 prepass) with a per-attachment
+     * clear colour, plus optional depth. Attachments must already be in
+     * COLOR_ATTACHMENT_OPTIMAL / DEPTH_STENCIL_ATTACHMENT_OPTIMAL.
+     */
+    @Suppress("LongParameterList")
+    public fun beginDynamicRenderingMrt(
+        commandBuffer: VkCommandBuffer,
+        colorViews: List<Long>,
+        clearColors: List<FloatArray>,
+        depthView: Long,
+        width: Int,
+        height: Int,
+        clearDepth: Float = 1f,
+        depthStoreOp: Int = VK10.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        depthLoadOp: Int = VK10.VK_ATTACHMENT_LOAD_OP_CLEAR,
+    ) {
+        require(colorViews.isNotEmpty()) { "MRT needs at least one color attachment" }
+        require(colorViews.size == clearColors.size) {
+            "MRT views ${colorViews.size} != clear colours ${clearColors.size}"
+        }
+        require(clearColors.all { it.size == 4 }) { "clear colours must be RGBA" }
+        MemoryStack.stackPush().use { stack ->
+            val colorAttachments = VkRenderingAttachmentInfo.calloc(colorViews.size, stack)
+            colorViews.forEachIndexed { index, view ->
+                val attachment =
+                    colorAttachments[index]
+                        .sType(VK13.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO)
+                        .imageView(view)
+                        .imageLayout(VK10.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                        .loadOp(VK10.VK_ATTACHMENT_LOAD_OP_CLEAR)
+                        .storeOp(VK10.VK_ATTACHMENT_STORE_OP_STORE)
+                for (channel in 0..3) {
+                    attachment.clearValue().color().float32(channel, clearColors[index][channel])
+                }
+            }
+            val renderingInfo =
+                VkRenderingInfo
+                    .calloc(stack)
+                    .sType(VK13.VK_STRUCTURE_TYPE_RENDERING_INFO)
+                    .layerCount(1)
+                    .pColorAttachments(colorAttachments)
+            renderingInfo
+                .renderArea()
+                .offset()
+                .x(0)
+                .y(0)
+            renderingInfo
+                .renderArea()
+                .extent()
+                .width(width)
+                .height(height)
+            if (depthView != VK10.VK_NULL_HANDLE) {
+                val depthAttachment =
+                    VkRenderingAttachmentInfo
+                        .calloc(stack)
+                        .sType(VK13.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO)
+                        .imageView(depthView)
+                        .imageLayout(VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                        .loadOp(depthLoadOp)
+                        .storeOp(depthStoreOp)
+                depthAttachment
+                    .clearValue()
+                    .depthStencil()
+                    .depth(clearDepth)
+                    .stencil(0)
+                renderingInfo.pDepthAttachment(depthAttachment)
+            }
+            VK13.vkCmdBeginRendering(commandBuffer, renderingInfo)
+        }
+    }
+
+    /**
+     * Clears the depth attachment inside [rects] (x, y, width, height
+     * texels) of the active rendering scope. This is what lets cached
+     * shadow cascades keep their atlas quadrant while redrawn cascades
+     * clear only their own rect (wave-9 CSM cache on device).
+     */
+    public fun clearDepthRects(
+        commandBuffer: VkCommandBuffer,
+        rects: List<IntArray>,
+        clearDepth: Float = 1f,
+    ) {
+        if (rects.isEmpty()) return
+        require(rects.all { it.size == 4 }) { "clear rects must be x/y/width/height" }
+        MemoryStack.stackPush().use { stack ->
+            val attachment =
+                VkClearAttachment
+                    .calloc(1, stack)
+                    .aspectMask(VK10.VK_IMAGE_ASPECT_DEPTH_BIT)
+            attachment
+                .clearValue()
+                .depthStencil()
+                .depth(clearDepth)
+                .stencil(0)
+            val clearRects = VkClearRect.calloc(rects.size, stack)
+            rects.forEachIndexed { index, rect ->
+                clearRects[index]
+                    .baseArrayLayer(0)
+                    .layerCount(1)
+                clearRects[index]
+                    .rect()
+                    .offset()
+                    .x(rect[0])
+                    .y(rect[1])
+                clearRects[index]
+                    .rect()
+                    .extent()
+                    .width(rect[2])
+                    .height(rect[3])
+            }
+            VK10.vkCmdClearAttachments(commandBuffer, attachment, clearRects)
+        }
+    }
+
+    /** Clears one color attachment inside [rects] of the active scope. */
+    public fun clearColorRects(
+        commandBuffer: VkCommandBuffer,
+        attachmentIndex: Int,
+        rects: List<IntArray>,
+        clearColor: FloatArray,
+    ) {
+        if (rects.isEmpty()) return
+        require(clearColor.size == 4) { "clearColor must be RGBA" }
+        require(rects.all { it.size == 4 }) { "clear rects must be x/y/width/height" }
+        MemoryStack.stackPush().use { stack ->
+            val attachment =
+                VkClearAttachment
+                    .calloc(1, stack)
+                    .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+                    .colorAttachment(attachmentIndex)
+            for (channel in 0..3) {
+                attachment.clearValue().color().float32(channel, clearColor[channel])
+            }
+            val clearRects = VkClearRect.calloc(rects.size, stack)
+            rects.forEachIndexed { index, rect ->
+                clearRects[index]
+                    .baseArrayLayer(0)
+                    .layerCount(1)
+                clearRects[index]
+                    .rect()
+                    .offset()
+                    .x(rect[0])
+                    .y(rect[1])
+                clearRects[index]
+                    .rect()
+                    .extent()
+                    .width(rect[2])
+                    .height(rect[3])
+            }
+            VK10.vkCmdClearAttachments(commandBuffer, attachment, clearRects)
         }
     }
 
