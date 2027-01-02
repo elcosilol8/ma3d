@@ -20,11 +20,14 @@ import kotlin.math.min
  *   compression and the one environment-map sources most often use.
  *
  * Interoperability note: the tiled container layout follows the OpenEXR
- * specification exactly. The PIZ payload follows the OpenEXR algorithm
- * structure (bitmap, LUT, wavelet, Huffman); byte-for-byte interop
- * with reference OpenEXR PIZ files still needs a reference-file test,
- * which the honest-limits doc tracks. Round-trip through this codec is
- * lossless and covered by tests.
+ * specification exactly. Wave 9 verified against reference OpenEXR
+ * 3.5.5 files that the PIZ payload below is NOT byte-compatible with
+ * reference PIZ (same bitmap/LUT/wavelet/Huffman structure, different
+ * framing), so scanline PIZ writing emits standard raw-fallback
+ * chunks that every EXR reader accepts, and reading accepts both
+ * raw-fallback chunks from reference writers and this codec's own
+ * compressed chunks. Reference-compressed PIZ chunks are not decoded
+ * yet; that limit is named here rather than hidden.
  */
 public enum class ExrTileMode(
     public val code: Int,
@@ -401,6 +404,7 @@ public object ExrTiledCodec {
                     height = height,
                     compression = ExrCompression.PIZ,
                     floatChannels = floatChannels,
+                    rawFallbackOnly = true,
                 )
             out.u32(y)
             out.u32(packed.size)
@@ -419,6 +423,12 @@ public object ExrTiledCodec {
     ): ExrImage {
         val width = header.dataWindow[2] - header.dataWindow[0] + 1
         val height = header.dataWindow[3] - header.dataWindow[1] + 1
+        if (width !in 1..65536 || height !in 1..65536) {
+            throw ImportException("EXR data window ${width}x$height is invalid")
+        }
+        if (width.toLong() * height * header.channels.size > bytes.size.toLong() * 16 + 65536) {
+            throw ImportException("EXR data window ${width}x$height exceeds file size ${bytes.size}")
+        }
         val sortedChannels = header.channels.sortedBy { it.name }
         val channelData =
             sortedChannels.associate { channel ->
@@ -508,7 +518,15 @@ public object ExrTiledCodec {
                 ExrCompression.RLE -> if (packed.size == rawSize) packed else exrRleDecode(packed, rawSize)
                 ExrCompression.ZIP, ExrCompression.ZIPS ->
                     if (packed.size == rawSize) packed else exrZipDecode(packed, rawSize)
-                ExrCompression.PIZ -> return ExrPizCodec.decodePlanes(packed, channels, planeSizes, width, height)
+                ExrCompression.PIZ -> {
+                    if (packed.size == rawSize) {
+                        // Reference writers store the chunk raw when
+                        // PIZ would not shrink it; raw chunks use the
+                        // standard scanline-interleaved layout.
+                        return decodeRawInterleaved(packed, channels, planeSizes, width, height, originX, originY)
+                    }
+                    return ExrPizCodec.decodePlanes(packed, channels, planeSizes, width, height)
+                }
                 else -> throw ImportException("EXR compression $compression is not decoded by the cooker")
             }
         if (raw.size < rawSize) {
@@ -543,6 +561,80 @@ public object ExrTiledCodec {
         return planes
     }
 
+    /** Standard EXR raw chunk layout: per scanline, per channel. */
+    private fun decodeRawInterleaved(
+        packed: ByteArray,
+        channels: List<ExrChannel>,
+        planeSizes: List<Int>,
+        width: Int,
+        height: Int,
+        originX: Int,
+        originY: Int,
+    ): List<FloatArray> {
+        val planes = planeSizes.map { FloatArray(it) }
+        val planeWidths =
+            channels.map { sampledRangeWidth(0, width, originX, it.xSampling) }
+        val rowCursors = IntArray(channels.size)
+        var cursor = 0
+        for (y in 0 until height) {
+            for ((index, channel) in channels.withIndex()) {
+                if ((originY + y) % channel.ySampling != 0) continue
+                val plane = planes[index]
+                for (x in 0 until planeWidths[index]) {
+                    val target = rowCursors[index] * planeWidths[index] + x
+                    plane[target] =
+                        when (channel.pixelType) {
+                            ExrPixelType.HALF -> {
+                                val bits =
+                                    (packed[cursor].toInt() and 0xFF) or
+                                        ((packed[cursor + 1].toInt() and 0xFF) shl 8)
+                                cursor += 2
+                                HalfFloat.toFloat(bits)
+                            }
+                            ExrPixelType.FLOAT -> {
+                                val value = Float.fromBits(readU32(packed, cursor))
+                                cursor += 4
+                                value
+                            }
+                            ExrPixelType.UINT -> {
+                                val value = (readU32(packed, cursor).toLong() and 0xFFFFFFFFL).toFloat()
+                                cursor += 4
+                                value
+                            }
+                        }
+                }
+                rowCursors[index]++
+            }
+        }
+        return planes
+    }
+
+    private fun encodeRawInterleaved(
+        planes: List<FloatArray>,
+        channels: List<ExrChannel>,
+        width: Int,
+        height: Int,
+        floatChannels: Boolean,
+    ): ByteArray {
+        val sink = ByteSink()
+        val planeWidths = channels.map { width / it.xSampling }
+        for (y in 0 until height) {
+            for ((index, channel) in channels.withIndex()) {
+                if (y % channel.ySampling != 0) continue
+                val row = y / channel.ySampling
+                for (x in 0 until planeWidths[index]) {
+                    val value = planes[index][row * planeWidths[index] + x]
+                    when {
+                        floatChannels || channel.pixelType == ExrPixelType.FLOAT -> sink.u32(value.toBits())
+                        channel.pixelType == ExrPixelType.UINT -> sink.u32(value.toLong().toInt())
+                        else -> sink.u16(HalfFloat.fromFloat(value))
+                    }
+                }
+            }
+        }
+        return sink.toByteArray()
+    }
+
     private fun encodeChunkPlanes(
         planes: List<FloatArray>,
         channels: List<ExrChannel>,
@@ -550,8 +642,15 @@ public object ExrTiledCodec {
         height: Int,
         compression: ExrCompression,
         floatChannels: Boolean,
+        rawFallbackOnly: Boolean = false,
     ): ByteArray {
         if (compression == ExrCompression.PIZ) {
+            if (rawFallbackOnly) {
+                // Scanline PIZ files must stay readable by reference
+                // tools; until the payload framing matches OpenEXR,
+                // emit raw-fallback chunks (see file header).
+                return encodeRawInterleaved(planes, channels, width, height, floatChannels)
+            }
             return ExrPizCodec.encodePlanes(planes, channels, width, height, floatChannels)
         }
         val sink = ByteSink()
