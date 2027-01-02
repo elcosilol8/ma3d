@@ -50,6 +50,11 @@ public enum class EditorPanel(
     ProfilerDeep("profilerDeep", "Profiler+", 340f, 260f),
     AssetInsights("assetInsights", "Asset Insights", 340f, 260f),
     VisualSync("visualSync", "Visual Sync", 420f, 280f),
+    BuildReadiness("buildReadiness", "Build Readiness", 340f, 280f),
+    AssetPipeline("assetPipeline", "Asset Pipeline", 340f, 280f),
+    VisualDebugger("visualDebugger", "Visual Debugger", 420f, 300f),
+    ProfilerTimeline("profilerTimeline", "Profiler Timeline", 360f, 280f),
+    StudioQuality("studioQuality", "Studio Quality", 340f, 280f),
     ;
 
     public companion object {
@@ -291,11 +296,13 @@ public class GuiDockLayout(
                 EditorPanel.Hierarchy, EditorPanel.Project, EditorPanel.Assets -> DockSide.LEFT
                 EditorPanel.Inspector, EditorPanel.Profiler, EditorPanel.DeepInspector,
                 EditorPanel.Preferences, EditorPanel.Diagnostics,
+                EditorPanel.BuildReadiness, EditorPanel.StudioQuality,
                 -> DockSide.RIGHT
                 EditorPanel.Console, EditorPanel.Timeline, EditorPanel.Material,
                 EditorPanel.FrameProfiler, EditorPanel.VisualScript, EditorPanel.History,
                 EditorPanel.Search, EditorPanel.ProfilerDeep, EditorPanel.AssetInsights,
-                EditorPanel.VisualSync,
+                EditorPanel.VisualSync, EditorPanel.AssetPipeline,
+                EditorPanel.VisualDebugger, EditorPanel.ProfilerTimeline,
                 -> DockSide.BOTTOM
                 EditorPanel.Viewport -> DockSide.CENTER
             }
