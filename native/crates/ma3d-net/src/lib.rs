@@ -11,6 +11,14 @@
 //! arithmetic match Kotlin exactly (see
 //! `native/equivalence/net.json`).
 
+pub mod clock;
+pub mod snapshot;
+
+pub use clock::{ClockSample, ClockSync, InterestSet, TokenBucket};
+pub use snapshot::{
+    apply_delta, encode_delta, EntityState, InterpolationBuffer, Quantization, Snapshot,
+};
+
 use std::collections::BTreeMap;
 
 /// Typed validation failure for net construction parameters.
