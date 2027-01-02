@@ -76,4 +76,64 @@ class AotHostBridgeTest {
         val malformed = AotHostBridge.dispatch(registry, signatures, spawnId, "not json")
         assertTrue(malformed.contains("malformed host arguments"), malformed)
     }
+
+    @Test fun `validate table catches duplicates missing and drift`() {
+        val registry = HostRegistry()
+        registry.register(
+            HostSignature("ecsSpawn", listOf(HostParameter("kind", "String")), "Int"),
+        ) { RotValue.IntValue(42) }
+        registry.register(
+            HostSignature("audioPlay", listOf(HostParameter("entity", "Int")), "Bool"),
+        ) { RotValue.BoolValue(true) }
+
+        // The registry's own table validates clean, and ids are the
+        // sorted-by-name positions dispatch resolves.
+        val table = registry.signatures()
+        assertEquals(emptyList(), AotHostBridge.validateTable(registry, table))
+        assertEquals(0, AotHostBridge.tableId(table, "audioPlay"))
+        assertEquals(1, AotHostBridge.tableId(table, "ecsSpawn"))
+        assertNull(AotHostBridge.tableId(table, "netSend"))
+
+        val duplicate = table + table.first()
+        assertTrue(
+            AotHostBridge
+                .validateTable(registry, duplicate)
+                .any { it.contains("duplicate host function 'audioPlay'") },
+        )
+
+        val missing =
+            table + HostSignature("netSend", listOf(HostParameter("peer", "Int")), "Bool")
+        assertTrue(
+            AotHostBridge
+                .validateTable(registry, missing)
+                .any { it.contains("'netSend'") && it.contains("not registered") },
+        )
+
+        val paramDrift =
+            listOf(
+                HostSignature("ecsSpawn", listOf(HostParameter("kind", "Int")), "Int"),
+            )
+        assertTrue(
+            AotHostBridge
+                .validateTable(registry, paramDrift)
+                .any { it.contains("parameters drifted") },
+        )
+
+        val returnDrift =
+            listOf(
+                HostSignature("ecsSpawn", listOf(HostParameter("kind", "String")), "Bool"),
+            )
+        assertTrue(
+            AotHostBridge
+                .validateTable(registry, returnDrift)
+                .any { it.contains("return type drifted") },
+        )
+
+        // A reduced table (subset of the registry) is valid: native
+        // code simply cannot call the omitted functions.
+        assertEquals(
+            emptyList(),
+            AotHostBridge.validateTable(registry, table.take(1)),
+        )
+    }
 }

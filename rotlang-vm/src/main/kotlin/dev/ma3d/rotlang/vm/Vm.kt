@@ -501,7 +501,16 @@ public class RotVm(
                         "Function" -> if (value is RotValue.FunctionValue) value else null
                         else ->
                             if (value.typeName == type.name ||
-                                (value is RotValue.MapValue && taggedAs(value, type.name))
+                                (value is RotValue.MapValue && taggedAs(value, type.name)) ||
+                                // Enum namespace map (`Kind` itself): its
+                                // entries are the tagged values.
+                                (
+                                    value is RotValue.MapValue &&
+                                        value.entries.values.any { entry ->
+                                            entry is RotValue.MapValue &&
+                                                taggedAs(entry, type.name)
+                                        }
+                                )
                             ) {
                                 value
                             } else {

@@ -75,6 +75,14 @@ public data class LspSignatureHelp(
     public val activeParameter: Int,
 )
 
+/** A quick-fix the editor can apply: title plus the edits it makes. */
+public data class LspCodeAction(
+    public val title: String,
+    public val kind: String,
+    public val edits: List<LspTextEdit>,
+    public val diagnosticMessage: String = "",
+)
+
 public data class LspSemanticToken(
     public val line: Int,
     public val character: Int,
@@ -104,6 +112,7 @@ public object LspKinds {
  * Stateful language server model over a set of open documents. All methods
  * are pure queries over the stored text plus the host registry snapshot.
  */
+@Suppress("TooManyFunctions") // one cohesive language-server model
 public class RotlangLanguageServer(
     private val host: HostRegistry = HostRegistry(),
     private val compileOptions: CompileOptions = CompileOptions(),
@@ -141,9 +150,63 @@ public class RotlangLanguageServer(
 
     private fun parse(uri: String): Program? {
         val text = documents[uri]?.text ?: return null
+        parseText(text)?.let { return it }
+        // Editors query mid-edit: `player.` and `player.heal(` do not
+        // parse yet. Repair the obvious incompleteness (dangling dot,
+        // unclosed delimiters) so member completion, hover and
+        // signature help still resolve against declared types.
+        return parseText(repairIncomplete(text))
+    }
+
+    private fun parseText(text: String): Program? {
         val lexed = Lexer(text).tokenize()
         if (lexed.errors.isNotEmpty()) return null
         return (Parser(lexed.tokens).parseProgram() as? ParseResult.Ok)?.program
+    }
+
+    /**
+     * Parses only the text before [position], repaired: declarations
+     * above the cursor resolve even when the call being typed
+     * (`player.heal(`) makes the whole document unparseable.
+     */
+    private fun parseBefore(
+        uri: String,
+        position: LspPosition,
+    ): Program? {
+        val text = documents[uri]?.text ?: return null
+        val offset = minOf(offsetOf(text, position), text.length)
+        val prefix = text.substring(0, offset)
+        return parseText(prefix) ?: parseText(repairIncomplete(prefix))
+    }
+
+    private fun repairIncomplete(text: String): String {
+        var repaired =
+            Regex("""(?<![0-9])\.(?![A-Za-z_0-9])""").replace(text, ".length")
+        val stack = mutableListOf<Char>()
+        var inString = false
+        var escaped = false
+        for (char in repaired) {
+            when {
+                escaped -> escaped = false
+                char == '\\' && inString -> escaped = true
+                char == '"' -> inString = !inString
+                inString -> Unit
+                char == '(' || char == '{' || char == '[' -> stack += char
+                char == ')' || char == '}' || char == ']' -> {
+                    if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex)
+                }
+            }
+        }
+        if (inString) repaired += "\""
+        for (open in stack.asReversed()) {
+            repaired +=
+                when (open) {
+                    '(' -> ")"
+                    '{' -> "}"
+                    else -> "]"
+                }
+        }
+        return repaired
     }
 
     /** Compile diagnostics (errors) plus checker warnings for [uri]. */
@@ -422,10 +485,29 @@ public class RotlangLanguageServer(
     ): LspLocation? {
         val token = identifierAt(uri, position) ?: return null
         val program = parse(uri) ?: return null
+        // Member definition: `player.hp` jumps to Player's field even
+        // when another type declares a same-named field closer by.
+        val lineText =
+            documents[uri]?.text?.lines()?.getOrNull(position.line) ?: ""
+        val beforeToken =
+            lineText.substring(0, minOf(token.span.column - 1, lineText.length))
+        val receiver =
+            Regex("""([A-Za-z_][A-Za-z0-9_]*)\??\.$""")
+                .find(beforeToken.trimEnd())
+                ?.groupValues
+                ?.get(1)
+        val receiverType =
+            receiver?.let { name ->
+                program.types.firstOrNull { it.name == name }?.name
+                    ?: variableTypeNames(program)[name]
+            }
+        val candidates =
+            declarations(program).filter { it.name == token.lexeme }
         val declaration =
-            declarations(program)
-                .filter { it.name == token.lexeme }
-                .minByOrNull { kotlin.math.abs(it.span.offset - token.span.offset) }
+            candidates.firstOrNull { it.container == receiverType }
+                ?: candidates.minByOrNull {
+                    kotlin.math.abs(it.span.offset - token.span.offset)
+                }
                 ?: return null
         return LspLocation(uri, LspRange.of(declaration.span))
     }
@@ -478,12 +560,124 @@ public class RotlangLanguageServer(
         return locations.map { LspTextEdit(it.range, newName) }
     }
 
+    /**
+     * Quick fixes for diagnostics overlapping [range]. Today: the
+     * checker's did-you-mean suggestions (unknown field on a declared
+     * type, undeclared variable, unknown type) become a one-click
+     * rename of the offending identifier to the suggested member, so
+     * `Audio.volme` fixes to `Audio.volume` from the editor.
+     */
+    public fun codeActions(
+        uri: String,
+        range: LspRange,
+    ): List<LspCodeAction> {
+        val text = documents[uri]?.text ?: return emptyList()
+        val lines = text.lines()
+        val actions = mutableListOf<LspCodeAction>()
+        for (diagnostic in diagnostics(uri)) {
+            if (diagnostic.range.end.line < range.start.line ||
+                diagnostic.range.start.line > range.end.line
+            ) {
+                continue
+            }
+            val suggestion =
+                Regex("""\(did you mean '([A-Za-z_][A-Za-z0-9_]*)'\?\)""")
+                    .find(diagnostic.message)
+                    ?.groupValues
+                    ?.get(1)
+                    ?: continue
+            val offending =
+                Regex("""'([A-Za-z_][A-Za-z0-9_]*)'""")
+                    .find(diagnostic.message)
+                    ?.groupValues
+                    ?.get(1)
+                    ?: continue
+            if (offending == suggestion) continue
+            // Locate the offending identifier inside the diagnostic
+            // span (the span may cover the whole field access).
+            var edit: LspTextEdit? = null
+            for (line in diagnostic.range.start.line..diagnostic.range.end.line) {
+                val lineText = lines.getOrNull(line) ?: continue
+                val from =
+                    if (line == diagnostic.range.start.line) {
+                        diagnostic.range.start.character
+                    } else {
+                        0
+                    }
+                val index = lineText.indexOf(offending, from)
+                if (index >= 0) {
+                    edit =
+                        LspTextEdit(
+                            LspRange(
+                                LspPosition(line, index),
+                                LspPosition(line, index + offending.length),
+                            ),
+                            suggestion,
+                        )
+                    break
+                }
+            }
+            if (edit != null) {
+                actions +=
+                    LspCodeAction(
+                        title = "Change '$offending' to '$suggestion'",
+                        kind = "quickfix",
+                        edits = listOf(edit),
+                        diagnosticMessage = diagnostic.message,
+                    )
+            }
+        }
+        return actions
+    }
+
     public fun hover(
         uri: String,
         position: LspPosition,
     ): LspHover? {
         val token = identifierAt(uri, position) ?: return null
         val program = parse(uri)
+        // Member hover: `player.hp` / `Audio.play` / `Kind.BAT`
+        // resolve against the receiver's declared type, so the field
+        // type or method signature shows instead of a same-named
+        // declaration elsewhere in the file.
+        val lineText =
+            documents[uri]?.text?.lines()?.getOrNull(position.line) ?: ""
+        val beforeToken =
+            lineText.substring(0, minOf(token.span.column - 1, lineText.length))
+        val receiver =
+            Regex("""([A-Za-z_][A-Za-z0-9_]*)\??\.$""")
+                .find(beforeToken.trimEnd())
+                ?.groupValues
+                ?.get(1)
+        if (program != null && receiver != null) {
+            val decl =
+                program.types.firstOrNull { it.name == receiver }
+                    ?: variableTypeNames(program)[receiver]?.let { typeName ->
+                        program.types.firstOrNull { it.name == typeName }
+                    }
+            if (decl != null) {
+                val member = token.lexeme
+                val detail =
+                    decl.fields.firstOrNull { it.name == member }?.let { field ->
+                        "${if (field.mutable) "var" else "val"} " +
+                            "${decl.name}.$member: " +
+                            (field.richType?.render() ?: "Any")
+                    } ?: (decl.methods + decl.companionMethods)
+                        .firstOrNull { it.name == member }
+                        ?.let { methodDetail(decl.name, it) }
+                        ?: if (member in decl.enumEntries) {
+                            "${decl.name}.$member: ${decl.name}"
+                        } else {
+                            null
+                        }
+                if (detail != null) {
+                    return LspHover(
+                        "```rotlang\n$detail\n```",
+                        LspRange.of(token.span),
+                    )
+                }
+            }
+        }
         val declaration =
             program?.let {
                 declarations(it).firstOrNull { declaration -> declaration.name == token.lexeme }
@@ -519,6 +713,189 @@ public class RotlangLanguageServer(
         return LspHover(contents, LspRange.of(token.span))
     }
 
+    /**
+     * Declared/inferred type name of every variable the document
+     * introduces (globals, parameters, locals), for member completion
+     * and hover. Last declaration wins; this is a tooling heuristic
+     * over one document, not the checker's scope resolution.
+     */
+    private fun variableTypeNames(program: Program): Map<String, String> {
+        val types = mutableMapOf<String, String>()
+
+        fun typeName(type: TypeExpr?): String? =
+            when (type) {
+                is TypeExpr.Named -> type.name
+                is TypeExpr.Generic -> type.name
+                is TypeExpr.Nullable -> typeName(type.inner)
+                else -> null
+            }
+
+        fun visit(statements: List<Stmt>) {
+            for (statement in statements) {
+                when (statement) {
+                    is Stmt.Declare ->
+                        typeName(statement.richType)?.let { types[statement.name] = it }
+                    is Stmt.If -> {
+                        visit(statement.thenBody)
+                        visit(statement.elseBody)
+                    }
+                    is Stmt.While -> visit(statement.body)
+                    is Stmt.DoWhile -> visit(statement.body)
+                    is Stmt.For -> visit(statement.body)
+                    is Stmt.Block -> visit(statement.body)
+                    is Stmt.TryCatch -> {
+                        visit(statement.body)
+                        visit(statement.catchBody)
+                    }
+                    is Stmt.Match -> statement.branches.forEach { visit(it.body) }
+                    else -> Unit
+                }
+            }
+        }
+        visit(program.body)
+        for (function in program.functions) {
+            for (parameter in function.parameters) {
+                typeName(parameter.richType)?.let { types[parameter.name] = it }
+            }
+            function.receiverType?.let { types["this"] = it }
+            visit(function.body)
+        }
+        return types
+    }
+
+    private fun methodDetail(
+        owner: String,
+        method: FunctionDecl,
+    ): String {
+        val params =
+            method.parameters.joinToString(", ") { parameter ->
+                parameter.name + ": " + (parameter.richType?.render() ?: "Any")
+            }
+        val prefix = if (method.suspend) "suspend fun" else "fun"
+        return "$prefix $owner.${method.name}($params): " +
+            (method.richReturnType?.render() ?: "Any")
+    }
+
+    /**
+     * Member completions for `receiver.` / `receiver?.` / a partially
+     * typed `receiver.mem`: fields, methods, enum entries and
+     * companion functions of the receiver's declared type, exactly
+     * the members the checker accepts. Unknown receivers fall back
+     * to the container fields (length/size/isEmpty).
+     */
+    private fun memberCompletions(
+        uri: String,
+        receiver: String,
+        prefix: String,
+    ): List<LspCompletionItem> {
+        val program = parse(uri)
+        val decl =
+            program?.types?.firstOrNull { it.name == receiver }
+                ?: program?.let { parsed ->
+                    val typeName = variableTypeNames(parsed)[receiver]
+                    parsed.types.firstOrNull { it.name == typeName }
+                }
+        if (program == null || decl == null) {
+            return listOf(
+                LspCompletionItem("length", LspKinds.FIELD_COMPLETION, "Int"),
+                LspCompletionItem("size", LspKinds.FIELD_COMPLETION, "Int"),
+                LspCompletionItem("isEmpty", LspKinds.FIELD_COMPLETION, "Bool"),
+            ).filter { it.label.startsWith(prefix) }
+        }
+        val staticReceiver = receiver == decl.name && decl.kind != TypeDeclKind.OBJECT
+        val items = mutableListOf<LspCompletionItem>()
+        if (!staticReceiver) {
+            for (field in decl.fields) {
+                items +=
+                    LspCompletionItem(
+                        field.name,
+                        LspKinds.FIELD_COMPLETION,
+                        "${if (field.mutable) "var" else "val"} ${field.name}: " +
+                            (field.richType?.render() ?: "Any"),
+                    )
+            }
+            for (method in decl.methods) {
+                items +=
+                    LspCompletionItem(
+                        method.name,
+                        LspKinds.FUNCTION_COMPLETION,
+                        methodDetail(decl.name, method),
+                        insertText = "${method.name}()",
+                    )
+            }
+            items += LspCompletionItem("type", LspKinds.FIELD_COMPLETION, "String")
+            if (decl.kind == TypeDeclKind.ENUM_CLASS) {
+                items += LspCompletionItem("name", LspKinds.FIELD_COMPLETION, "String")
+                items += LspCompletionItem("ordinal", LspKinds.FIELD_COMPLETION, "Int")
+            } else {
+                items +=
+                    LspCompletionItem(
+                        "copy",
+                        LspKinds.FUNCTION_COMPLETION,
+                        "fun copy(...): ${decl.name}",
+                        insertText = "copy()",
+                    )
+                items +=
+                    LspCompletionItem(
+                        "toString",
+                        LspKinds.FUNCTION_COMPLETION,
+                        "fun toString(): String",
+                        insertText = "toString()",
+                    )
+                items +=
+                    LspCompletionItem(
+                        "hashCode",
+                        LspKinds.FUNCTION_COMPLETION,
+                        "fun hashCode(): Int",
+                        insertText = "hashCode()",
+                    )
+            }
+        }
+        if (staticReceiver && decl.kind == TypeDeclKind.ENUM_CLASS) {
+            for (entry in decl.enumEntries) {
+                items +=
+                    LspCompletionItem(
+                        entry,
+                        LspKinds.FIELD_COMPLETION,
+                        "${decl.name}.$entry",
+                    )
+            }
+            items +=
+                LspCompletionItem(
+                    "entries",
+                    LspKinds.FIELD_COMPLETION,
+                    "List<${decl.name}>",
+                )
+            items +=
+                LspCompletionItem(
+                    "values",
+                    LspKinds.FUNCTION_COMPLETION,
+                    "fun values(): List<${decl.name}>",
+                    insertText = "values()",
+                )
+            items +=
+                LspCompletionItem(
+                    "valueOf",
+                    LspKinds.FUNCTION_COMPLETION,
+                    "fun valueOf(name: String): ${decl.name}",
+                    insertText = "valueOf()",
+                )
+        }
+        for (method in decl.companionMethods) {
+            items +=
+                LspCompletionItem(
+                    method.name,
+                    LspKinds.FUNCTION_COMPLETION,
+                    methodDetail(decl.name, method),
+                    insertText = "${method.name}()",
+                )
+        }
+        return items
+            .filter { it.label.startsWith(prefix) }
+            .distinctBy { it.label }
+            .sortedBy { it.label }
+    }
+
     public fun completion(
         uri: String,
         position: LspPosition,
@@ -526,11 +903,14 @@ public class RotlangLanguageServer(
         val text = documents[uri]?.text ?: return emptyList()
         val lineText = text.lines().getOrNull(position.line) ?: ""
         val before = lineText.substring(0, minOf(position.character, lineText.length))
-        if (before.trimEnd().endsWith(".") || before.trimEnd().endsWith("?.")) {
-            return listOf(
-                LspCompletionItem("length", LspKinds.FIELD_COMPLETION, "Int"),
-                LspCompletionItem("size", LspKinds.FIELD_COMPLETION, "Int"),
-                LspCompletionItem("isEmpty", LspKinds.FIELD_COMPLETION, "Bool"),
+        val memberAccess =
+            Regex("""([A-Za-z_][A-Za-z0-9_]*)\??\.([A-Za-z0-9_]*)$""")
+                .find(before.trimEnd())
+        if (memberAccess != null) {
+            return memberCompletions(
+                uri,
+                memberAccess.groupValues[1],
+                memberAccess.groupValues[2],
             )
         }
         val items = mutableListOf<LspCompletionItem>()
@@ -640,9 +1020,43 @@ public class RotlangLanguageServer(
                 minOf(commas, maxOf(parameterNames.size - 1, 0))
             }
         }
-        val program = parse(uri)
+        val program = parse(uri) ?: parseBefore(uri, position)
         val userFunction = program?.functions?.firstOrNull { it.name == name }
+        // Member call `player.heal(` / `Audio.play(`: resolve the
+        // method on the receiver's declared type.
+        val receiver =
+            Regex("""([A-Za-z_][A-Za-z0-9_]*)\??\.""" + Regex.escape(name) + """\s*\([^()]*$""")
+                .find(before)
+                ?.groupValues
+                ?.get(1)
+        val memberMethod =
+            if (program != null && receiver != null) {
+                val decl =
+                    program.types.firstOrNull { it.name == receiver }
+                        ?: variableTypeNames(program)[receiver]?.let { typeName ->
+                            program.types.firstOrNull { it.name == typeName }
+                        }
+                decl?.let { owner ->
+                    (owner.methods + owner.companionMethods)
+                        .firstOrNull { it.name == name }
+                        ?.let { owner to it }
+                }
+            } else {
+                null
+            }
         return when {
+            memberMethod != null -> {
+                val (owner, method) = memberMethod
+                LspSignatureHelp(
+                    label = methodDetail(owner.name, method),
+                    parameters =
+                        method.parameters.map {
+                            "${it.name}: ${it.richType?.render() ?: "Any"}"
+                        },
+                    activeParameter =
+                        activeFor(method.parameters.map { it.name }),
+                )
+            }
             userFunction != null ->
                 LspSignatureHelp(
                     label = "fun $name(${userFunction.parameters.joinToString(", ") {
@@ -744,29 +1158,189 @@ public class RotlangLanguageServer(
         return listOf(LspTextEdit(LspRange(LspPosition(0, 0), end), formatted))
     }
 
-    /** Inferred-type inlay hints for unannotated declarations. */
+    /**
+     * Inferred-type inlay hints for unannotated declarations. The
+     * inference mirrors the checker's flavour rules (min/max of Ints
+     * is Int, a field access is the field type, a call is the
+     * callee's return type) so the hint never disagrees with what
+     * the checker inferred for the same declaration.
+     */
     public fun inlayHints(uri: String): List<Pair<LspPosition, String>> {
-        val text = documents[uri]?.text ?: return emptyList()
         val program = parse(uri) ?: return emptyList()
         val hints = mutableListOf<Pair<LspPosition, String>>()
+        val variableTypes = variableTypeNames(program)
 
-        fun literalType(expr: Expr): String? =
+        @Suppress("LongMethod") // exhaustive expression-kind inference
+        fun infer(expr: Expr): TypeExpr? =
             when (expr) {
-                is Expr.Literal ->
-                    when (expr.value) {
-                        is RotValue.IntValue -> "Int"
-                        is RotValue.FloatValue -> "Float"
-                        is RotValue.BoolValue -> "Bool"
-                        is RotValue.StringValue -> "String"
-                        is RotValue.ListValue -> "List"
-                        is RotValue.MapValue -> "Map"
-                        RotValue.NullValue -> "Null"
+                is Expr.Literal -> literalType(expr.value)
+                is Expr.Variable ->
+                    variableTypes[expr.name]?.let { TypeExpr.Named(it) }
+                is Expr.ListLiteral -> {
+                    var element: TypeExpr? = null
+                    for (item in expr.elements) {
+                        if (item is Expr.Spread) continue
+                        val itemType = infer(item) ?: TypeExpr.ANY
+                        element =
+                            if (element == null) {
+                                itemType
+                            } else {
+                                TypeExpr.join(element, itemType)
+                            }
+                    }
+                    TypeExpr.listOf(element ?: TypeExpr.ANY)
+                }
+                is Expr.MapLiteral -> TypeExpr.mapOf(TypeExpr.ANY)
+                is Expr.Range -> TypeExpr.listOf(TypeExpr.INT)
+                is Expr.Lambda ->
+                    TypeExpr.FunctionType(
+                        expr.parameters.map { it.richType ?: TypeExpr.ANY },
+                        expr.richReturnType ?: TypeExpr.ANY,
+                        suspend = expr.suspend,
+                    )
+                is Expr.Call -> {
+                    val userFunction =
+                        program.functions.firstOrNull { it.name == expr.name }
+                    val builtin = Builtins.signature(expr.name)
+                    when {
+                        userFunction != null -> userFunction.richReturnType
+                        builtin != null ->
+                            Builtins.resultType(
+                                builtin,
+                                expr.arguments.map { infer(it) ?: TypeExpr.ANY },
+                            )
+                        host.signature(expr.name) != null ->
+                            hostType(host.signature(expr.name)!!.returnTypeName)
                         else -> null
                     }
-                is Expr.ListLiteral -> "List"
-                is Expr.MapLiteral -> "Map"
-                is Expr.Range -> "List<Int>"
-                is Expr.Lambda -> "Function"
+                }
+                is Expr.CallValue -> {
+                    // Method call: receiver type -> declared method
+                    // return type (`player.heal(10)` is Int).
+                    val callee = expr.callee as? Expr.Field
+                    val receiverType = callee?.let { infer(it.target) }
+                    val decl =
+                        program.types.firstOrNull { decl ->
+                            decl.name ==
+                                when (receiverType) {
+                                    is TypeExpr.Named -> receiverType.name
+                                    is TypeExpr.Generic -> receiverType.name
+                                    else -> null
+                                }
+                        }
+                    when {
+                        callee == null -> null
+                        decl != null ->
+                            (decl.methods + decl.companionMethods)
+                                .firstOrNull { it.name == callee.name }
+                                ?.richReturnType
+                                ?: when (callee.name) {
+                                    "copy" -> receiverType
+                                    "toString" -> TypeExpr.STRING
+                                    "hashCode" -> TypeExpr.INT
+                                    "values" ->
+                                        TypeExpr.listOf(TypeExpr.Named(decl.name))
+                                    "valueOf" -> TypeExpr.Named(decl.name)
+                                    else -> null
+                                }
+                        else -> null
+                    }
+                }
+                is Expr.Field -> {
+                    val receiverType = infer(expr.target)
+                    val decl =
+                        program.types.firstOrNull { decl ->
+                            decl.name ==
+                                when (receiverType) {
+                                    is TypeExpr.Named -> receiverType.name
+                                    is TypeExpr.Generic -> receiverType.name
+                                    else -> null
+                                }
+                        }
+                    when {
+                        decl != null ->
+                            decl.fields
+                                .firstOrNull { it.name == expr.name }
+                                ?.richType
+                                ?: if (expr.name in decl.enumEntries) {
+                                    TypeExpr.Named(decl.name)
+                                } else {
+                                    null
+                                }
+                        expr.name == "length" || expr.name == "size" -> TypeExpr.INT
+                        expr.name == "isEmpty" -> TypeExpr.BOOL
+                        else -> null
+                    }
+                }
+                is Expr.Binary ->
+                    when (expr.op) {
+                        BinaryOp.AND, BinaryOp.OR, BinaryOp.EQ, BinaryOp.NE,
+                        BinaryOp.LT, BinaryOp.LE, BinaryOp.GT, BinaryOp.GE,
+                        BinaryOp.IN,
+                        -> TypeExpr.BOOL
+                        BinaryOp.ADD -> {
+                            val left = infer(expr.left)
+                            val right = infer(expr.right)
+                            when {
+                                left == TypeExpr.STRING ||
+                                    right == TypeExpr.STRING -> TypeExpr.STRING
+                                left == TypeExpr.FLOAT ||
+                                    right == TypeExpr.FLOAT -> TypeExpr.FLOAT
+                                left == TypeExpr.INT && right == TypeExpr.INT ->
+                                    TypeExpr.INT
+                                else -> null
+                            }
+                        }
+                        else -> {
+                            val left = infer(expr.left)
+                            val right = infer(expr.right)
+                            when {
+                                left == TypeExpr.FLOAT ||
+                                    right == TypeExpr.FLOAT -> TypeExpr.FLOAT
+                                left == TypeExpr.INT && right == TypeExpr.INT ->
+                                    TypeExpr.INT
+                                else -> null
+                            }
+                        }
+                    }
+                is Expr.Unary ->
+                    when (expr.op) {
+                        UnaryOp.NOT -> TypeExpr.BOOL
+                        UnaryOp.BIT_NOT -> TypeExpr.INT
+                        UnaryOp.NEG -> infer(expr.operand)
+                    }
+                is Expr.Ternary -> {
+                    val thenType = infer(expr.thenExpr)
+                    val elseType = infer(expr.elseExpr)
+                    if (thenType != null && elseType != null) {
+                        TypeExpr.join(thenType, elseType)
+                    } else {
+                        thenType ?: elseType
+                    }
+                }
+                is Expr.Elvis -> {
+                    val left = infer(expr.left)
+                    val right = infer(expr.right)
+                    val nonNull =
+                        if (left is TypeExpr.Nullable) left.inner else left
+                    if (nonNull != null && right != null) {
+                        TypeExpr.join(nonNull, right)
+                    } else {
+                        nonNull ?: right
+                    }
+                }
+                is Expr.Index -> {
+                    val target = infer(expr.target)
+                    when {
+                        target is TypeExpr.Generic && target.name == "List" ->
+                            target.arguments.firstOrNull()
+                        target is TypeExpr.Generic && target.name == "Map" ->
+                            target.arguments.getOrNull(1)
+                        target == TypeExpr.STRING -> TypeExpr.STRING
+                        else -> null
+                    }
+                }
+                is Expr.IsType -> TypeExpr.BOOL
                 else -> null
             }
 
@@ -775,12 +1349,16 @@ public class RotlangLanguageServer(
                 when (statement) {
                     is Stmt.Declare ->
                         if (statement.richType == null) {
-                            literalType(statement.initializer)?.let { type ->
-                                hints += LspPosition(
-                                    statement.span.line - 1,
-                                    statement.span.column - 1 + statement.name.length + 4,
-                                ) to ": $type"
-                            }
+                            infer(statement.initializer)
+                                ?.takeIf { it != TypeExpr.ANY }
+                                ?.let { type ->
+                                    hints +=
+                                        LspPosition(
+                                            statement.span.line - 1,
+                                            statement.span.column - 1 +
+                                                statement.name.length + 4,
+                                        ) to ": ${type.render()}"
+                                }
                         }
                     is Stmt.If -> {
                         visit(statement.thenBody)
@@ -794,6 +1372,7 @@ public class RotlangLanguageServer(
                         visit(statement.body)
                         visit(statement.catchBody)
                     }
+                    is Stmt.Match -> statement.branches.forEach { visit(it.body) }
                     else -> Unit
                 }
             }
@@ -886,6 +1465,15 @@ public class RotlangLanguageServer(
                                             ),
                                         "documentFormattingProvider" to RotValue.BoolValue(true),
                                         "foldingRangeProvider" to RotValue.BoolValue(true),
+                                        "codeActionProvider" to
+                                            RotValue.MapValue(
+                                                linkedMapOf(
+                                                    "codeActionKinds" to
+                                                        RotValue.ListValue(
+                                                            listOf(RotValue.StringValue("quickfix")),
+                                                        ),
+                                                ),
+                                            ),
                                         "workspaceSymbolProvider" to RotValue.BoolValue(true),
                                     ),
                                 ),
@@ -989,6 +1577,49 @@ public class RotlangLanguageServer(
                         ),
                     )
                 }
+            }
+            "textDocument/codeAction" -> {
+                val uri = textDocumentUri() ?: return errorResponse(id, -32602, "Missing uri")
+                val rangeMap = params?.entries?.get("range") as? RotValue.MapValue
+
+                fun posOf(key: String): LspPosition {
+                    val map = rangeMap?.entries?.get(key) as? RotValue.MapValue
+                    val line =
+                        (map?.entries?.get("line") as? RotValue.IntValue)?.value?.toInt() ?: 0
+                    val character =
+                        (map?.entries?.get("character") as? RotValue.IntValue)
+                            ?.value
+                            ?.toInt() ?: 0
+                    return LspPosition(line, character)
+                }
+                val range = LspRange(posOf("start"), posOf("end"))
+                resultResponse(
+                    id,
+                    RotValue.ListValue(
+                        codeActions(uri, range).map { action ->
+                            RotValue.MapValue(
+                                linkedMapOf(
+                                    "title" to RotValue.StringValue(action.title),
+                                    "kind" to RotValue.StringValue(action.kind),
+                                    "edit" to
+                                        RotValue.MapValue(
+                                            linkedMapOf(
+                                                "changes" to
+                                                    RotValue.MapValue(
+                                                        linkedMapOf(
+                                                            uri to
+                                                                RotValue.ListValue(
+                                                                    action.edits.map { editJson(it) },
+                                                                ),
+                                                        ),
+                                                    ),
+                                            ),
+                                        ),
+                                ),
+                            )
+                        },
+                    ),
+                )
             }
             "textDocument/completion" -> {
                 val uri = textDocumentUri() ?: return errorResponse(id, -32602, "Missing uri")
