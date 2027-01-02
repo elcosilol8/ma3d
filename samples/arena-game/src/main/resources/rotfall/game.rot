@@ -508,6 +508,7 @@ fun drawHud() {
     }
     drawWave7Hud()
     drawWave8Hud()
+    drawWave9Hud()
 }
 
 fun drawArena() {
@@ -522,7 +523,7 @@ fun drawArena() {
 // ---------------------------------------------------------------------------
 
 fun saveGame(): String {
-    saveSetVersion(1)
+    saveSetVersion(2)
     if (score > highScore) { highScore = score }
     saveSet("highScore", highScore)
     saveSet("gamesPlayed", gamesPlayed)
@@ -554,6 +555,14 @@ fun saveGame(): String {
     saveSet("achContractor", achContractor)
     saveSet("achPylon", achPylon)
     saveSet("achModder", achModder)
+    saveSet("courtFavor", courtFavor)
+    saveSet("bannersCaptured", bannersCaptured)
+    saveSet("minesDefused", minesDefused)
+    saveSet("minesHit", minesHit)
+    saveSet("edictsIssued", edictsIssued)
+    saveSet("achBanner", achBanner)
+    saveSet("achMine", achMine)
+    saveSet("achEdict", achEdict)
     persistSet("highScore", highScore)
     return saveExport()
 }
@@ -586,6 +595,14 @@ fun loadGame(text: String): Bool {
     achContractor = int(saveGet("achContractor", 0))
     achPylon = int(saveGet("achPylon", 0))
     achModder = int(saveGet("achModder", 0))
+    courtFavor = int(saveGet("courtFavor", 0))
+    bannersCaptured = int(saveGet("bannersCaptured", 0))
+    minesDefused = int(saveGet("minesDefused", 0))
+    minesHit = int(saveGet("minesHit", 0))
+    edictsIssued = int(saveGet("edictsIssued", 0))
+    achBanner = int(saveGet("achBanner", 0))
+    achMine = int(saveGet("achMine", 0))
+    achEdict = int(saveGet("achEdict", 0))
     persistSet("highScore", highScore)
     return true
 }
@@ -618,6 +635,7 @@ fun startGame() {
     waveMutator = 0
     resetModeRun()
     startWave8Run()
+    startWave9Run()
     bossId = -1
     spawnCooldown = 0.0
     gamesPlayed += 1
@@ -675,7 +693,7 @@ fun unlockAchievement(flag: Int, name: String): Int {
     return 1
 }
 
-fun dashCooldownNow(): Float = max(0.7, 1.6 - upDash * 0.25)
+fun dashCooldownNow(): Float = max(0.7, (1.6 - upDash * 0.25) * edictDashMultiplier())
 
 fun playerSpeedNow(): Float =
     archetype("player").speed * (1.0 + upSpeed * 0.08) *
@@ -684,7 +702,7 @@ fun playerSpeedNow(): Float =
 
 fun boltDamageNow(): Float =
     (archetype("bolt").damage + upDamage * 5.0) * modeBoltMultiplier() *
-        modDamageMultiplier() * pylonDamageMultiplier()
+        modDamageMultiplier() * pylonDamageMultiplier() * edictDamageMultiplier()
 
 // --- Wave mutators (wave 6+) ---------------------------------------------------
 //
@@ -1433,6 +1451,7 @@ fun updateWave8(dt: Float) {
     if (keyPressed("4")) { buyMod(4) }
     if (keyPressed("5")) { buyMod(5) }
     if (keyPressed("6")) { buyMod(6) }
+    updateWave9(dt)
 }
 
 fun drawWave8Hud() {
@@ -1464,6 +1483,222 @@ fun startWave8Run() {
     modNova = 0
     modMagnet = 0
     heroHurtCount = 0
+}
+
+
+// ---------------------------------------------------------------------------
+// Wave 9 — the Court over Rotfall. Court banners drop into the arena
+// from wave 4 (capture by standing in the ring: favour, cores and a
+// shield), sky mines drift from wave 6 (dash through to defuse for
+// score, touch one slow and it bursts), and three court edicts can
+// be issued with 7/8/9 once favour is earned. Everything is gated
+// behind wave 4+, so the recorded early replay hash is untouched.
+// Save v2 carries the meta; v1 saves load with the Court en route.
+// ---------------------------------------------------------------------------
+
+var courtFavor = 0
+var courtEdict = 0
+var edictsIssued = 0
+var bannersCaptured = 0
+var bannerTimer = 30.0
+var minesDefused = 0
+var minesHit = 0
+var mineTimer = 18.0
+var achBanner = 0
+var achMine = 0
+var achEdict = 0
+
+fun edictName(index: Int): String = when (index) {
+    1 -> tr("Edict of the Hunt", "Edicto de la caceria")
+    2 -> tr("Edict of the Tithe", "Edicto del diezmo")
+    3 -> tr("Edict of Silence", "Edicto del silencio")
+    else -> tr("No edict in force", "Sin edicto vigente")
+}
+
+fun edictFavour(index: Int): String = when (index) {
+    1 -> tr("+15% damage", "+15% de dano")
+    2 -> tr("+25% cores", "+25% de nucleos")
+    3 -> tr("dash recharges 30% faster", "esquiva 30% mas rapida")
+    else -> ""
+}
+
+fun edictPrice(index: Int): String = when (index) {
+    1 -> tr("foes hit 10% harder", "enemigos pegan 10% mas")
+    2 -> tr("score -10%", "puntaje -10%")
+    3 -> tr("damage -8%", "dano -8%")
+    else -> ""
+}
+
+fun edictDamageMultiplier(): Float = when (courtEdict) {
+    1 -> 1.15
+    3 -> 0.92
+    else -> 1.0
+}
+
+fun edictCoreMultiplier(): Float = if (courtEdict == 2) { 1.25 } else { 1.0 }
+
+fun edictDashMultiplier(): Float = if (courtEdict == 3) { 0.70 } else { 1.0 }
+
+fun edictScoreMultiplier(): Float = if (courtEdict == 2) { 0.90 } else { 1.0 }
+
+// Court announcements ride the milestone banner (Rotfall has no
+// separate banner host call; the label + timer is the channel).
+fun courtBanner(text: String) {
+    milestoneLabel = text
+    milestoneTimer = 2.6
+}
+
+fun issueEdict(index: Int): Bool {
+    if (index < 1 || index > 3) { return false }
+    if (index == courtEdict) { return false }
+    val cost = if (edictsIssued == 0) { 0 } else { 4 }
+    if (courtFavor < cost) { return false }
+    courtFavor -= cost
+    courtEdict = index
+    edictsIssued += 1
+    courtBanner(edictName(index) + " — " + edictFavour(index))
+    playSound("edict", 0.9, 1.0)
+    emitEvent("edict", index)
+    achEdict = unlockAchievement(achEdict,
+        tr("Edict Bound", "Atado al edicto"))
+    return true
+}
+
+fun gainCourtFavor(amount: Int) {
+    courtFavor = max(0, courtFavor + amount)
+}
+
+fun spawnCourtBanner() {
+    val x = rngRange(140.0, config.arenaWidth - 140.0, "court")
+    val y = rngRange(140.0, config.arenaHeight - 140.0, "court")
+    val id = spawnEntity("banner", x, y, 44.0, 44.0)
+    setSprite(id, "court-banner")
+    setEntityData(id, "capture", 0.0)
+    courtBanner(tr("A court banner falls — hold the ring",
+        "Cae un estandarte — aguanta el anillo"))
+    playSound("banner-fall", 0.85, 0.95)
+    emitEvent("banner", bannersCaptured)
+}
+
+fun captureBanner(id: Int) {
+    despawnEntity(id)
+    bannersCaptured += 1
+    gainCourtFavor(6)
+    val pay = int(14 * edictCoreMultiplier())
+    cores += pay
+    coresEarned += pay
+    shieldCharges += 1
+    score += int(250 * edictScoreMultiplier())
+    courtBanner(tr("Banner held! +", "Estandarte alzado! +") + toString(pay) +
+        tr(" cores, +shield", " nucleos, +escudo"))
+    playSound("banner-held", 0.95, 1.15)
+    emitEvent("banner-captured", bannersCaptured)
+    achBanner = unlockAchievement(achBanner,
+        tr("Banner Held", "Estandarte alzado"))
+}
+
+fun spawnSkyMine() {
+    val x = rngRange(100.0, config.arenaWidth - 100.0, "court")
+    val y = rngRange(100.0, config.arenaHeight - 100.0, "court")
+    val id = spawnEntity("mine", x, y, 36.0, 36.0)
+    setSprite(id, "sky-mine")
+    setEntityData(id, "phase", rngRange(0.0, 6.28, "court"))
+    emitEvent("mine", minesDefused + minesHit)
+}
+
+fun courtLine(): String =
+    tr("Court favour ", "Favor de la Corte ") + toString(courtFavor) +
+        " · " + edictName(courtEdict) +
+        tr(" · banners ", " · estandartes ") + toString(bannersCaptured)
+
+fun startWave9Run() {
+    courtEdict = 0
+    bannerTimer = 30.0
+    mineTimer = 18.0
+    emitEvent("wave9-run", courtFavor)
+}
+
+fun updateWave9(dt: Float) {
+    if (wave < 4) { return }
+    if (!playerId.isAlive()) { return }
+    bannerTimer -= dt
+    if (bannerTimer <= 0.0 && entityCount("banner") == 0) {
+        bannerTimer = max(24.0, 44.0 - wave * 1.5)
+        spawnCourtBanner()
+    }
+    for (id in queryEntities("banner")) {
+        if (!entityAlive(id)) { continue }
+        if (entityDistance(id, playerId) < 84.0) {
+            val held = float(entityData(id, "capture") ?: 0.0) + dt
+            setEntityData(id, "capture", held)
+            if (held >= 2.5) { captureBanner(id) }
+        } else if (float(entityData(id, "capture") ?: 0.0) > 0.0) {
+            setEntityData(id, "capture",
+                max(0.0, float(entityData(id, "capture") ?: 0.0) - dt * 0.5))
+        }
+    }
+    if (wave >= 6) {
+        mineTimer -= dt
+        if (mineTimer <= 0.0 && entityCount("mine") < 3) {
+            mineTimer = max(10.0, 20.0 - wave * 0.6)
+            spawnSkyMine()
+        }
+    }
+    for (id in queryEntities("mine")) {
+        if (!entityAlive(id)) { continue }
+        val phase = float(entityData(id, "phase") ?: 0.0)
+        setPosition(id,
+            entityX(id) + sin(timeSeconds() * 1.6 + phase) * 30.0 * dt,
+            entityY(id) + cos(timeSeconds() * 1.2 + phase) * 22.0 * dt)
+        if (entityDistance(id, playerId) < 40.0) {
+            despawnEntity(id)
+            if (dashCooldown > dashCooldownNow() - 0.30) {
+                minesDefused += 1
+                gainCourtFavor(2)
+                score += int(180 * edictScoreMultiplier())
+                courtBanner(tr("Mine defused", "Mina desactivada"))
+                playSound("mine-defused", 0.9, 1.2)
+                emitEvent("mine-defused", minesDefused)
+                achMine = unlockAchievement(achMine,
+                    tr("Mine Runner", "Corredor de minas"))
+            } else {
+                minesHit += 1
+                hurtPlayer(16.0)
+                emitEvent("mine-hit", minesHit)
+            }
+        }
+    }
+    if (keyPressed("7")) { issueEdict(1) }
+    if (keyPressed("8")) { issueEdict(2) }
+    if (keyPressed("9")) { issueEdict(3) }
+}
+
+fun drawWave9Hud() {
+    for (id in queryEntities("banner")) {
+        val held = float(entityData(id, "capture") ?: 0.0) / 2.5
+        drawCircle(entityX(id), entityY(id), 84.0, "#33ffffff", 4)
+        drawCircle(entityX(id), entityY(id), 84.0 * held, "#66ffffff", 5)
+        drawRect(entityX(id) - 3.0, entityY(id) - 46.0, 6.0, 74.0,
+            "#ffffff", 6)
+        drawRect(entityX(id) + 3.0, entityY(id) - 46.0, 40.0, 25.0,
+            "#000000", 6)
+        drawText(entityX(id) + 9.0, entityY(id) - 28.0, "M3",
+            14.0, "#ffffff", 7)
+    }
+    for (id in queryEntities("mine")) {
+        val pulse = 0.8 + 0.2 * sin(timeSeconds() * 6.0 +
+            float(entityData(id, "phase") ?: 0.0))
+        drawCircle(entityX(id), entityY(id), 19.0 * pulse,
+            Palette.danger, 6)
+        drawCircle(entityX(id), entityY(id), 7.0, Palette.text, 7)
+    }
+    if (wave >= 4) {
+        drawText(20.0, 640.0, courtLine(), 14.0, Palette.muted, 20)
+        drawText(20.0, 662.0,
+            tr("Edicts 7/8/9: hunt · tithe · silence",
+                "Edictos 7/8/9: caceria · diezmo · silencio"),
+            13.0, Palette.muted, 20)
+    }
 }
 
 scene codex {
@@ -1535,7 +1770,11 @@ fun summary(): String {
         " contract=" + toString(contractKind) + ":" +
         toString(contractProgress) + "/" + toString(contractTarget) +
         " mods=" + toString(modPierce + modNova + modMagnet) +
-        " pylons=" + toString(pylonsCaptured)
+        " pylons=" + toString(pylonsCaptured) +
+        " court=" + toString(courtFavor) +
+        " edict=" + toString(courtEdict) +
+        " banners=" + toString(bannersCaptured) +
+        " mines=" + toString(minesDefused)
 }
 
 // ---------------------------------------------------------------------------
@@ -1668,7 +1907,7 @@ scene gameover {
 // ---------------------------------------------------------------------------
 
 fun boot() {
-    saveSetVersion(1)
+    saveSetVersion(2)
     sceneGo("menu")
     sceneEnter("menu")
 }
