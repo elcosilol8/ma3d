@@ -14,6 +14,7 @@ transcendentals may differ by ulps).
 | `audio.json` | Biquad coefficients/impulse, ADSR levels | tol 1e-12 / 1e-6 |
 | `net.json` | Reed-Solomon parity, packet codec, RTT, ack | exact; doubles tol 1e-9 |
 | `render.json` | Draw-list order/stats, LOD selection | exact |
+| `rotation.json` | Quaternions, inertia, OBB SAT (wave 9; no Kotlin counterpart yet) | tol 1e-5 vs independent Python math |
 
 ## Provenance
 

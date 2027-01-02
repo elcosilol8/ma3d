@@ -946,4 +946,183 @@ write("render.json", {
                       {"distance": 50.0, "radius": 1.0, "expected": 3},
                       {"distance": 500.0, "radius": 1.0, "expected": None}]},
 })
+# ---------------------------------------------------------------- rotation
+# Wave 9: rotation/torque/OBB has no Kotlin counterpart yet (the
+# Kotlin world is translation-only), so these vectors are an
+# independent Python implementation of the documented math
+# (Hamilton quaternions, 15-axis SAT, solid-body inertia). When
+# Kotlin grows rotation, the same file pins it.
+def quat_axis_angle(axis, angle):
+    length = math.sqrt(sum(a * a for a in axis))
+    s = math.sin(angle / 2) / length
+    return [axis[0] * s, axis[1] * s, axis[2] * s, math.cos(angle / 2)]
+
+def quat_mul_full(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+
+def quat_rotate(q, v):
+    # v' = q * (v,0) * q^-1 via explicit quaternion products.
+    p = quat_mul_full(q, [v[0], v[1], v[2], 0.0])
+    conj = [-q[0], -q[1], -q[2], q[3]]
+    r = quat_mul_full(p, conj)
+    return r[:3]
+
+def quat_slerp(a, b, t):
+    dot = sum(x * y for x, y in zip(a, b))
+    if dot < 0:
+        b = [-x for x in b]
+        dot = -dot
+    theta = math.acos(max(-1.0, min(1.0, dot)))
+    if theta < 1e-9:
+        return a
+    wa = math.sin((1 - t) * theta) / math.sin(theta)
+    wb = math.sin(t * theta) / math.sin(theta)
+    return [a[i] * wa + b[i] * wb for i in range(4)]
+
+rotation_cases = []
+for axis, angle, vector in [
+    ([0, 1, 0], math.pi / 2, [1, 0, 0]),
+    ([1, 2, 3], 1.234, [0.3, -0.7, 1.1]),
+    ([1, 0, 0], -0.5, [0, 1, 0]),
+    ([0.2, -0.9, 0.4], 2.9, [-2, 0.5, 3]),
+]:
+    q = quat_axis_angle(axis, angle)
+    rotation_cases.append({
+        "axis": axis, "angle": angle, "vector": vector,
+        "quat": q, "rotated": quat_rotate(q, vector),
+    })
+
+euler_cases = []
+for yaw, pitch, roll in [(0.7, -0.4, 1.9), (0.0, 0.0, 0.0), (-2.0, 1.2, 0.3)]:
+    q = quat_mul_full(
+        quat_mul_full(quat_axis_angle([0, 1, 0], yaw),
+                      quat_axis_angle([1, 0, 0], pitch)),
+        quat_axis_angle([0, 0, 1], roll))
+    euler_cases.append({
+        "yaw": yaw, "pitch": pitch, "roll": roll, "quat": q,
+        "rotatedX": quat_rotate(q, [1, 0, 0]),
+        "rotatedY": quat_rotate(q, [0, 1, 0]),
+    })
+
+slerp_cases = []
+for a_axis, a_angle, b_axis, b_angle, t in [
+    ([0, 0, 1], 0.0, [0, 0, 1], 2.0943951, 0.5),
+    ([0, 1, 0], 0.3, [1, 0, 0], -0.8, 0.25),
+]:
+    qa = quat_axis_angle(a_axis, a_angle)
+    qb = quat_axis_angle(b_axis, b_angle)
+    q = quat_slerp(qa, qb, t)
+    slerp_cases.append({
+        "a": qa, "b": qb, "t": t, "quat": q,
+        "rotatedX": quat_rotate(q, [1, 0, 0]),
+    })
+
+def inertia_box(mass, half):
+    k = mass / 3.0
+    x, y, z = half
+    return [k * (y * y + z * z), k * (x * x + z * z), k * (x * x + y * y)]
+
+def inertia_capsule(mass, radius, height):
+    vol_cyl = math.pi * radius * radius * height
+    vol_sph = 4.0 / 3.0 * math.pi * radius ** 3
+    density = mass / (vol_cyl + vol_sph)
+    m_cyl = density * vol_cyl
+    m_sph = density * vol_sph
+    axial = 0.5 * m_cyl * radius ** 2 + 0.4 * m_sph * radius ** 2
+    transverse = (m_cyl / 12.0 * (3 * radius ** 2 + height ** 2)
+                  + 0.4 * m_sph * radius ** 2
+                  + m_sph * (height / 2) ** 2)
+    return [transverse, axial, transverse]
+
+inertia_cases = [
+    {"kind": "box", "mass": 6.0, "halfExtents": [1, 1, 1],
+     "principal": inertia_box(6.0, [1, 1, 1])},
+    {"kind": "box", "mass": 3.0, "halfExtents": [2, 0.5, 0.25],
+     "principal": inertia_box(3.0, [2, 0.5, 0.25])},
+    {"kind": "sphere", "mass": 5.0, "radius": 2.0,
+     "principal": [0.4 * 5.0 * 4.0] * 3},
+    {"kind": "cylinderY", "mass": 2.0, "radius": 1.0, "height": 3.0,
+     "principal": [2.0 / 12.0 * (3.0 + 9.0), 0.5 * 2.0, 2.0 / 12.0 * (3.0 + 9.0)]},
+    {"kind": "capsuleY", "mass": 5.0, "radius": 0.5, "height": 3.0,
+     "principal": inertia_capsule(5.0, 0.5, 3.0)},
+]
+
+def obb_axes(quat):
+    return [quat_rotate(quat, axis) for axis in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
+
+def dot3(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+def cross3(a, b):
+    return [a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]]
+
+def projected_radius(obb, axis):
+    axes = obb_axes(obb["quat"])
+    return sum(abs(dot3(axes[i], axis)) * obb["halfExtents"][i] for i in range(3))
+
+def sat_obb(a, b):
+    axes_a = obb_axes(a["quat"])
+    axes_b = obb_axes(b["quat"])
+    delta = [a["center"][i] - b["center"][i] for i in range(3)]
+    candidates = list(axes_a) + list(axes_b)
+    for axis_a in axes_a:
+        for axis_b in axes_b:
+            candidates.append(cross3(axis_a, axis_b))
+    best = None
+    for axis in candidates:
+        length = math.sqrt(dot3(axis, axis))
+        if length < 1e-9:
+            continue
+        unit = [x / length for x in axis]
+        overlap = (projected_radius(a, unit) + projected_radius(b, unit)
+                   - abs(dot3(delta, unit)))
+        if overlap <= 0:
+            return None
+        if best is None or overlap < best[1]:
+            sign = 1.0 if dot3(delta, unit) >= 0 else -1.0
+            best = ([x * sign for x in unit], overlap)
+    return {"normal": best[0], "depth": best[1]}
+
+def obb(center, half, axis, angle):
+    return {"center": center, "halfExtents": half,
+            "quat": quat_axis_angle(axis, angle)}
+
+sat_cases = []
+for a, b in [
+    (obb([0, 0, 0], [0.5, 0.5, 0.5], [0, 1, 0], 0.0),
+     obb([0.75, 0, 0], [0.5, 0.5, 0.5], [0, 1, 0], 0.0)),
+    (obb([0, 0, 0], [0.5, 0.5, 0.5], [0, 1, 0], 0.0),
+     obb([2.0, 0, 0], [0.5, 0.5, 0.5], [0, 1, 0], 0.0)),
+    (obb([0, 0, 0], [0.5, 0.5, 0.5], [0, 1, 0], 0.0),
+     obb([1.1, 0, 0], [0.5, 0.5, 0.5], [0, 0, 1], math.pi / 4)),
+    (obb([0, 0.9, 0], [0.5, 0.5, 0.5], [0, 1, 0], 0.0),
+     obb([0, 0, 0], [0.5, 0.5, 0.5], [0, 1, 0], 0.0)),
+    (obb([0, 0, 0], [1.0, 0.3, 0.3], [0, 1, 0], 0.6),
+     obb([0.8, 0.4, 0.2], [0.4, 0.4, 0.4], [1, 0, 0], 0.4)),
+    (obb([0, 0, 0], [0.5, 0.5, 0.5], [1, 1, 0], 0.7),
+     obb([0.9, 0.9, 0], [0.5, 0.5, 0.5], [0, 1, 1], -0.5)),
+]:
+    sat_cases.append({"a": a, "b": b, "expected": sat_obb(a, b)})
+
+write("rotation.json", {
+    "system": "rotation",
+    "kotlinSource": "none yet (Kotlin world is translation-only); "
+                    "independent Python implementation of the documented math",
+    "rustCrate": "ma3d-physics (rotation, rigid6, cascade)",
+    "comparison": "f64 reference vs f32 implementation, tolerance 1e-5",
+    "axisAngle": rotation_cases,
+    "eulerYxz": euler_cases,
+    "slerp": slerp_cases,
+    "inertia": inertia_cases,
+    "satObb": sat_cases,
+})
 print("done")
