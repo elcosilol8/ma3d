@@ -79,3 +79,22 @@ so recorded replays keep their meaning.
 
 The endless summary line reports `ghost=` and `ghostBeaten=` so
 headless autopilot runs show the race state without a HUD.
+
+## Wave 8 — ten worlds
+
+The campaign is now forty levels in ten worlds, adding Echo Deep
+(below the rifts) and Oathbound Dawn (where the oaths point). New
+levels reuse proven switch-bridge / crate-key-door / combo
+geometries, so the autopilot solvability contract holds by
+construction; star gates rise to 66. The Rotlang menus show all 40
+levels and 10 world nodes, EN/ES.
+
+Puzzle Endless groups rooms into the same ten worlds of five, each
+with a rule and a signature room feature in Rotlang: gravity wells,
+ember vents, ice, updrafts, lantern dark, conveyors, star shards,
+echo spawns and an oath shrine. Past world 10 the descent loops
+with a depth tier. W in the menu opens the ten-world map. Save v5
+migrates v4.
+Clearing a world with no unshielded hit pays a flawless-mastery
+bonus (score + coins + achievement), tracked in the save and the
+run summary as `worldsMastered`.
