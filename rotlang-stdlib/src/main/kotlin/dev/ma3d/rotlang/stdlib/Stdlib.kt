@@ -45,6 +45,7 @@ public object RotlangStdlib {
         docs += registerPersistentLib(registry)
         docs += registerTimeZoneLib(registry)
         docs += registerGameMathDeepLib(registry)
+        docs += registerWave9HostApi(registry, GameAchievements(), GameLocalization())
         return docs.sortedWith(compareBy({ it.category }, { it.name }))
     }
 

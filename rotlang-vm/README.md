@@ -121,7 +121,8 @@ fun tick(dt: Float): Float {
 `rotlang-stdlib` ships Rotlang modules a game imports by name —
 `std/result`, `std/seq`, `std/async`, `std/option`, `std/math`,
 `std/text`, `std/grid`, `std/easing`, `std/vec`, `std/random`,
-`std/color`, `std/fsm`, `std/timer`, `std/inventory` — typed with generics, pure and
+`std/color`, `std/fsm`, `std/timer`, `std/inventory`, `std/hex`, `std/quest`,
+`std/dialogue`, `std/save`, `std/turn`, `std/behavior` — typed with generics, pure and
 deterministic, running identically on the VM and through linked
 AOT export. Combinators that take closures live there, not in host
 functions, because a host function cannot invoke a script closure:
@@ -131,3 +132,16 @@ explicit (`{value, rng}` draws) so replays reproduce exactly;
 are typed error results; `std/color` parses hex as a typed result.
 The LSP resolves members against declared types for completion,
 hover, signature help, definition and did-you-mean quick fixes.
+
+
+Wave 9 tooling: `RotlangProgramAnalysis` (call graph, transitive effect/
+purity inference, recursion cycles, complexity metrics and findings the
+checker does not report), `RotlangRefactor` (organize imports, extract/
+inline variable, flip if/else, compound assignments, rename validation as
+LSP text edits), `RotlangDebugAnalysis` (stop diffs, watch timelines, hot
+lines, call-stack reconstruction and first-divergence between two recorded
+runs for replay desync hunting), `RotlangBytecodeVerifier` (operand bounds
+plus stack-depth abstract interpretation over the CFG) and
+`AotConformance` (construct census, subset coverage and a VM-vs-AOT
+differential corpus harness). The stdlib host API also gained achievements
+(`ach*`) and localization (`loc*`) with locale fallback and plurals.
