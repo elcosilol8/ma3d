@@ -22,6 +22,7 @@ toolchain reference; read honest limits before believing any of it.
 | [Threat model](threat-model.md) | [Modelo de amenazas](es/modelo-amenazas.md) | Sandbox, importers, signed packages |
 | [Honest limits](honest-limits.md) | [Límites honestos](es/limites-honestos.md) | What Ma3d does not do yet, per wave |
 | [Migration notes](migration-notes.md) | [Notas de migración](es/notas-migracion.md) | Contract changes across phases and waves |
+| [Wave 9](wave9.md) | [Oleada 9](es/oleada9.md) | The Ashen Court in every flagship, quality gates |
 
 ## Decisions
 
