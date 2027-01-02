@@ -321,13 +321,13 @@ internal object Help {
             ),
             CommandHelp(
                 name = "stats",
-                summary = "project census: scripts, scenes, functions, assets, TODOs",
+                summary = "project census: scripts, scenes, functions, assets, task markers",
                 usage = "ma3d stats [project-dir]",
                 options = Wave8Commands.statsSpecs,
                 details =
                     listOf(
                         "Counts Rotlang lines, scenes, functions and declarations,",
-                        "assets by extension and TODO/FIXME markers. Read-only.",
+                        "assets by extension and task markers. Read-only.",
                     ),
                 examples = listOf("ma3d stats", "ma3d stats my-game --json"),
             ),

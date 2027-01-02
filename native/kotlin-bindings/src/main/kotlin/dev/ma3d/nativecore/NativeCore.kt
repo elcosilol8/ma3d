@@ -212,7 +212,7 @@ public class NativeCore private constructor(
         private external fun nativeAbiVersion(): Int
 
         @JvmStatic
-        internal external fun nativeLastError(): String
+        public external fun nativeLastError(): String
 
         @JvmStatic
         private external fun nativeCrc32(data: ByteArray): Int
@@ -255,19 +255,19 @@ public class NativeCore private constructor(
         private external fun nativeEcsCreate(): Long
 
         @JvmStatic
-        internal external fun nativeBiquadProcess(
+        public external fun nativeBiquadProcess(
             handle: Long,
             buffer: FloatArray,
         ): Int
 
         @JvmStatic
-        internal external fun nativeBiquadDestroy(handle: Long)
+        public external fun nativeBiquadDestroy(handle: Long)
 
         @JvmStatic
-        internal external fun nativePhysicsDestroy(handle: Long)
+        public external fun nativePhysicsDestroy(handle: Long)
 
         @JvmStatic
-        internal external fun nativePhysicsAddSphere(
+        public external fun nativePhysicsAddSphere(
             handle: Long,
             x: Float,
             y: Float,
@@ -279,7 +279,7 @@ public class NativeCore private constructor(
         ): Int
 
         @JvmStatic
-        internal external fun nativePhysicsAddStaticPlane(
+        public external fun nativePhysicsAddStaticPlane(
             handle: Long,
             normalX: Float,
             normalY: Float,
@@ -290,7 +290,7 @@ public class NativeCore private constructor(
         ): Int
 
         @JvmStatic
-        internal external fun nativePhysicsStep(handle: Long): Int
+        public external fun nativePhysicsStep(handle: Long): Int
 
         @JvmStatic
         private external fun nativeLz4Compress(data: ByteArray): ByteArray?
@@ -299,25 +299,25 @@ public class NativeCore private constructor(
         private external fun nativeLz4Decompress(data: ByteArray): ByteArray?
 
         @JvmStatic
-        internal external fun nativePhysicsAddSpheresBatch(
+        public external fun nativePhysicsAddSpheresBatch(
             handle: Long,
             data: FloatArray,
         ): IntArray?
 
         @JvmStatic
-        internal external fun nativePhysicsStepN(
+        public external fun nativePhysicsStepN(
             handle: Long,
             count: Int,
         ): Int
 
         @JvmStatic
-        internal external fun nativePhysicsBodyStates(
+        public external fun nativePhysicsBodyStates(
             handle: Long,
             out: FloatArray,
         ): Int
 
         @JvmStatic
-        internal external fun nativePhysicsSetSleeping(
+        public external fun nativePhysicsSetSleeping(
             handle: Long,
             enabled: Int,
             linearSpeedThreshold: Float,
@@ -326,32 +326,32 @@ public class NativeCore private constructor(
         ): Int
 
         @JvmStatic
-        internal external fun nativePhysicsWakeBody(
+        public external fun nativePhysicsWakeBody(
             handle: Long,
             bodyId: Int,
         ): Int
 
         @JvmStatic
-        internal external fun nativePhysicsLastStepStats(handle: Long): IntArray?
+        public external fun nativePhysicsLastStepStats(handle: Long): IntArray?
 
         @JvmStatic
-        internal external fun nativePhysicsStateHash(handle: Long): Long
+        public external fun nativePhysicsStateHash(handle: Long): Long
 
         @JvmStatic
-        internal external fun nativeEcsDestroy(handle: Long)
+        public external fun nativeEcsDestroy(handle: Long)
 
         @JvmStatic
-        internal external fun nativeEcsRegisterComponent(
+        public external fun nativeEcsRegisterComponent(
             handle: Long,
             name: String,
             size: Int,
         ): Int
 
         @JvmStatic
-        internal external fun nativeEcsCreateEntity(handle: Long): Int
+        public external fun nativeEcsCreateEntity(handle: Long): Int
 
         @JvmStatic
-        internal external fun nativeEcsSetComponent(
+        public external fun nativeEcsSetComponent(
             handle: Long,
             entity: Int,
             component: Int,
@@ -359,23 +359,23 @@ public class NativeCore private constructor(
         ): Int
 
         @JvmStatic
-        internal external fun nativeEcsGetComponent(
+        public external fun nativeEcsGetComponent(
             handle: Long,
             entity: Int,
             component: Int,
         ): ByteArray?
 
         @JvmStatic
-        internal external fun nativeEcsDestroyEntity(
+        public external fun nativeEcsDestroyEntity(
             handle: Long,
             entity: Int,
         ): Int
 
         @JvmStatic
-        internal external fun nativeEcsEntityCount(handle: Long): Int
+        public external fun nativeEcsEntityCount(handle: Long): Int
 
         @JvmStatic
-        internal external fun nativeEcsAdvanceTick(handle: Long): Int
+        public external fun nativeEcsAdvanceTick(handle: Long): Int
     }
 }
 
