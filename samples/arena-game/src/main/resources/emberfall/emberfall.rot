@@ -28,6 +28,13 @@
 // preserved (same seed + inputs => same hash); hash *values* changed
 // deliberately because the new systems are part of the simulation.
 //
+// Wave 8 adds Act III, the Oathbound Deep: six oaths (buff + curse),
+// the shard forge, set bonuses, a deterministic contract every night,
+// ember rifts, the Emberlord's echo rematch ladder, companion bond
+// quests and journal entries 31-42 — all in this file, save v6.
+// Inventory (V) gained a fourth tab: oaths & forge (1-6 swear,
+// 7/8/9 forge, 0 call the echo).
+//
 // Hot reload: `val` tuning below takes the new value on reload while every
 // `var` global (run state) and every host entity is preserved, so a designer
 // can retune the boss mid-fight without losing the fight.
@@ -552,6 +559,9 @@ fun xpForNextLevel(): Int = int(xpForLevel(heroLevel * 1.0, 90.0, 1.45))
 fun damageMultiplier(): Float {
     var multiplier = 1.0 + tEmberEdge * 0.08
     if (mightTimer > 0.0) { multiplier = multiplier * 1.25 }
+    // Wave 8: oath, forge and set bonuses ride the same multiplier.
+    multiplier = multiplier * oathDamageMultiplier() * setDamageMultiplier()
+    multiplier = multiplier + forgeDamageBonus() / 100.0
     return multiplier
 }
 
@@ -561,7 +571,8 @@ fun swordDamage(): Float =
 
 fun armorPoints(): Float =
     6.0 + (armorTier - 1) * 9.0 + (heroLevel - 1) * 1.5 +
-        tWardSkin * 4.0 + runeStone * 3.0 + gearArmorBonus()
+        tWardSkin * 4.0 + runeStone * 3.0 + gearArmorBonus() +
+        oathArmorBonus() + forgeArmorBonus() + setArmorBonus()
 
 fun boltDamage(distance: Float): Float {
     val base = (26.0 + (heroLevel - 1) * 3.0 + (swordTier - 1) * 2.0) *
@@ -575,6 +586,7 @@ fun maxManaNow(): Float = maxMana + tFlowWell * 15.0
 fun manaRegenNow(): Float {
     var regen = manaRegenPerSecond + tFlowWell * 2.0
     if (weather == 4) { regen = regen * 1.6 }
+    regen = regen * oathManaRegenMultiplier()
     return regen
 }
 
@@ -591,10 +603,11 @@ fun heroSpeedNow(): Float {
 fun dashCooldownNow(): Float {
     var cooldown = dashCooldownSeconds * (1.0 - tFlowBoots * 0.08)
     if (swiftTimer > 0.0) { cooldown = cooldown * 0.55 }
-    return max(0.35, cooldown)
+    return max(0.35, cooldown * oathDashMultiplier())
 }
 
-fun critChanceNow(): Float = critChance + tFlowEcho * 0.02 + gearCritBonus()
+fun critChanceNow(): Float = critChance + tFlowEcho * 0.02 + gearCritBonus() +
+    oathCritBonus() + forgeCritBonus() + setCritBonus()
 
 fun comboWindowNow(): Float = comboWindowSeconds + tFlowEcho * 0.25
 
@@ -923,6 +936,7 @@ fun applyReward(player: Int, reward: Reward) {
             emitEvent("shard", shards)
             advanceQuest(0, reward.amount)
             advanceBounty(2, "", reward.amount)
+        advanceContractShard(reward.amount)
         }
         is Mana -> {
             if (player == 1) { mana1 = min(maxManaNow(), mana1 + reward.amount) }
@@ -1111,7 +1125,8 @@ fun talkToElder(player: Int) {
 // The Elder's prices breathe: later nights and repeat purchases push
 // them up, so gold keeps its value across a long run.
 fun shopPriceMultiplier(): Float =
-    (1.0 + (night - 1) * 0.07 + shopPurchases * 0.015) * factionDiscount()
+    (1.0 + (night - 1) * 0.07 + shopPurchases * 0.015) * factionDiscount() *
+        oathShopMultiplier()
 
 fun priced(base: Int): Int = int(base * shopPriceMultiplier() + 0.5)
 
@@ -1379,10 +1394,13 @@ fun killFoe(id: Int, sourcePlayer: Int) {
     val xp = id.dataInt("xp", 10)
     val foeGold = id.dataInt("gold", 3)
     val wasBoss = hasTag(id, "boss")
+    val wasRift = id.dataInt("rift", 0) == 1
+    val wasEcho = id.dataInt("echo", 0) > 0
     despawnEntity(id)
     kills += 1
-    gold += foeGold + titleGoldBonus()
-    goldEarnedTotal += foeGold + titleGoldBonus()
+    val killGold = int((foeGold + titleGoldBonus()) * oathGoldMultiplier())
+    gold += killGold
+    goldEarnedTotal += killGold
     if (kind == "HEXER") { hexersSlain += 1 }
     advanceBounty(1, kind, 1)
     emitEvent("kill", kills)
@@ -1404,6 +1422,7 @@ fun killFoe(id: Int, sourcePlayer: Int) {
     }
     onFoeKilledWave7(kind, at, eliteAffix, wasBoss)
     onFoeKilledAct2(kind, at, eliteAffix, wasBoss, ash)
+    onFoeKilledWave8(kind, at, eliteAffix, wasBoss, wasRift, wasEcho)
 }
 
 fun hurtHero(player: Int, rawAmount: Float) {
@@ -1412,7 +1431,8 @@ fun hurtHero(player: Int, rawAmount: Float) {
     if (invuln > 0.0) { return }
     val id = heroId(player)
     if (!id.isAlive()) { return }
-    var amount = rawAmount * armorMitigation(armorPoints(), 55.0)
+    var amount = rawAmount * armorMitigation(armorPoints(), 55.0) *
+        oathDamageTakenMultiplier()
     if (guardTimer > 0.0) { amount = amount * 0.7 }
     // Ward Aegis: a regenerating bubble absorbs before health is touched.
     if (player == 1) {
@@ -1491,7 +1511,8 @@ fun downHero(player: Int) {
 fun reviveHero(player: Int) {
     val id = heroId(player)
     if (player == 1) { downed1 = 0 } else { downed2 = 0 }
-    setHealth(id, entityMaxHealth(id) * reviveHealthFraction)
+    setHealth(id, entityMaxHealth(id) *
+        if (oath == 6) { 0.70 } else { reviveHealthFraction })
     setSprite(id, if (player == 1) { "hero-ember" } else { "hero-frost" })
     if (player == 1) { invuln1 = 1.6 } else { invuln2 = 1.6 }
     revives += 1
@@ -1517,11 +1538,12 @@ fun usePotion(player: Int) {
     }
     potions -= 1
     potionsUsed += 1
-    healEntity(id, potionHeal)
+    healEntity(id, potionHeal * oathPotionMultiplier())
     // A potion also cleanses poison and burn: co-op utility.
     setEntityData(id, "poison", 0.0)
     setEntityData(id, "burn", 0.0)
-    floatText(id.pos(), "+" + toString(int(potionHeal)), Palette.health)
+    floatText(id.pos(), "+" + toString(int(potionHeal * oathPotionMultiplier())),
+        Palette.health)
     playSound("potion", 0.85, 1.0)
     emitEvent("potion", player)
     burst(id.pos(), 12, "heal-particle", 110.0)
@@ -1930,7 +1952,7 @@ fun updateShrineChannel(dt: Float) {
         return
     }
     // Two flames channel twice as fast: the quest teaches co-op.
-    shrineProgress += dt * channelers * 1.0
+    shrineProgress += dt * channelers * oathShrineMultiplier()
     if (rngChance(0.5, "fx")) {
         burst(shrineId.pos(), 3, "shrine-particle", 120.0)
     }
@@ -2545,7 +2567,7 @@ fun defeat() {
 }
 
 fun saveGame(): String {
-    saveSetVersion(5)
+    saveSetVersion(6)
     saveSet("gold", gold)
     saveSet("shards", shards)
     saveSet("kills", kills)
@@ -2675,6 +2697,29 @@ fun saveGame(): String {
     saveSet("achUltimate", achUltimate)
     saveSet("achCompanionBond", achCompanionBond)
     saveSet("achCaravanFriend", achCaravanFriend)
+    // Wave-8 state (v6): oath, forge tiers, contract, rift/echo/bond
+    // meta. Older saves load oathless and unforged, by design.
+    saveSet("oath", oath)
+    saveSet("oathsSworn", oathsSworn)
+    saveSet("forgeWeapon", forgeWeapon)
+    saveSet("forgeArmor", forgeArmor)
+    saveSet("forgeTrinket", forgeTrinket)
+    saveSet("forgeCount", forgeCount)
+    saveSet("rerollsDone", rerollsDone)
+    saveSet("contractsDone", contractsDone)
+    saveSet("contractsFailed", contractsFailed)
+    saveSet("riftsClosed", riftsClosed)
+    saveSet("echoTier", echoTier)
+    saveSet("echoesSlain", echoesSlain)
+    saveSet("echoBestTier", echoBestTier)
+    saveSet("bondQuestsDone", bondQuestsDone)
+    saveSet("achOathbound", achOathbound)
+    saveSet("achForgeMaster", achForgeMaster)
+    saveSet("achContractor", achContractor)
+    saveSet("achRiftCloser", achRiftCloser)
+    saveSet("achEchoSlayer", achEchoSlayer)
+    saveSet("achBonded", achBonded)
+    saveSet("achSetBonus", achSetBonus)
     persistSet("bestNight", bestNight)
     persistSet("victories", victories)
     return saveExport()
@@ -2685,7 +2730,7 @@ fun loadGame(text: String): Bool {
     // Migration: v1 predates co-op tiers, v2 predates talents/crafting/
     // bounties/achievements/settings. Every new key has a default below,
     // so old saves load as a fresh-but-progressed party instead of failing.
-    migratedFromVersion = if (saveHas("act")) { 5 } else if (saveHas("gearWeapon")) { 4 } else if (saveHas("tEmberEdge")) { 3 } else if (saveHas("questState")) { 2 } else { 1 }
+    migratedFromVersion = if (saveHas("oath")) { 6 } else if (saveHas("act")) { 5 } else if (saveHas("gearWeapon")) { 4 } else if (saveHas("tEmberEdge")) { 3 } else if (saveHas("questState")) { 2 } else { 1 }
     if (migratedFromVersion < 4) {
         emitEvent("save-migrated", migratedFromVersion)
     }
@@ -2811,6 +2856,27 @@ fun loadGame(text: String): Bool {
     achUltimate = int(saveGet("achUltimate", 0))
     achCompanionBond = int(saveGet("achCompanionBond", 0))
     achCaravanFriend = int(saveGet("achCaravanFriend", 0))
+    oath = int(saveGet("oath", 0))
+    oathsSworn = int(saveGet("oathsSworn", 0))
+    forgeWeapon = int(saveGet("forgeWeapon", 0))
+    forgeArmor = int(saveGet("forgeArmor", 0))
+    forgeTrinket = int(saveGet("forgeTrinket", 0))
+    forgeCount = int(saveGet("forgeCount", 0))
+    rerollsDone = int(saveGet("rerollsDone", 0))
+    contractsDone = int(saveGet("contractsDone", 0))
+    contractsFailed = int(saveGet("contractsFailed", 0))
+    riftsClosed = int(saveGet("riftsClosed", 0))
+    echoTier = int(saveGet("echoTier", 0))
+    echoesSlain = int(saveGet("echoesSlain", 0))
+    echoBestTier = int(saveGet("echoBestTier", 0))
+    bondQuestsDone = int(saveGet("bondQuestsDone", 0))
+    achOathbound = int(saveGet("achOathbound", 0))
+    achForgeMaster = int(saveGet("achForgeMaster", 0))
+    achContractor = int(saveGet("achContractor", 0))
+    achRiftCloser = int(saveGet("achRiftCloser", 0))
+    achEchoSlayer = int(saveGet("achEchoSlayer", 0))
+    achBonded = int(saveGet("achBonded", 0))
+    achSetBonus = int(saveGet("achSetBonus", 0))
     shield1 = aegisCapacity()
     shield2 = aegisCapacity()
     setMasterVolume(masterVolumeSetting)
@@ -5129,7 +5195,7 @@ fun journalTitle(entry: Int): String = when (entry) {
     28 -> tr("Shrine Trials", "Pruebas del santuario")
     29 -> tr("Transmutation", "Transmutacion")
     30 -> tr("Two Flames, One Nova", "Dos llamas, una nova")
-    else -> tr("Blank page", "Pagina en blanco")
+    else -> journalTitleWave8(entry)
 }
 
 fun journalBody(entry: Int): String = when (entry) {
@@ -5163,13 +5229,13 @@ fun journalBody(entry: Int): String = when (entry) {
     29 -> tr("Three pieces become one better piece. The satchel is an alchemist with a lid.", "Tres piezas se vuelven una mejor. La mochila es un alquimista con tapa.")
     30 -> tr("When both flames agree, the room remembers the sun. Save the nova for the peak.", "Cuando ambas llamas acuerdan, la sala recuerda el sol. Guarden la nova para el pico.")
     18 -> tr("Dawn is not a place. It is two heroes still standing when the night runs out of ideas.", "El alba no es un lugar. Son dos heroes de pie cuando la noche se queda sin ideas.")
-    else -> ""
+    else -> journalBodyWave8(entry)
 }
 
 
 // --- Journal ------------------------------------------------------------------
 
-fun journalEntryCount(): Int = 30
+fun journalEntryCount(): Int = 42
 
 fun unlockJournalEntry(entry: Int) {
     if (entry > journalUnlocked && entry <= journalEntryCount()) {
@@ -5690,7 +5756,7 @@ fun onFoeKilledAct2(kind: String, at: Vec2, eliteAffix: Int,
         }
     }
     maybeDropRelic(kind, eliteAffix, at)
-    if (wasBoss) { onBossKilledAct2() }
+    if (wasBoss && echoActive == 0) { onBossKilledAct2() }
 }
 
 fun updateAct2Systems(dt: Float) {
@@ -5946,6 +6012,7 @@ fun updateShrineTrial(dt: Float) {
 // --- Wave-7 per-tick update, kill hook, run lifecycle -------------------------
 
 fun updateWave7Systems(dt: Float) {
+    updateWave8Systems(dt)
     updateAct2Systems(dt)
     updateDirector(dt)
     updateMutator(dt)
@@ -6005,6 +6072,7 @@ fun startWave7Run() {
     say("Elder Maren", factionDialogue())
     emitEvent("wave7-run", wingIndex)
     startAct2Run()
+    startWave8Run()
     if (wingIndex >= 0) {
         achWingWalker = unlockAchievement(achWingWalker,
             tr("Wing Walker", "Caminante de alas"))
@@ -6042,6 +6110,7 @@ fun drawWave7Hud() {
             tr("THREAT", "AMENAZA"), 13.0, Palette.danger, 25)
     }
     drawAct2Hud()
+    drawWave8Hud()
 }
 
 fun drawGearLine(slot: Int, x: Float, y: Float) {
@@ -6061,6 +6130,884 @@ fun drawGearLine(slot: Int, x: Float, y: Float) {
         Palette.muted, 42)
 }
 
+// ---------------------------------------------------------------------------
+// Wave 8 — Act III, the Oathbound Deep. The relics pin the fire, but the
+// deep answers with oaths: the party swears one of six oaths (a buff and
+// a curse in the same breath), forges equipped gear with shards, signs a
+// deterministic contract every night, closes ember rifts before they
+// spill, and can call the Emberlord's echo back at rising tiers. Every
+// system below is Rotlang; Kotlin only reports the globals. Save v6
+// carries the new state; older saves load with no oath sworn, an unforged
+// party and a fresh contract — the same migration rule as always.
+// ---------------------------------------------------------------------------
+
+// Oaths: 0 none, 1 Ember, 2 Ward, 3 Flow, 4 Greed, 5 Glass, 6 Twins.
+// One oath at a time; re-swearing costs gold and is only done from the
+// inventory (V, fourth tab), so the choice is deliberate, never a reflex.
+var oath = 0
+var oathsSworn = 0
+var oathKills = 0
+
+// Forge: each equipped slot carries a forge tier 0..5. Forging spends
+// shards and gold; the tier feeds damage/armor/crit through the same
+// party-wide functions talents and gear already feed.
+var forgeWeapon = 0
+var forgeArmor = 0
+var forgeTrinket = 0
+var forgeCount = 0
+
+// Night contract: one deterministic job per night, generated from the
+// night number alone (no RNG stream is consumed, so replays agree).
+// Kinds: 1 cull a foe kind, 2 elites, 3 shards, 4 flawless (no hero
+// downed), 5 rift, 6 gold earned. State: 0 none, 1 active, 2 done,
+// 3 failed.
+var contractKind = 0
+var contractFoe = ""
+var contractTarget = 0
+var contractProgress = 0
+var contractState = 0
+var contractNight = 0
+var contractsDone = 0
+var contractsFailed = 0
+var contractGoldAtStart = 0
+var contractDownedAtStart = 0
+
+// Ember rifts: a tear opens somewhere in the dungeon, spills a pack
+// over time and pays out when every rift-spawned foe is dead. One rift
+// at a time; the timer between rifts shrinks as nights deepen.
+var riftState = 0
+var riftX = 640.0
+var riftY = 400.0
+var riftTimer = 55.0
+var riftSpawnTimer = 0.0
+var riftSpawned = 0
+var riftKilled = 0
+var riftQuota = 0
+var riftsClosed = 0
+var riftsOpened = 0
+
+// The Emberlord's echo: a rematch ladder. Each echo tier scales the
+// boss and pays a named reward; the ladder is the Act III endgame for
+// parties who pinned the fire and want it to push back.
+var echoTier = 0
+var echoActive = 0
+var echoesSlain = 0
+var echoBestTier = 0
+
+// Companion bond quests: three milestones the sprite asks for itself.
+var bondQuest = 0
+var bondProgress = 0
+var bondQuestsDone = 0
+
+// Wave-8 achievements (meta, like every earlier set).
+var achOathbound = 0
+var achForgeMaster = 0
+var achContractor = 0
+var achRiftCloser = 0
+var achEchoSlayer = 0
+var achBonded = 0
+var achSetBonus = 0
+
+// --- Oaths -------------------------------------------------------------------
+
+fun oathName(index: Int): String = when (index) {
+    1 -> tr("Oath of Embers", "Juramento de brasas")
+    2 -> tr("Oath of the Ward", "Juramento de la guardia")
+    3 -> tr("Oath of Flow", "Juramento del flujo")
+    4 -> tr("Oath of Greed", "Juramento de la codicia")
+    5 -> tr("Oath of Glass", "Juramento de cristal")
+    6 -> tr("Oath of Twins", "Juramento de gemelos")
+    else -> tr("No oath sworn", "Sin juramento")
+}
+
+fun oathBuff(index: Int): String = when (index) {
+    1 -> tr("+18% party damage, burn lasts longer",
+        "+18% dano del grupo, la quemadura dura mas")
+    2 -> tr("+14 armor, shrine channels 40% faster",
+        "+14 armadura, el santuario canaliza 40% mas rapido")
+    3 -> tr("+35% mana regen, dash recharges 25% faster",
+        "+35% regeneracion de mana, dash 25% mas rapido")
+    4 -> tr("+30% gold from every source",
+        "+30% oro de toda fuente")
+    5 -> tr("+30% damage and +10% crit",
+        "+30% dano y +10% critico")
+    6 -> tr("Revives are instant and heal to 70%",
+        "Revivir es instantaneo y cura al 70%")
+    else -> tr("Swear one: a buff and a curse together",
+        "Juren uno: una bendicion y una maldicion juntas")
+}
+
+fun oathCurse(index: Int): String = when (index) {
+    1 -> tr("Heroes take +10% contact damage",
+        "Los heroes reciben +10% dano de contacto")
+    2 -> tr("-10% party damage", "-10% dano del grupo")
+    3 -> tr("Potions heal 30% less", "Las pociones curan 30% menos")
+    4 -> tr("Shop prices +25%", "Precios de tienda +25%")
+    5 -> tr("Heroes take +25% all damage",
+        "Los heroes reciben +25% de todo dano")
+    6 -> tr("If one hero is downed, the other bleeds too",
+        "Si un heroe cae, el otro sangra tambien")
+    else -> tr("The deep is patient", "La profundidad es paciente")
+}
+
+fun oathLore(index: Int): String = when (index) {
+    1 -> tr("Maren: \"Fire keeps its promises by burning the fine print.\"",
+        "Maren: \"El fuego cumple quemando la letra chica.\"")
+    2 -> tr("The wardens swore this one standing in the shrine doorway.",
+        "Los guardianes juraron este de pie en la puerta del santuario.")
+    3 -> tr("Flow heroes never stop moving. The deep hates that.",
+        "Los heroes del flujo nunca paran. La profundidad lo odia.")
+    4 -> tr("The Ash Court applauds, slowly, with somebody else's hands.",
+        "La Corte de ceniza aplaude, lento, con manos ajenas.")
+    5 -> tr("Glass heroes are honest: everything about them can break.",
+        "Los heroes de cristal son honestos: todo en ellos puede romperse.")
+    6 -> tr("Two flames, one promise. The oldest law, sworn out loud.",
+        "Dos llamas, una promesa. La ley mas antigua, jurada en voz alta.")
+    else -> tr("The page is blank because the choice is yours.",
+        "La pagina esta en blanco porque la eleccion es suya.")
+}
+
+fun oathDamageMultiplier(): Float = when (oath) {
+    1 -> 1.18
+    2 -> 0.90
+    5 -> 1.30
+    else -> 1.0
+}
+
+fun oathArmorBonus(): Float = if (oath == 2) { 14.0 } else { 0.0 }
+
+fun oathCritBonus(): Float = if (oath == 5) { 0.10 } else { 0.0 }
+
+fun oathGoldMultiplier(): Float = if (oath == 4) { 1.30 } else { 1.0 }
+
+fun oathDamageTakenMultiplier(): Float = when (oath) {
+    1 -> 1.10
+    5 -> 1.25
+    else -> 1.0
+}
+
+fun oathManaRegenMultiplier(): Float = if (oath == 3) { 1.35 } else { 1.0 }
+
+fun oathDashMultiplier(): Float = if (oath == 3) { 0.75 } else { 1.0 }
+
+fun oathPotionMultiplier(): Float = if (oath == 3) { 0.70 } else { 1.0 }
+
+fun oathShopMultiplier(): Float = if (oath == 4) { 1.25 } else { 1.0 }
+
+fun oathShrineMultiplier(): Float = if (oath == 2) { 1.40 } else { 1.0 }
+
+fun oathBurnMultiplier(): Float = if (oath == 1) { 1.50 } else { 1.0 }
+
+// Re-swearing is priced so the oath is a build decision, not a toggle
+// flipped per fight. The first oath of a run is free.
+fun oathReswearCost(): Int = if (oathsSworn == 0) { 0 } else { 60 + oathsSworn * 25 }
+
+fun swearOath(index: Int): Bool {
+    if (index < 1 || index > 6) { return false }
+    if (index == oath) { return false }
+    val cost = oathReswearCost()
+    if (gold < cost) {
+        banner(tr("Not enough gold to re-swear (", "Oro insuficiente (") +
+            toString(cost) + "g)")
+        playSound("denied", 0.7, 0.9)
+        return false
+    }
+    gold -= cost
+    oath = index
+    oathsSworn += 1
+    oathKills = 0
+    banner(oathName(index))
+    say("Elder Maren", oathLore(index))
+    playSound("oath-sworn", 0.9, 0.85)
+    burst(Vec2(entityX(hero1Id), entityY(hero1Id)), 22, "ember-particle", 200.0)
+    burst(Vec2(entityX(hero2Id), entityY(hero2Id)), 22, "ember-particle", 200.0)
+    emitEvent("oath", index)
+    achOathbound = unlockAchievement(achOathbound,
+        tr("Oathbound", "Atado por juramento"))
+    unlockJournalEntry(31)
+    return true
+}
+
+// --- Forge and set bonuses -----------------------------------------------------
+
+fun forgeTierOf(slot: Int): Int = when (slot) {
+    1 -> forgeWeapon
+    2 -> forgeArmor
+    else -> forgeTrinket
+}
+
+fun forgeShardCost(slot: Int): Int = 2 + forgeTierOf(slot) * 2
+
+fun forgeGoldCost(slot: Int): Int = 40 + forgeTierOf(slot) * 55
+
+fun forgeMaxTier(): Int = 5
+
+fun forgeDamageBonus(): Float = forgeWeapon * 3.5
+
+fun forgeArmorBonus(): Float = forgeArmor * 4.0
+
+fun forgeCritBonus(): Float = forgeTrinket * 0.015
+
+fun forgeSlotName(slot: Int): String = when (slot) {
+    1 -> tr("Weapon forge", "Forja de arma")
+    2 -> tr("Armor forge", "Forja de armadura")
+    else -> tr("Trinket forge", "Forja de amuleto")
+}
+
+// A set is three equipped pieces sharing a rarity tier or better: the
+// party looks like it belongs together, and the deep notices.
+fun setBonusTier(): Int {
+    val weapon = gearRarityOf(gearWeapon)
+    val armor = gearRarityOf(gearArmor)
+    val trinket = gearRarityOf(gearTrinket)
+    if (gearWeapon == 0 || gearArmor == 0 || gearTrinket == 0) { return 0 }
+    val lowest = int(min(min(weapon, armor), trinket))
+    return if (lowest >= 2) { lowest - 1 } else { 0 }
+}
+
+fun setBonusName(): String = when (setBonusTier()) {
+    1 -> tr("Matched set: +6% damage", "Conjunto: +6% dano")
+    2 -> tr("Rare set: +12% damage, +6 armor",
+        "Conjunto raro: +12% dano, +6 armadura")
+    3 -> tr("Legendary set: +20% damage, +12 armor, +5% crit",
+        "Conjunto legendario: +20% dano, +12 armadura, +5% critico")
+    else -> tr("No set bonus (equip 3 pieces of rarity 2+)",
+        "Sin conjunto (equipen 3 piezas de rareza 2+)")
+}
+
+fun setDamageMultiplier(): Float = when (setBonusTier()) {
+    1 -> 1.06
+    2 -> 1.12
+    3 -> 1.20
+    else -> 1.0
+}
+
+fun setArmorBonus(): Float = when (setBonusTier()) {
+    2 -> 6.0
+    3 -> 12.0
+    else -> 0.0
+}
+
+fun setCritBonus(): Float = if (setBonusTier() >= 3) { 0.05 } else { 0.0 }
+
+fun forgeEquipped(slot: Int): Bool {
+    if (slot < 1 || slot > 3) { return false }
+    if (equippedGear(slot) == 0) {
+        banner(tr("Equip a piece first (tab 1)", "Equipen una pieza primero"))
+        playSound("denied", 0.7, 0.9)
+        return false
+    }
+    if (forgeTierOf(slot) >= forgeMaxTier()) {
+        banner(tr("Forge tier maxed", "Forja al maximo"))
+        playSound("denied", 0.7, 0.9)
+        return false
+    }
+    val shardCost = forgeShardCost(slot)
+    val goldCost = forgeGoldCost(slot)
+    if (shards < shardCost || gold < goldCost) {
+        banner(tr("Forge needs ", "La forja pide ") + toString(shardCost) +
+            tr(" shards + ", " fragmentos + ") + toString(goldCost) + "g")
+        playSound("denied", 0.7, 0.9)
+        return false
+    }
+    shards -= shardCost
+    gold -= goldCost
+    if (slot == 1) { forgeWeapon += 1 }
+    if (slot == 2) { forgeArmor += 1 }
+    if (slot == 3) { forgeTrinket += 1 }
+    forgeCount += 1
+    banner(forgeSlotName(slot) + " +" + toString(forgeTierOf(slot)))
+    playSound("forge-hammer", 0.95, 0.8)
+    burst(Vec2(entityX(hero1Id), entityY(hero1Id)), 26, "ember-particle", 230.0)
+    emitEvent("forge", forgeCount)
+    unlockJournalEntry(32)
+    if (forgeWeapon >= 5 && forgeArmor >= 5 && forgeTrinket >= 5) {
+        achForgeMaster = unlockAchievement(achForgeMaster,
+            tr("Forge Master", "Maestro de forja"))
+    }
+    return true
+}
+
+// --- Affix reroll ---------------------------------------------------------------
+// The forge can re-temper an equipped piece's affix: it cycles to the
+// next affix deterministically (no RNG spent, replays stay exact) for
+// shards + gold, so reaching the affix you want is a price, not a
+// slot machine. Q/W/E in the oath tab reroll weapon/armor/trinket.
+var rerollsDone = 0
+
+fun rerollShardCost(): Int = 2
+
+fun rerollGoldCost(): Int = 25 + rerollsDone * 5
+
+fun setEquippedAffix(slot: Int, affix: Int) {
+    if (slot == 1) { gearWeaponAffix = affix }
+    if (slot == 2) { gearArmorAffix = affix }
+    if (slot == 3) { gearTrinketAffix = affix }
+}
+
+fun rerollAffix(slot: Int): Bool {
+    if (slot < 1 || slot > 3) { return false }
+    if (equippedGear(slot) == 0) {
+        banner(tr("Equip a piece first (tab 1)", "Equipen una pieza primero"))
+        playSound("denied", 0.7, 0.9)
+        return false
+    }
+    if (shards < rerollShardCost() || gold < rerollGoldCost()) {
+        banner(tr("Reroll needs ", "Re-templar pide ") +
+            toString(rerollShardCost()) +
+            tr(" shards + ", " fragmentos + ") +
+            toString(rerollGoldCost()) + "g")
+        playSound("denied", 0.7, 0.9)
+        return false
+    }
+    shards -= rerollShardCost()
+    gold -= rerollGoldCost()
+    val next = equippedAffix(slot) % 6 + 1
+    setEquippedAffix(slot, next)
+    rerollsDone += 1
+    banner(gearName(equippedGear(slot)) + " " + affixName(next))
+    playSound("forge-hammer", 0.9, 1.15)
+    burst(Vec2(entityX(hero1Id), entityY(hero1Id)), 18, "ember-particle", 190.0)
+    emitEvent("affix-reroll", next)
+    return true
+}
+
+// --- Night contracts -----------------------------------------------------------
+// Deterministic from the night number: kind cycles, target scales with
+// the night and the act, reward is priced off the target. The same
+// night always signs the same contract, in every replay and on both
+// co-op peers — that is the whole point of signing it in Rotlang.
+
+fun contractKindForNight(nightNumber: Int): Int = (nightNumber - 1) % 6 + 1
+
+fun contractFoeForNight(nightNumber: Int): String = when (nightNumber % 5) {
+    0 -> "BRUTE"
+    1 -> "HUSK"
+    2 -> "WISP"
+    3 -> "STALKER"
+    else -> "ACOLYTE"
+}
+
+fun contractTargetForNight(nightNumber: Int): Int {
+    val kind = contractKindForNight(nightNumber)
+    val actScale = if (act >= 2) { 2 } else { 1 }
+    return when (kind) {
+        1 -> (6 + nightNumber * 2) * actScale
+        2 -> 1 + int(nightNumber / 2)
+        3 -> 3 + nightNumber
+        4 -> 1
+        5 -> 1
+        else -> (120 + nightNumber * 45) * actScale
+    }
+}
+
+fun contractRewardGold(): Int = when (contractKind) {
+    1 -> contractTarget * 7
+    2 -> contractTarget * 90
+    3 -> contractTarget * 16
+    4 -> 140 + night * 20
+    5 -> 180 + night * 25
+    else -> 90 + night * 15
+}
+
+fun contractRewardXp(): Int = 30 + night * 12 + act * 15
+
+fun contractTitle(): String = when (contractKind) {
+    1 -> tr("Cull ", "Caza ") + toString(contractTarget) + " " +
+        foeDisplayName(contractFoe)
+    2 -> tr("Break ", "Rompe ") + toString(contractTarget) +
+        tr(" champions", " campeones")
+    3 -> tr("Gather ", "Junta ") + toString(contractTarget) +
+        tr(" shards", " fragmentos")
+    4 -> tr("Flawless night: nobody downed",
+        "Noche impecable: nadie caido")
+    5 -> tr("Close the ember rift", "Cierra la grieta de brasas")
+    6 -> tr("Earn ", "Gana ") + toString(contractTarget) + "g"
+    else -> tr("No contract", "Sin contrato")
+}
+
+fun contractLine(): String {
+    if (contractState == 0) {
+        return tr("Contract: none yet", "Contrato: ninguno todavia")
+    }
+    val state = when (contractState) {
+        2 -> tr("DONE", "HECHO")
+        3 -> tr("FAILED", "FALLIDO")
+        else -> toString(contractProgress) + "/" + toString(contractTarget)
+    }
+    return tr("Contract: ", "Contrato: ") + contractTitle() + "  " + state +
+        "  (" + toString(contractRewardGold()) + "g)"
+}
+
+fun signContract() {
+    contractKind = contractKindForNight(night)
+    contractFoe = contractFoeForNight(night)
+    contractTarget = contractTargetForNight(night)
+    contractProgress = 0
+    contractState = 1
+    contractNight = night
+    contractGoldAtStart = goldEarnedTotal
+    contractDownedAtStart = deaths
+    banner(tr("Contract signed: ", "Contrato firmado: ") + contractTitle())
+    emitEvent("contract-signed", contractKind)
+}
+
+fun completeContract() {
+    if (contractState != 1) { return }
+    contractState = 2
+    contractsDone += 1
+    unlockJournalEntry(33)
+    val reward = int(contractRewardGold() * oathGoldMultiplier())
+    gold += reward
+    goldEarnedTotal += reward
+    gainXp(contractRewardXp())
+    banner(tr("Contract complete: +", "Contrato completo: +") +
+        toString(reward) + "g")
+    say("Elder Maren", tr("Honest work, honestly paid.",
+        "Trabajo honesto, pago honesto."))
+    playSound("contract-done", 0.9, 1.1)
+    emitEvent("contract-done", contractsDone)
+    if (contractsDone >= 5) {
+        achContractor = unlockAchievement(achContractor,
+            tr("Contractor", "Contratista"))
+    }
+}
+
+fun failContract() {
+    if (contractState != 1) { return }
+    contractState = 3
+    contractsFailed += 1
+    banner(tr("Contract failed: ", "Contrato fallido: ") + contractTitle())
+    playSound("contract-failed", 0.8, 0.8)
+    emitEvent("contract-failed", contractsFailed)
+}
+
+fun advanceContractKill(kind: String, eliteAffix: Int, wasRift: Bool) {
+    if (contractState != 1) { return }
+    if (contractKind == 1 && kind == contractFoe) {
+        contractProgress += 1
+    }
+    if (contractKind == 2 && eliteAffix > 0) {
+        contractProgress += 1
+    }
+    if (contractKind == 5 && wasRift && riftState == 2) {
+        contractProgress = contractTarget
+    }
+    if (contractProgress >= contractTarget && contractKind != 4) {
+        completeContract()
+    }
+}
+
+fun advanceContractShard(amount: Int) {
+    if (contractState != 1 || contractKind != 3) { return }
+    contractProgress += amount
+    if (contractProgress >= contractTarget) { completeContract() }
+}
+
+// Checked once a second from the wave-8 update: gold and flawless
+// contracts are about state, not events.
+fun updateContract() {
+    if (contractState != 1) { return }
+    if (contractKind == 6) {
+        contractProgress = goldEarnedTotal - contractGoldAtStart
+        if (contractProgress >= contractTarget) { completeContract() }
+    }
+    if (contractKind == 4 && deaths > contractDownedAtStart) {
+        failContract()
+    }
+    if (night > contractNight) {
+        if (contractKind == 4 && contractState == 1) {
+            contractProgress = 1
+            completeContract()
+        } else if (contractState == 1) {
+            failContract()
+        }
+        signContract()
+    }
+}
+
+// --- Ember rifts -----------------------------------------------------------------
+
+fun riftQuotaForNight(): Int = 5 + night + act * 2 + ngPlus * 2
+
+fun riftIntervalSeconds(): Float = max(38.0, 95.0 - night * 5.0 - act * 8.0)
+
+fun openRift() {
+    if (riftState != 0) { return }
+    val index = rngInt(10, "rift")
+    riftX = clampToWorld(spawnPointX(index), worldWidth)
+    riftY = clampToWorld(spawnPointY(index), worldHeight)
+    riftState = 1
+    riftSpawned = 0
+    riftKilled = 0
+    riftQuota = riftQuotaForNight()
+    riftSpawnTimer = 0.5
+    riftsOpened += 1
+    banner(tr("An ember rift tears open!", "Una grieta de brasas se abre!"))
+    say("Elder Maren", tr("Close it before it learns the way in.",
+        "Cierrenla antes de que aprenda el camino."))
+    playSound("rift-open", 0.95, 0.7)
+    shake(6.0)
+    burst(Vec2(riftX, riftY), 36, "ember-particle", 260.0)
+    emitEvent("rift-open", riftsOpened)
+    unlockJournalEntry(34)
+}
+
+fun closeRift() {
+    riftState = 2
+    riftsClosed += 1
+    val reward = int((90 + night * 22 + act * 40) * oathGoldMultiplier())
+    gold += reward
+    goldEarnedTotal += reward
+    shards += 2
+    gainXp(40 + night * 8)
+    dropPickup("heart", Vec2(riftX - 36.0, riftY), 1)
+    dropPickup("shard", Vec2(riftX + 36.0, riftY), 1)
+    banner(tr("Rift closed: +", "Grieta cerrada: +") + toString(reward) + "g")
+    playSound("rift-close", 0.95, 1.05)
+    burst(Vec2(riftX, riftY), 44, "ash-particle", 300.0)
+    emitEvent("rift-closed", riftsClosed)
+    if (contractKind == 5 && contractState == 1) {
+        contractProgress = contractTarget
+        completeContract()
+    }
+    if (riftsClosed >= 3) {
+        achRiftCloser = unlockAchievement(achRiftCloser,
+            tr("Rift Closer", "Cerrador de grietas"))
+    }
+    riftState = 0
+    riftTimer = riftIntervalSeconds()
+}
+
+fun riftFoeKind(): Foe = when (rngInt(5, "rift")) {
+    0 -> Foe.HUSK
+    1 -> Foe.WISP
+    2 -> Foe.STALKER
+    3 -> Foe.BOMBER
+    else -> Foe.ACOLYTE
+}
+
+fun updateRift(dt: Float) {
+    if (riftState == 0) {
+        riftTimer -= dt
+        if (riftTimer <= 0.0 && questIndex < 3) { openRift() }
+        return
+    }
+    if (riftState != 1) { return }
+    riftSpawnTimer -= dt
+    if (riftSpawned < riftQuota && riftSpawnTimer <= 0.0 &&
+        entityCount("enemy") < maxEnemiesAlive + 4) {
+        riftSpawnTimer = 1.35
+        riftSpawned += 1
+        val angle = rngRange(0.0, 6.283, "rift")
+        val at = Vec2(
+            clampToWorld(riftX + cos(angle) * 54.0, worldWidth),
+            clampToWorld(riftY + sin(angle) * 54.0, worldHeight))
+        val foe = spawnFoe(riftFoeKind(), at)
+        setEntityData(foe, "ai", "chase")
+        setEntityData(foe, "alerted", 1)
+        setEntityData(foe, "rift", 1)
+        burst(at, 12, "ember-particle", 150.0)
+        playSound("rift-spawn", 0.55, rngRange(0.9, 1.15, "audio"))
+    }
+    // Standing in the tear burns: the rift is a place, not a decoration.
+    for (player in [1, 2]) {
+        val id = heroId(player)
+        val dx = entityX(id) - riftX
+        val dy = entityY(id) - riftY
+        if (dx * dx + dy * dy < 70.0 * 70.0 && !heroDowned(player)) {
+            applyStatus(id, "burn", 0.6)
+        }
+    }
+    if (riftSpawned >= riftQuota && riftKilled >= riftQuota) {
+        closeRift()
+    }
+}
+
+fun drawRift() {
+    if (riftState != 1) { return }
+    val pulse = 0.8 + 0.2 * sin(timeSeconds() * 5.0)
+    drawCircle(riftX, riftY, 64.0 * pulse, "#33ff7a33", 6)
+    drawCircle(riftX, riftY, 38.0 * pulse, "#66ff7a33", 7)
+    drawCircle(riftX, riftY, 16.0, Palette.ember, 8)
+    drawText(riftX - 44.0, riftY - 84.0,
+        tr("RIFT ", "GRIETA ") + toString(riftKilled) + "/" +
+            toString(riftQuota),
+        16.0, Palette.ember, 24)
+}
+
+// --- The Emberlord's echo ---------------------------------------------------------
+
+fun echoHealthMultiplier(): Float = 1.0 + echoTier * 0.35 + ngPlus * 0.2
+
+fun echoRewardGold(): Int = int((300 + echoTier * 220) * oathGoldMultiplier())
+
+fun echoName(): String = tr("Echo of the Emberlord", "Eco del Senor de las brasas") +
+    " +" + toString(echoTier)
+
+fun callEcho(): Bool {
+    if (echoActive == 1) {
+        banner(tr("The echo is already here", "El eco ya esta aqui"))
+        return false
+    }
+    if (act < 2) {
+        banner(tr("Pin the fire first (finish Act II)",
+            "Sujeten el fuego primero (terminen el Acto II)"))
+        playSound("denied", 0.7, 0.9)
+        return false
+    }
+    echoTier += 1
+    echoActive = 1
+    bossSpawned = 0
+    spawnBoss()
+    val id = bossId
+    if (id > 0) {
+        setHealth(id, entityMaxHealth(id) * echoHealthMultiplier())
+        setEntityData(id, "echo", echoTier)
+        setSprite(id, "emberlord-echo")
+    }
+    banner(echoName())
+    say("Emberlord", tr("You called. I answer wearing the fire.",
+        "Llamaron. Respondo vistiendo el fuego."))
+    playSound("echo-call", 0.95, 0.65)
+    shake(12.0)
+    emitEvent("echo-call", echoTier)
+    unlockJournalEntry(35)
+    return true
+}
+
+fun onEchoKilled() {
+    echoActive = 0
+    echoesSlain += 1
+    if (echoTier > echoBestTier) { echoBestTier = echoTier }
+    val reward = echoRewardGold()
+    gold += reward
+    goldEarnedTotal += reward
+    shards += 3 + echoTier
+    gainXp(120 + echoTier * 60)
+    banner(tr("Echo shattered: +", "Eco destrozado: +") +
+        toString(reward) + "g")
+    say("Elder Maren", tr("It will learn from that. So will you.",
+        "Aprendera de eso. Ustedes tambien."))
+    playSound("echo-shatter", 0.95, 0.9)
+    emitEvent("echo-slain", echoesSlain)
+    achEchoSlayer = unlockAchievement(achEchoSlayer,
+        tr("Echo Slayer", "Cazador de ecos"))
+    unlockJournalEntry(36)
+}
+
+// --- Companion bond quests ---------------------------------------------------------
+
+fun bondQuestName(index: Int): String = when (index) {
+    1 -> tr("Sprite's first hunt: 25 kills together",
+        "Primera caceria: 25 muertes juntos")
+    2 -> tr("Sprite's vigil: survive to night 4",
+        "Vigilia: sobrevivir hasta la noche 4")
+    3 -> tr("Sprite's triumph: close a rift together",
+        "Triunfo: cerrar una grieta juntos")
+    else -> tr("Bond complete: the sprite stays",
+        "Vinculo completo: el espiritu se queda")
+}
+
+fun bondQuestTarget(index: Int): Int = when (index) {
+    1 -> 25
+    2 -> 4
+    3 -> 1
+    else -> 0
+}
+
+fun bondLine(): String {
+    if (bondQuestsDone >= 3) {
+        return tr("Bond: complete (sprite level ",
+            "Vinculo: completo (espiritu nivel ") +
+            toString(companionLevel) + ")"
+    }
+    return tr("Bond: ", "Vinculo: ") + bondQuestName(bondQuestsDone + 1) +
+        "  " + toString(bondProgress) + "/" +
+        toString(bondQuestTarget(bondQuestsDone + 1))
+}
+
+fun completeBondQuest() {
+    bondQuestsDone += 1
+    bondProgress = 0
+    gainCompanionXp(80 + bondQuestsDone * 40)
+    healEntity(hero1Id, 35.0)
+    healEntity(hero2Id, 35.0)
+    banner(tr("Bond quest complete: ", "Vinculo completo: ") +
+        bondQuestName(bondQuestsDone))
+    playSound("bond-complete", 0.9, 1.15)
+    emitEvent("bond-quest", bondQuestsDone)
+    unlockJournalEntry(37)
+    if (bondQuestsDone >= 3) {
+        achBonded = unlockAchievement(achBonded,
+            tr("Bonded", "Vinculados"))
+        unlockJournalEntry(38)
+    }
+}
+
+fun updateBondQuests() {
+    if (bondQuestsDone >= 3) { return }
+    val quest = bondQuestsDone + 1
+    bondProgress = when (quest) {
+        1 -> kills
+        2 -> night
+        else -> riftsClosed
+    }
+    if (bondProgress >= bondQuestTarget(quest)) {
+        completeBondQuest()
+    }
+}
+
+// --- Wave-8 journal entries 31..42 --------------------------------------------------
+// Titles and bodies live beside the wave-8 systems that unlock them;
+// journalTitle/journalBody delegate here for entries above 30.
+
+fun journalTitleWave8(entry: Int): String = when (entry) {
+    31 -> tr("The Oaths", "Los juramentos")
+    32 -> tr("The Forge", "La forja")
+    33 -> tr("Contracts", "Contratos")
+    34 -> tr("Rifts", "Grietas")
+    35 -> tr("The Echo", "El eco")
+    36 -> tr("Echo Shattered", "Eco destrozado")
+    37 -> tr("The Bond", "El vinculo")
+    38 -> tr("The Sprite Stays", "El espiritu se queda")
+    39 -> tr("Sets", "Conjuntos")
+    40 -> tr("Act III", "Acto III")
+    41 -> tr("Maren's Plates", "Los platos de Maren")
+    42 -> tr("Two Flames, Sworn", "Dos llamas, juradas")
+    else -> tr("Blank page", "Pagina en blanco")
+}
+
+fun journalBodyWave8(entry: Int): String = when (entry) {
+    31 -> tr("Six oaths, each a buff holding hands with a curse. The deep respects a promise made out loud.", "Seis juramentos, cada uno una bendicion de la mano de una maldicion. La profundidad respeta una promesa en voz alta.")
+    32 -> tr("Shards remember being one ember. The forge reminds gear of that, one hammer blow at a time.", "Los fragmentos recuerdan ser una brasa. La forja se lo recuerda al equipo, golpe a golpe.")
+    33 -> tr("The same night always signs the same contract. Maren writes them; the dark cannot forge her hand.", "La misma noche siempre firma el mismo contrato. Maren los escribe; la oscuridad no puede falsificar su letra.")
+    34 -> tr("A rift is a door the deep opens from its side. Stand in it and it burns; close it and it pays.", "Una grieta es una puerta que la profundidad abre desde su lado. Parense en ella y quema; cierrenla y paga.")
+    35 -> tr("Call the echo and the fire answers wearing him again, stronger each time. That is the ladder.", "Llamen al eco y el fuego responde vistiendolo otra vez, mas fuerte cada vez. Esa es la escalera.")
+    36 -> tr("An echo shattered is a lesson the fire has to re-learn. It always does. So do the heroes.", "Un eco destrozado es una leccion que el fuego debe reaprender. Siempre lo hace. Los heroes tambien.")
+    37 -> tr("The sprite asked for three things: a hunt, a vigil, a triumph. Small flame, exact wishes.", "El espiritu pidio tres cosas: una caceria, una vigilia, un triunfo. Llama pequena, deseos exactos.")
+    38 -> tr("Bond complete. The sprite could leave now. It sets its own plate at Maren's table instead.", "Vinculo completo. El espiritu podria irse ahora. En cambio pone su propio plato en la mesa de Maren.")
+    39 -> tr("Three pieces of a rarity, worn together, hum in the same key. The deep hears harmony as a threat.", "Tres piezas de una rareza, usadas juntas, suenan en la misma clave. La profundidad oye la armonia como amenaza.")
+    40 -> tr("Act I was survival, Act II was the hunt. Act III is the promise: what the party swears to become.", "El Acto I fue sobrevivir, el II cazar. El III es la promesa: lo que el grupo jura ser.")
+    41 -> tr("Two extra plates, every supper, for whoever the ember sends. One is the sprite's now. Maren added a third.", "Dos platos extra, cada cena, para quien la brasa envie. Uno es del espiritu ahora. Maren agrego un tercero.")
+    42 -> tr("Two flames, sworn. The dungeon enforces the old law; the oath is the heroes enforcing it on themselves.", "Dos llamas, juradas. La mazmorra impone la ley antigua; el juramento es los heroes imponiendosela.")
+    else -> ""
+}
+
+// --- Wave-8 lifecycle, kill hook, HUD and inventory tab ------------------------------
+
+fun startWave8Run() {
+    oathKills = 0
+    contractState = 0
+    riftState = 0
+    riftTimer = 55.0
+    echoActive = 0
+    bondProgress = 0
+    signContract()
+    emitEvent("wave8-run", oath)
+}
+
+fun updateWave8Systems(dt: Float) {
+    updateRift(dt)
+    // Oath of Twins, the curse half: one downed hero bleeds the other.
+    if (oath == 6 && downed1 + downed2 == 1) {
+        val standing = if (downed1 == 1) { 2 } else { 1 }
+        val remaining = damageEntity(heroId(standing), 1.4 * dt)
+        if (remaining <= 0.0) { downHero(standing) }
+    }
+    if (metaTimer <= 0.0) {
+        updateContract()
+        updateBondQuests()
+        if (setBonusTier() > 0) {
+            achSetBonus = unlockAchievement(achSetBonus,
+                tr("Matched Set", "Conjunto completo"))
+            unlockJournalEntry(39)
+        }
+        if (act >= 2 && relicsFound >= 4) { unlockJournalEntry(40) }
+        if (oathsSworn >= 1 && bondQuestsDone >= 1) {
+            unlockJournalEntry(42)
+        }
+    }
+}
+
+fun onFoeKilledWave8(kind: String, at: Vec2, eliteAffix: Int,
+                      wasBoss: Bool, wasRift: Bool, wasEcho: Bool) {
+    if (oath != 0) { oathKills += 1 }
+    if (wasRift && riftState == 1) {
+        riftKilled += 1
+        if (riftSpawned >= riftQuota && riftKilled >= riftQuota) {
+            closeRift()
+        }
+    }
+    advanceContractKill(kind, eliteAffix, wasRift)
+    if (wasEcho) { onEchoKilled() }
+    if (wasBoss && act >= 2) { unlockJournalEntry(41) }
+}
+
+fun drawWave8Hud() {
+    drawRift()
+    val y = 716.0
+    if (oath != 0) {
+        drawText(560.0, y, oathName(oath), 14.0, Palette.accent, 21)
+    }
+    drawText(560.0, y - 24.0, contractLine(), 14.0, Palette.muted, 21)
+    if (echoActive == 1) {
+        drawText(560.0, y + 24.0, echoName(), 14.0, Palette.danger, 21)
+    }
+}
+
+fun drawOathTab() {
+    drawText(300.0, 190.0,
+        tr("Sworn: ", "Jurado: ") + oathName(oath) +
+            tr("   re-swear ", "   re-jurar ") +
+            toString(oathReswearCost()) + "g",
+        19.0, Palette.accent, 42)
+    for (index in 1 until 7) {
+        val y = 226.0 + (index - 1) * 52.0
+        val marker = if (index == oath) { ">" } else { " " }
+        drawText(300.0, y,
+            marker + toString(index) + ". " + oathName(index),
+            19.0, if (index == oath) { Palette.accent } else { Palette.text }, 42)
+        drawText(560.0, y, oathBuff(index), 15.0, Palette.good, 42)
+        drawText(560.0, y + 22.0, oathCurse(index), 15.0, Palette.danger, 42)
+    }
+    drawText(300.0, 548.0,
+        tr("Forge (7/8/9): weapon +", "Forja (7/8/9): arma +") +
+            toString(forgeWeapon) + tr("  armor +", "  armadura +") +
+            toString(forgeArmor) + tr("  trinket +", "  amuleto +") +
+            toString(forgeTrinket),
+        18.0, Palette.text, 42)
+    drawText(300.0, 578.0, setBonusName(), 16.0, Palette.muted, 42)
+    drawText(300.0, 608.0, contractLine(), 16.0, Palette.muted, 42)
+    drawText(300.0, 638.0, bondLine(), 16.0, Palette.muted, 42)
+    drawText(300.0, 668.0,
+        tr("0 — call the Emberlord's echo (Act II+)",
+            "0 — llamar al eco del Senor de las brasas (Acto II+)"),
+        16.0, Palette.ember, 42)
+    drawText(300.0, 698.0,
+        tr("Echo best +", "Mejor eco +") + toString(echoBestTier) +
+            tr("   Rifts closed ", "   Grietas cerradas ") +
+            toString(riftsClosed) +
+            tr("   Contracts ", "   Contratos ") +
+            toString(contractsDone),
+        16.0, Palette.muted, 42)
+}
+
+fun updateOathTabKeys() {
+    for (index in 1 until 7) {
+        if (keyPressed(toString(index))) { swearOath(index) }
+    }
+    if (keyPressed("7")) { forgeEquipped(1) }
+    if (keyPressed("8")) { forgeEquipped(2) }
+    if (keyPressed("9")) { forgeEquipped(3) }
+    if (keyPressed("q")) { rerollAffix(1) }
+    if (keyPressed("w")) { rerollAffix(2) }
+    if (keyPressed("e")) { rerollAffix(3) }
+    if (keyPressed("0")) {
+        if (callEcho()) { scenePop() }
+    }
+}
+
 fun drawInventoryScene() {
     drawWorld()
     drawRect(0.0, 0.0, worldWidth, worldHeight, "#aa000000", 40)
@@ -6069,8 +7016,10 @@ fun drawInventoryScene() {
         tr("PARTY GEAR", "EQUIPO DEL GRUPO")
     } else if (inventoryTab == 1) {
         tr("FACTIONS & DIRECTOR", "FACCIONES Y DIRECTOR")
-    } else {
+    } else if (inventoryTab == 2) {
         tr("JOURNAL", "DIARIO")
+    } else {
+        tr("OATHS & FORGE", "JURAMENTOS Y FORJA")
     }
     drawText(300.0, 112.0, title, 36.0 * textScale, Palette.accent, 42)
     drawText(300.0, 146.0,
@@ -6151,6 +7100,8 @@ fun drawInventoryScene() {
                 tr("   Blessings ", "   Bendiciones ") +
                 toString(factionBlessings),
             17.0, Palette.muted, 42)
+    } else if (inventoryTab == 3) {
+        drawOathTab()
     } else {
         val entry = journalPage + 1
         drawText(300.0, 210.0,
@@ -6189,7 +7140,7 @@ scene inventory {
             return
         }
         if (keyPressed("tab") || keyPressed("x")) {
-            inventoryTab = (inventoryTab + 1) % 3
+            inventoryTab = (inventoryTab + 1) % 4
             playSound("menu-move", 0.55, 1.1)
         }
         if (inventoryTab == 0) {
@@ -6200,6 +7151,7 @@ scene inventory {
             if (keyPressed("n")) { salvageWeakest() }
             if (keyPressed("u")) { transmuteSatchel() }
         }
+        if (inventoryTab == 3) { updateOathTabKeys() }
         if (inventoryTab == 2) {
             if (keyPressed("right") && journalPage < journalUnlocked - 1) {
                 journalPage += 1
@@ -6705,7 +7657,7 @@ scene settings {
 // ---------------------------------------------------------------------------
 
 fun boot() {
-    saveSetVersion(5)
+    saveSetVersion(6)
     sceneGo("menu")
     sceneEnter("menu")
 }
@@ -6752,5 +7704,14 @@ fun summary(): String {
         " ult=" + toString(int(ultCharge)) +
         " sprite=" + toString(companionLevel) +
         " stance=" + toString(companionStance) +
-        " titleGold=" + toString(titleGoldBonus())
+        " titleGold=" + toString(titleGoldBonus()) +
+        " oath=" + toString(oath) +
+        " forge=" + toString(forgeWeapon) + "/" + toString(forgeArmor) +
+        "/" + toString(forgeTrinket) +
+        " contract=" + toString(contractKind) + ":" +
+        toString(contractProgress) + "/" + toString(contractTarget) +
+        ":" + toString(contractState) +
+        " rifts=" + toString(riftsClosed) +
+        " echo=" + toString(echoTier) + "/" + toString(echoesSlain) +
+        " bond=" + toString(bondQuestsDone)
 }
