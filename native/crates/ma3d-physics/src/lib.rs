@@ -16,18 +16,31 @@
 //! a collision.
 
 pub mod broadphase;
+pub mod cascade;
 pub mod grid;
 pub mod joints;
 pub mod query;
+pub mod rigid6;
+pub mod rotation;
 pub mod world;
 
 pub use broadphase::{
     best_axis, suggested_cell_size, AabbOverlap, Broadphase, BroadphaseEntry, BroadphasePair,
     BruteForceBroadphase, PairTracker, SweepAndPrune, UniformGrid,
 };
+pub use cascade::{brute_force_overlap_pairs, CascadeEntry, CascadeGrid, CascadeStats};
 pub use grid::{brute_force_pairs, pack_pair, unpack_pair, SpatialHashGrid};
 pub use joints::{Joint, JointKind};
 pub use query::{ray_aabb, ray_plane, ray_sphere, Ray, RayHit};
+pub use rigid6::{
+    Body6, Body6Params, Contact6, Shape6, SolverConfig6, Static6, StepStats6, World6,
+    BODY6_SPAWN_STRIDE, BODY6_STATE_STRIDE,
+};
+pub use rotation::{
+    angular_acceleration, manifold_obb_obb, manifold_obb_plane, obb_aabb, obb_obb, obb_plane,
+    obb_sphere, point_velocity, ray_obb, sat_obb_obb, sphere_obb, torque_from_force_at_point,
+    Inertia, ManifoldPoint, Mat3, Obb, Quat, SatFeature, SatResult,
+};
 pub use world::{
     BodyParams, BodyShapeKind, BroadphaseMode, Contact, PhysicsWorld, RigidBody, SleepConfig,
     SphereSpawn, StaticCollider, StepStats, BODY_STATE_STRIDE,
