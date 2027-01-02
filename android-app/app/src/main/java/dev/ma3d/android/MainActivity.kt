@@ -401,10 +401,10 @@ public class MainActivity :
                 }
             }
         val manager = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-        talkBackEnabled = manager?.isTouchExplorationEnabled == true
+        talkBackEnabled = manager?.isEnabled == true && manager.isTouchExplorationEnabled
         manager?.addTouchExplorationStateChangeListener { enabled ->
-            talkBackEnabled = enabled
-            if (enabled) refreshTalkBack(force = true)
+            talkBackEnabled = enabled && manager.isEnabled
+            if (talkBackEnabled) refreshTalkBack(force = true)
         }
     }
 
@@ -428,6 +428,10 @@ public class MainActivity :
     }
 
     private fun drainTalkBackAnnouncements() {
+        if (!talkBackEnabled) {
+            talkBackHost.drainAnnouncements()
+            return
+        }
         for (announcement in talkBackHost.drainAnnouncements()) {
             window.decorView.announceForAccessibility(announcement.text)
         }
