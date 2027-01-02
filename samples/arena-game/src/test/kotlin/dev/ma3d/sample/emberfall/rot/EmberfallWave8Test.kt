@@ -285,7 +285,7 @@ public class EmberfallWave8Test {
                 "journal $entry body",
             )
         }
-        assertEquals(42L, scriptLong(game, "journalEntryCount"))
+        assertEquals(54L, scriptLong(game, "journalEntryCount"))
     }
 
     @Test
@@ -318,11 +318,11 @@ public class EmberfallWave8Test {
         assertTrue(game.setGlobal("echoBestTier", RotValue.IntValue(3L)))
         assertTrue(game.setGlobal("bondQuestsDone", RotValue.IntValue(2L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":6"), save)
+        assertTrue(save.contains("\"version\":7"), save)
 
         val restored = EmberfallRotHost(seed = 5L)
         assertTrue(restored.loadGame(save))
-        assertEquals(6L, restored.migratedFromVersion())
+        assertEquals(7L, restored.migratedFromVersion())
         assertEquals(3L, restored.oath())
         assertEquals(4L, restored.forgeWeapon())
         assertEquals(7L, restored.contractsDone())

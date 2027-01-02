@@ -99,7 +99,7 @@ public class RotfallModesTest {
         assertTrue(game.setGlobal("gameMode", RotValue.IntValue(2L)))
         assertTrue(game.setGlobal("wave", RotValue.IntValue(5L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":1"), save)
+        assertTrue(save.contains("\"version\":2"), save)
         val restored = RotfallHost(seed = 7L)
         assertTrue(restored.loadGame(save))
         assertEquals(2L, restored.gameMode())

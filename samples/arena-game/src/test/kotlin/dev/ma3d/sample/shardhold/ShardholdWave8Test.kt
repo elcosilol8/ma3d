@@ -123,11 +123,11 @@ public class ShardholdWave8Test {
         assertTrue(game.setGlobal("specsBought", RotValue.IntValue(2L)))
         assertTrue(game.setGlobal("championsSlain", RotValue.IntValue(3L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":2"), save)
+        assertTrue(save.contains("\"version\":3"), save)
 
         val restored = ShardholdHost(seed = 5L)
         assertTrue(restored.loadGame(save))
-        assertEquals(2L, restored.migratedFromVersion())
+        assertEquals(3L, restored.migratedFromVersion())
         assertEquals(4L, restored.contractsDone())
         assertEquals(2L, restored.specsBought())
         assertEquals(3L, restored.championsSlain())

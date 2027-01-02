@@ -1,7 +1,7 @@
 package dev.ma3d.sample.puzzle
 
 /*
- * The 2D flagship campaign: forty hand-built levels in ten
+ * The 2D flagship campaign: fifty-two hand-built levels in thirteen
  * worlds (Meadow, Cavern, Ember Deep, Frostveil, Skyfall, Emberfall
  * Depths, Shardhold Road, Dawn Eternal, Echo Deep, Oathbound Dawn)
  * with themes, hints, par times and star gates. Wave 6 added
@@ -46,6 +46,9 @@ public enum class PuzzleTheme(
     DAWN("Dawn Eternal", "#2a1a4a", "#ffd9a0", "#8a6fd9", "#fff3c4", 0.95f),
     ECHO("Echo Deep", "#0d0a18", "#241436", "#3a2f57", "#ff7a33", 0.34f),
     OATH("Oathbound Dawn", "#1a1030", "#ffb37a", "#6e4a8f", "#ffd24d", 0.9f),
+    COURT("Ashen Court", "#000000", "#1a1030", "#2a2340", "#ffffff", 0.62f),
+    ROTFALL("Rotfall Sky", "#0d0a18", "#3a1620", "#4a3a2c", "#ff7a33", 0.7f),
+    CROWN("Shardhold Crown", "#000000", "#12101c", "#3a2f57", "#ffffff", 0.8f),
 }
 
 /** One campaign level: definition plus presentation metadata. */
@@ -72,7 +75,7 @@ public data class CampaignReport(
 )
 
 public object PuzzleCampaign {
-    /** All forty levels in play order (ten worlds of four). */
+    /** All fifty-two levels in play order (thirteen worlds of four). */
     public val LEVELS: List<CampaignLevel> =
         listOf(
             CampaignLevel(
@@ -939,7 +942,7 @@ public object PuzzleCampaign {
                 hint = "Two flames, sworn. The last door knows it.",
                 starGate = 66,
             ),
-        )
+        ) + PuzzleCampaignWave9.LEVELS
 
     public fun levelCount(): Int = LEVELS.size
 

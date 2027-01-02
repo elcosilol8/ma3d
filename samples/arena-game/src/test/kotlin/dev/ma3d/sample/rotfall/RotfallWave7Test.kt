@@ -141,7 +141,7 @@ public class RotfallWave7Test {
         assertTrue(game.setGlobal("cores", RotValue.IntValue(77L)))
         assertTrue(game.setGlobal("bestCombo", RotValue.IntValue(15L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":1"), save)
+        assertTrue(save.contains("\"version\":2"), save)
         val restored = RotfallHost(seed = 1L)
         assertTrue(restored.loadGame(save))
         assertEquals(77L, restored.cores())
