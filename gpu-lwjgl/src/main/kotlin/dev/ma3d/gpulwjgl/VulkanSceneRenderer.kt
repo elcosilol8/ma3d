@@ -994,6 +994,28 @@ public class VulkanSceneResources private constructor(
                         ),
                     )
                 }
+                // Defined initial contents: count 0 / index 0 in every
+                // cluster and zeroed light records. Device memory is
+                // uninitialized, the GPU assignment dispatch only
+                // writes the slots it fills (it zero-fills the tail,
+                // see ClusteredComputeShader), and the fragment shader
+                // dereferences every slot's index unconditionally —
+                // any draw recorded before the first assignment for a
+                // slot must read zeros, not heap garbage (wave-7
+                // lavapipe SIGSEGV). Host-coherent, so a plain write
+                // before first submit is enough.
+                for (slot in 0 until framesInFlight) {
+                    backend.writeBuffer(
+                        clusterLightBuffers[slot],
+                        0,
+                        ByteArray(ClusteredPbrConfig.lightBufferBytes.toInt()),
+                    )
+                    backend.writeBuffer(
+                        clusterIndexBuffers[slot],
+                        0,
+                        ByteArray(ClusteredPbrConfig.indexBufferBytes.toInt()),
+                    )
+                }
                 val descriptorPool =
                     VulkanDescriptorPool.create(
                         backend,

@@ -357,6 +357,15 @@ public class PbrGlRenderer(
         uniforms.setFloat("uAmbientIntensity", scene.ambient.intensity)
         uniforms.setFloat("uExposure", scene.exposure)
         uniforms.setInt("uAlbedoMap", 0)
+        // Pre-warm the lazy caches before the atlas is bound: creating a
+        // mesh buffer or albedo texture mid-loop binds GL objects on the
+        // active unit / unbinds the VAO, which must not interleave with
+        // the bound-atlas draws (first frame rendered differently from
+        // the second when the checker albedo uploaded after bindAtlas).
+        for (instance in scene.instances) {
+            meshBuffers(instance.mesh)
+            instance.albedoMap?.let { albedoTexture(it) }
+        }
         if (shadows != null && shadowFrame != null) {
             shadows.bindAtlas()
             shadows.setUniforms(uniforms, scene, shadowFrame)

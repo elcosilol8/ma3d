@@ -255,7 +255,10 @@ jobs:
       - name: Kotlin bindings load the built library (JNI round-trip)
         shell: bash
         run: |
-          LIB=$(ls native/target/release/libma3d_native.so native/target/release/ma3d_native.dll native/target/release/libma3d_native.dylib 2>/dev/null | head -1)
+          LIB=""
+          for f in native/target/release/libma3d_native.so native/target/release/ma3d_native.dll native/target/release/libma3d_native.dylib; do
+            if [ -f "$f" ]; then LIB="$f"; break; fi
+          done
           test -n "$LIB"
           ./gradlew :native-core:test -Dma3d.native.lib="$PWD/$LIB" --console=plain
 
@@ -284,11 +287,12 @@ jobs:
       - name: Build for Android (16 KB page size ready)
         shell: bash
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
-        run: >-
-          cargo ndk -t ${{ matrix.abi }} -o native/jniLibs
-          build --release -p ma3d-native --manifest-path native/Cargo.toml
+        working-directory: native
+        run: |
+          export ANDROID_NDK_HOME="$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)"
+          test -n "$ANDROID_NDK_HOME"
+          cargo ndk -t ${{ matrix.abi }} -o jniLibs build --release -p ma3d-native
       - uses: actions/upload-artifact@v4
         with:
           name: ma3d-native-android-${{ matrix.abi }}

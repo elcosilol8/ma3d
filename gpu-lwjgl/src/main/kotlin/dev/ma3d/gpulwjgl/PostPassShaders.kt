@@ -2600,7 +2600,9 @@ public class VtPageTableLayout(
  * Feedback kernel: each sample (u, v, desiredMip, valid) atomically
  * increments its page's coverage counter, and the missing counter
  * when the page is not resident. The CPU scheduler
- * (VirtualTextureStreamer) consumes exactly these counters.
+ * (VirtualTextureStreamer) consumes exactly these counters. The
+ * caller must clear both counter buffers before dispatch (device
+ * memory is uninitialized; the kernel only increments).
  * Bindings: 0 samples SSBO vec4 (read), 1 page table SSBO uint
  * (read), 2 mip offsets SSBO uint (read), 3 coverage SSBO uint
  * (atomic), 4 missing SSBO uint (atomic).

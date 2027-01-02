@@ -171,12 +171,18 @@ public class GlShadowCascades private constructor(
         framesRendered++
     }
 
-    /** Binds the atlas on [unit] for the PBR fragment. */
+    /**
+     * Binds the atlas on [unit] for the PBR fragment. Leaves unit 0
+     * active: callers bind albedo maps (and lazily create textures,
+     * which bind on the active unit) after this, and none of that may
+     * land on the atlas unit.
+     */
     public fun bindAtlas(unit: Int = SHADOW_TEXTURE_UNIT) {
         val texture = backend.textureObject(atlasTexture)
         GL13.glActiveTexture(GL13.GL_TEXTURE0 + unit)
         GL11.glBindTexture(texture.target, texture.name)
         GL33.glBindSampler(unit, backend.samplerNameFor(sampler))
+        GL13.glActiveTexture(GL13.GL_TEXTURE0)
     }
 
     /**

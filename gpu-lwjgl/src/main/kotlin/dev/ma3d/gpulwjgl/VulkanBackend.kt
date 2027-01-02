@@ -472,10 +472,13 @@ public class VulkanBackend private constructor(
         val nativeHandle = bufferHandles.remove(buffer)
         if (nativeHandle != null && nativeRegistry.isLive(NativeResourceKind.BUFFER, nativeHandle)) {
             nativeRegistry.destroy(NativeResourceKind.BUFFER, nativeHandle)
-        } else {
-            VK10.vkDestroyBuffer(device, buffer.handle, null)
-            VK10.vkFreeMemory(device, buffer.memory, null)
         }
+        // No else-destroy: every buffer from createBuffer is
+        // registered, so a missing/dead handle means this buffer was
+        // already destroyed (or the registry tore it down in
+        // close()). Destroying the raw handles again would be a
+        // double vkDestroyBuffer/vkFreeMemory on freed driver
+        // objects — a use-after-free segfault on lavapipe.
     }
 
     /**
