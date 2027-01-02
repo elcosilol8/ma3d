@@ -1,10 +1,12 @@
 package dev.ma3d.android
 
 import android.content.Context
+import android.content.res.Configuration
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
@@ -19,7 +21,12 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeProvider
 import com.google.androidgamesdk.GameActivity
+import kotlin.math.abs
 
 /**
  * Ma3d Android runtime activity, built on AndroidX Jetpack
@@ -38,8 +45,23 @@ import com.google.androidgamesdk.GameActivity
  *   until the GPU presenter lands,
  * - touch is translated into [PointerEvent]s for [GestureRecognizer]
  *   (tap/drag/pinch/swipe/long-press), gamepads into [GamepadState],
+ * - every event family (touch with history, stylus, mouse, keyboard,
+ *   gamepad axes/buttons) also feeds [CompleteInputTranslator]; its
+ *   snapshots queue in [InputFrameQueue] and [GameInputConsumer]
+ *   applies them to the scene each frame, so input is consumed by
+ *   the game, not merely translated,
+ * - TalkBack gets a virtual view hierarchy ([TalkBackHost] +
+ *   [AccessibilityNodeProvider] on the decor view): heading, live
+ *   status, burst/pause buttons and a zoom slider, with real actions
+ *   mutating the scene and announcements spoken by the platform,
  * - immersive mode, keep-screen-on and refresh-rate preference come
  *   from [DisplayPolicy].
+ *
+ * Real-device limits (documented, emulator-verifiable otherwise):
+ * physical stylus tilt/pressure curves, gyro bias, haptic strength,
+ * gamepad rumble and TalkBack speech timing depend on hardware; CI
+ * proves event plumbing, node materialization and scene effects on
+ * an emulator, not those physical properties.
  *
  * The Java class lives in `com.google.androidgamesdk` (the Maven
  * artifact is `androidx.games:games-activity`, but it does not ship
@@ -54,6 +76,7 @@ import com.google.androidgamesdk.GameActivity
  * the prefab `game-activity_static` module; the engine logic itself
  * is Kotlin until the native renderer lands in the same library.
  */
+@Suppress("TooManyFunctions") // GameActivity host: input, TalkBack, lifecycle in one activity
 public class MainActivity :
     GameActivity(),
     Choreographer.FrameCallback,
@@ -65,7 +88,46 @@ public class MainActivity :
     /** Pure input bridge: multitouch velocity, gamepad shaping, gyro, haptics. */
     public val inputBridge: InputBridge = InputBridge()
 
+    /** Complete input translator: every MotionEvent/KeyEvent family. */
+    public val completeInput: CompleteInputTranslator = CompleteInputTranslator()
+
+    /** Edges/values accumulated between input events and frames. */
+    public val inputQueue: InputFrameQueue = InputFrameQueue()
+
+    /** Virtual touch stick (left half) for phones without a gamepad. */
+    public val virtualControls: VirtualTouchControls = VirtualTouchControls()
+
+    /** Soft/hardware keyboard text buffer (chat, name entry). */
+    public val textInput: TextInputBuffer = TextInputBuffer()
+
     private val scene = DemoScene()
+
+    /** The scene input is consumed by; exposed for tests/diagnostics. */
+    public val demoScene: DemoScene get() = scene
+
+    /** TalkBack session: semantics tree, focus, actions, announcements. */
+    public val talkBackHost: TalkBackHost = TalkBackHost(scene)
+
+    private val inputConsumer: GameInputConsumer = GameInputConsumer(scene)
+
+    /** Last frame of consumed input and what it did (tests/diagnostics). */
+    public var lastConsumed: ConsumedInput = ConsumedInput()
+        private set
+
+    /** True while a screen reader / touch exploration is active. */
+    public var talkBackEnabled: Boolean = false
+        private set
+
+    /** Input devices currently connected (hotplug-tracked). */
+    public var connectedInputDevices: Int = 0
+        private set
+
+    /** Last onTrimMemory level seen, -1 when none. */
+    public var lastTrimLevel: Int = -1
+        private set
+
+    private var lastTalkBackSignature: String = ""
+
     private val renderer = SoftwareRenderer()
     private var surfaceHolder: SurfaceHolder? = null
     private var frameLoopRunning: Boolean = false
@@ -86,6 +148,65 @@ public class MainActivity :
             )
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyPreferredRefreshRate()
+        talkBackHost.strings = TalkBackStrings.forLanguage(currentLanguageTag())
+        savedInstanceState?.let { restoreSceneState(it) }
+        installTalkBackHierarchy()
+        registerInputDeviceListener()
+        registerPredictiveBack()
+        refreshTalkBack(force = true)
+    }
+
+    private fun currentLanguageTag(): String = resources.configuration.locales[0]?.toLanguageTag() ?: "en"
+
+    private fun restoreSceneState(state: Bundle) {
+        val values =
+            state
+                .keySet()
+                .filter { it.startsWith(SAVED_PREFIX) }
+                .associate { it.removePrefix(SAVED_PREFIX) to (state.getString(it) ?: "") }
+        if (values.isNotEmpty()) scene.restoreState(DemoSceneState.decode(values))
+    }
+
+    public override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        for ((key, value) in scene.snapshotState().encode()) {
+            outState.putString(SAVED_PREFIX + key, value)
+        }
+    }
+
+    public override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        talkBackHost.strings = TalkBackStrings.forLanguage(currentLanguageTag())
+        refreshTalkBack(force = true)
+        applyImmersiveMode()
+    }
+
+    public override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        lastTrimLevel = level
+        if (level >= TRIM_MEMORY_RUNNING_CRITICAL) {
+            // Shed transient input state before the system kills us;
+            // scene state survives via onSaveInstanceState.
+            inputQueue.clear()
+            virtualControls.reset()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    public override fun onBackPressed() {
+        // Back is a game input (cancel), not an exit, while playing.
+        feedKey(KeyEvent.KEYCODE_BACK, isDown = true, repeatCount = 0, metaState = 0, source = 0)
+        feedKey(KeyEvent.KEYCODE_BACK, isDown = false, repeatCount = 0, metaState = 0, source = 0)
+    }
+
+    private fun registerPredictiveBack() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(
+            android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+        ) {
+            feedKey(KeyEvent.KEYCODE_BACK, isDown = true, repeatCount = 0, metaState = 0, source = 0)
+            feedKey(KeyEvent.KEYCODE_BACK, isDown = false, repeatCount = 0, metaState = 0, source = 0)
+        }
     }
 
     public override fun onStart() {
@@ -101,6 +222,9 @@ public class MainActivity :
     }
 
     public override fun onPause() {
+        completeInput.onFocusLost()
+        inputQueue.clear()
+        virtualControls.reset()
         inputBridge.reset()
         unregisterGyro()
         stopFrameLoop()
@@ -123,6 +247,13 @@ public class MainActivity :
     public override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         runtime.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            // Stuck-key guard: nothing stays held across focus loss.
+            completeInput.onFocusLost()
+            inputQueue.clear()
+            virtualControls.reset()
+            inputBridge.reset()
+        }
         applyImmersiveMode()
     }
 
@@ -134,6 +265,8 @@ public class MainActivity :
         val frame = holder.surfaceFrame
         runtime.onSurfaceCreated(frame.width(), frame.height())
         scene.resize(frame.width(), frame.height())
+        completeInput.resize(frame.width().toFloat(), frame.height().toFloat())
+        refreshTalkBack(force = true)
         startFrameLoop()
     }
 
@@ -147,6 +280,8 @@ public class MainActivity :
         surfaceHolder = holder
         runtime.onSurfaceChanged(format, width, height)
         scene.resize(width, height)
+        completeInput.resize(width.toFloat(), height.toFloat())
+        refreshTalkBack(force = true)
     }
 
     public override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
@@ -156,6 +291,9 @@ public class MainActivity :
     }
 
     public override fun surfaceDestroyed(holder: SurfaceHolder) {
+        completeInput.onFocusLost()
+        inputQueue.clear()
+        virtualControls.reset()
         runtime.onSurfaceDestroyed()
         if (surfaceHolder === holder) surfaceHolder = null
         super.surfaceDestroyed(holder)
@@ -178,16 +316,446 @@ public class MainActivity :
         if (!frameLoopRunning) return
         val steps = runtime.onFrame(frameTimeNanos)
         if (steps >= 0) {
+            consumeQueuedInput()
             repeat(steps) { scene.step(runtime.clock.stepSeconds) }
             val gestures = runtime.gestures.onFrame(frameTimeNanos / 1_000_000L)
             gestures.forEach { scene.onGesture(it) }
             scene.setAttractor(runtime.gestures.primaryPosition())
+            refreshTalkBack()
+            drainTalkBackAnnouncements()
             drawFrame()
         }
         if (frameLoopRunning && !runtime.isDestroyed) {
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
+
+    /**
+     * Drains queued complete-input into the scene once per frame:
+     * edges fire actions, held values pan/zoom, wheel zooms, the
+     * virtual stick merges with physical axes (stronger wins).
+     */
+    private fun consumeQueuedInput() {
+        val (_, wheelY) = completeInput.drainWheel()
+        if (wheelY != 0f) inputQueue.offerWheel(wheelY)
+        var frame = inputQueue.drainFrame()
+        if (virtualControls.stickActive) {
+            val stick = virtualControls.stickAxes()
+            frame =
+                frame.copy(
+                    axes =
+                        frame.axes.copy(
+                            moveX =
+                                if (abs(stick.x) > abs(frame.axes.moveX)) {
+                                    stick.x
+                                } else {
+                                    frame.axes.moveX
+                                },
+                            moveY =
+                                if (abs(stick.y) > abs(frame.axes.moveY)) {
+                                    stick.y
+                                } else {
+                                    frame.axes.moveY
+                                },
+                        ),
+                )
+        }
+        if (frame != ControlFrame.NEUTRAL) {
+            lastConsumed = inputConsumer.consume(frame, runtime.clock.stepSeconds.toFloat())
+            if (lastConsumed.pauseToggled) {
+                talkBackHost.enqueue(
+                    TalkBackAnnouncement(
+                        if (lastConsumed.nowPaused) {
+                            talkBackHost.strings.pausedAnnouncement
+                        } else {
+                            talkBackHost.strings.resumedAnnouncement
+                        },
+                        AnnouncementPoliteness.ASSERTIVE,
+                        coalesceKey = "pause",
+                    ),
+                )
+            }
+        }
+    }
+
+    // -- TalkBack virtual hierarchy -------------------------------------
+
+    private fun installTalkBackHierarchy() {
+        val decor = window.decorView
+        decor.contentDescription = talkBackHost.strings.heading
+        decor.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        decor.accessibilityDelegate =
+            object : View.AccessibilityDelegate() {
+                override fun getAccessibilityNodeProvider(host: View): AccessibilityNodeProvider = DemoNodeProvider()
+
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: View,
+                    info: AccessibilityNodeInfo,
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = "android.view.ViewGroup"
+                    info.contentDescription = talkBackHost.strings.heading
+                    for (child in talkBackHost.tree.children) {
+                        DemoSemantics.virtualId(child.id)?.let { info.addChild(host, it) }
+                    }
+                }
+            }
+        val manager = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        talkBackEnabled = manager?.isTouchExplorationEnabled == true
+        manager?.addTouchExplorationStateChangeListener { enabled ->
+            talkBackEnabled = enabled
+            if (enabled) refreshTalkBack(force = true)
+        }
+    }
+
+    /** Rebuilds semantics when scene state TalkBack speaks changed. */
+    public fun refreshTalkBack(force: Boolean = false) {
+        val signature =
+            "${scene.paused}|${scene.burstCount}|${scene.zoomPercent().toInt()}|" +
+                "${runtime.surfaceWidth}x${runtime.surfaceHeight}|${talkBackHost.strings.heading}"
+        if (!force && signature == lastTalkBackSignature) return
+        lastTalkBackSignature = signature
+        talkBackHost.refresh(
+            runtime.surfaceWidth,
+            runtime.surfaceHeight,
+            resources.displayMetrics.density,
+        )
+        if (talkBackEnabled) {
+            window.decorView.sendAccessibilityEvent(
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            )
+        }
+    }
+
+    private fun drainTalkBackAnnouncements() {
+        for (announcement in talkBackHost.drainAnnouncements()) {
+            window.decorView.announceForAccessibility(announcement.text)
+        }
+    }
+
+    /**
+     * Materializes [TalkBackHost] nodes as real AccessibilityNodeInfos
+     * and routes TalkBack actions back into the scene. This is the
+     * only Android-bound TalkBack code; semantics live in the host.
+     */
+    private inner class DemoNodeProvider : AccessibilityNodeProvider() {
+        @Suppress("DEPRECATION")
+        override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
+            val decor = window.decorView
+            if (virtualViewId == HOST_VIEW_ID) {
+                val info = AccessibilityNodeInfo.obtain(decor)
+                info.className = "android.view.ViewGroup"
+                info.contentDescription = talkBackHost.strings.heading
+                for (child in talkBackHost.tree.children) {
+                    DemoSemantics.virtualId(child.id)?.let { info.addChild(decor, it) }
+                }
+                return info
+            }
+            val nodeId = DemoSemantics.nodeId(virtualViewId) ?: return null
+            val node = talkBackHost.node(nodeId) ?: return null
+            val fields = TalkBackBridge.fieldsFor(node)
+            val info = AccessibilityNodeInfo.obtain(decor, virtualViewId)
+            info.className = fields.className
+            info.contentDescription = fields.contentDescription
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                info.hintText = fields.hintText
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                info.stateDescription = fields.stateDescription
+            }
+            info.isEnabled = fields.isEnabled
+            info.isFocusable = fields.isFocusable
+            info.isClickable = fields.isClickable
+            info.isAccessibilityFocused = talkBackHost.focusedNodeId == nodeId
+            info.setParent(decor, HOST_VIEW_ID)
+            info.setBoundsInParent(
+                android.graphics.Rect(
+                    node.bounds[0],
+                    node.bounds[1],
+                    node.bounds[2],
+                    node.bounds[3],
+                ),
+            )
+            info.setBoundsInScreen(
+                android.graphics.Rect(
+                    node.bounds[0],
+                    node.bounds[1],
+                    node.bounds[2],
+                    node.bounds[3],
+                ),
+            )
+            if (fields.rangeCurrent != null) {
+                info.rangeInfo =
+                    AccessibilityNodeInfo.RangeInfo.obtain(
+                        AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_PERCENT,
+                        fields.rangeMin ?: 0f,
+                        fields.rangeMax ?: 100f,
+                        fields.rangeCurrent,
+                    )
+            }
+            for (actionName in fields.actions) {
+                when (actionName) {
+                    "click" -> info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+                    "scroll_forward" ->
+                        info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+                    "scroll_backward" ->
+                        info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                    "accessibility_focus" ->
+                        info.addAction(
+                            AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS,
+                        )
+                }
+            }
+            if (node.role == "slider") {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS)
+            }
+            if (node.role == "heading" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.isHeading = true
+            }
+            if (node.id == DemoSemantics.STATUS_ID) {
+                info.liveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            }
+            return info
+        }
+
+        override fun performAction(
+            virtualViewId: Int,
+            action: Int,
+            arguments: Bundle?,
+        ): Boolean {
+            val nodeId = DemoSemantics.nodeId(virtualViewId) ?: return false
+            val talkBackAction =
+                when (action) {
+                    AccessibilityNodeInfo.ACTION_CLICK -> TalkBackAction.CLICK
+                    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS ->
+                        TalkBackAction.ACCESSIBILITY_FOCUS
+                    AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS ->
+                        TalkBackAction.CLEAR_ACCESSIBILITY_FOCUS
+                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> TalkBackAction.SCROLL_FORWARD
+                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> TalkBackAction.SCROLL_BACKWARD
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id ->
+                        TalkBackAction.SET_PROGRESS
+                    else -> return false
+                }
+            val progress =
+                arguments?.getFloat(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE,
+                )
+            val result = talkBackHost.performAction(nodeId, talkBackAction, progress)
+            if (result.handled) {
+                refreshTalkBack(force = true)
+                drainTalkBackAnnouncements()
+                if (talkBackAction == TalkBackAction.ACCESSIBILITY_FOCUS) {
+                    sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)
+                }
+            }
+            return result.handled
+        }
+
+        override fun findFocus(focus: Int): AccessibilityNodeInfo? {
+            if (focus != AccessibilityNodeInfo.FOCUS_ACCESSIBILITY) return null
+            val focused = talkBackHost.focusedNodeId ?: return null
+            val virtualId = DemoSemantics.virtualId(focused) ?: return null
+            return createAccessibilityNodeInfo(virtualId)
+        }
+
+        override fun findAccessibilityNodeInfosByText(
+            text: String,
+            virtualViewId: Int,
+        ): List<AccessibilityNodeInfo> {
+            if (text.isBlank()) return emptyList()
+            return talkBackHost.tree.children
+                .filter { it.label.contains(text, ignoreCase = true) }
+                .mapNotNull { node ->
+                    DemoSemantics.virtualId(node.id)?.let { createAccessibilityNodeInfo(it) }
+                }
+        }
+
+        private fun sendVirtualEvent(
+            virtualViewId: Int,
+            eventType: Int,
+        ) {
+            val decor = window.decorView
+
+            @Suppress("DEPRECATION")
+            val event = AccessibilityEvent.obtain(eventType)
+            event.setSource(decor, virtualViewId)
+            event.className = "android.view.View"
+            event.packageName = packageName
+            decor.parent?.requestSendAccessibilityEvent(decor, event)
+        }
+    }
+
+    // -- Input device hotplug --------------------------------------------
+
+    private fun registerInputDeviceListener() {
+        val manager = getSystemService(Context.INPUT_SERVICE) as? InputManager ?: return
+        connectedInputDevices = InputDevice.getDeviceIds().size
+        manager.registerInputDeviceListener(
+            object : InputManager.InputDeviceListener {
+                override fun onInputDeviceAdded(deviceId: Int) {
+                    connectedInputDevices = InputDevice.getDeviceIds().size
+                }
+
+                override fun onInputDeviceRemoved(deviceId: Int) {
+                    connectedInputDevices = InputDevice.getDeviceIds().size
+                    // A removed gamepad must not leave buttons held.
+                    runtime.gamepad.clear()
+                    completeInput.onFocusLost()
+                    inputQueue.clear()
+                }
+
+                override fun onInputDeviceChanged(deviceId: Int) {
+                    connectedInputDevices = InputDevice.getDeviceIds().size
+                }
+            },
+            null,
+        )
+    }
+
+    // -- Complete-input conversion ----------------------------------------
+
+    /** Feeds one key into the translator+queue; true when the game owns it. */
+    public fun feedKey(
+        keyCode: Int,
+        isDown: Boolean,
+        repeatCount: Int,
+        metaState: Int,
+        source: Int,
+        unicodeChar: Int = 0,
+    ): Boolean {
+        val snapshot =
+            completeInput.onKey(
+                RawKeyEvent(
+                    keyCode = keyCode,
+                    isDown = isDown,
+                    repeatCount = repeatCount,
+                    metaState = metaState,
+                    sourceMask = source,
+                    unicodeChar = unicodeChar,
+                ),
+            )
+        inputQueue.offer(snapshot)
+        val controlId = AndroidKeyNames.controlIdFor(keyCode, source)
+        return controlId.startsWith("pad.") ||
+            inputQueue.bindings.actionFor(controlId) != null ||
+            controlId in DIGITAL_CONTROLS
+    }
+
+    /** Converts a MotionEvent (history first) into translator batches. */
+    public fun feedMotion(event: MotionEvent): InputSnapshot {
+        var snapshot = completeInput.snapshot()
+        for (batch in motionBatches(event)) {
+            snapshot = completeInput.onMotion(batch)
+            inputQueue.offer(snapshot)
+        }
+        return snapshot
+    }
+
+    private fun motionBatches(event: MotionEvent): List<RawMotionBatch> {
+        val batches = mutableListOf<RawMotionBatch>()
+        for (history in 0 until event.historySize) {
+            batches +=
+                RawMotionBatch(
+                    action = MotionAction.MOVE,
+                    actionPointerId = event.getPointerId(0),
+                    pointers =
+                        (0 until event.pointerCount).map { index ->
+                            RawPointer(
+                                pointerId = event.getPointerId(index),
+                                position =
+                                    Vec2(
+                                        event.getHistoricalX(index, history),
+                                        event.getHistoricalY(index, history),
+                                    ),
+                                tool = toolFor(event.getToolType(index)),
+                                pressure = event.getHistoricalPressure(index, history),
+                                buttonState = event.buttonState,
+                            )
+                        },
+                    eventTimeMillis = event.getHistoricalEventTime(history),
+                    sourceMask = event.source,
+                )
+        }
+        batches +=
+            RawMotionBatch(
+                action = motionActionFor(event.actionMasked),
+                actionPointerId = event.getPointerId(event.actionIndex),
+                pointers =
+                    (0 until event.pointerCount).map { index ->
+                        RawPointer(
+                            pointerId = event.getPointerId(index),
+                            position = Vec2(event.getX(index), event.getY(index)),
+                            tool = toolFor(event.getToolType(index)),
+                            pressure = event.getPressure(index),
+                            tiltRadians = event.getAxisValue(MotionEvent.AXIS_TILT, index),
+                            orientationRadians = event.getOrientation(index),
+                            hoverDistance = event.getAxisValue(MotionEvent.AXIS_DISTANCE, index),
+                            buttonState = event.buttonState,
+                        )
+                    },
+                eventTimeMillis = event.eventTime,
+                sourceMask = event.source,
+                axisValues = axisValuesFor(event),
+            )
+        return CompleteInputTranslator.expandHistorical(batches)
+    }
+
+    private fun axisValuesFor(event: MotionEvent): Map<String, Float> {
+        val axes = mutableMapOf<String, Float>()
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            axes["mouse.wheel_x"] = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            axes["mouse.wheel_y"] = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        }
+        val isGamepad =
+            event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK ||
+                event.source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD
+        if (isGamepad) {
+            axes["pad.left_stick_x"] = event.getAxisValue(MotionEvent.AXIS_X)
+            axes["pad.left_stick_y"] = event.getAxisValue(MotionEvent.AXIS_Y)
+            axes["pad.right_stick_x"] = event.getAxisValue(MotionEvent.AXIS_Z)
+            axes["pad.right_stick_y"] = event.getAxisValue(MotionEvent.AXIS_RZ)
+            // Some pads report triggers as BRAKE/GAS instead.
+            axes["pad.left_trigger"] =
+                maxOf(
+                    event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                    event.getAxisValue(MotionEvent.AXIS_BRAKE),
+                )
+            axes["pad.right_trigger"] =
+                maxOf(
+                    event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+                    event.getAxisValue(MotionEvent.AXIS_GAS),
+                )
+            axes["pad.hat_x"] = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+            axes["pad.hat_y"] = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        }
+        return axes
+    }
+
+    private fun toolFor(toolType: Int): RawTool =
+        when (toolType) {
+            MotionEvent.TOOL_TYPE_FINGER -> RawTool.FINGER
+            MotionEvent.TOOL_TYPE_STYLUS -> RawTool.STYLUS
+            MotionEvent.TOOL_TYPE_ERASER -> RawTool.ERASER
+            MotionEvent.TOOL_TYPE_MOUSE -> RawTool.MOUSE
+            else -> RawTool.UNKNOWN
+        }
+
+    private fun motionActionFor(actionMasked: Int): MotionAction =
+        when (actionMasked) {
+            MotionEvent.ACTION_DOWN -> MotionAction.DOWN
+            MotionEvent.ACTION_POINTER_DOWN -> MotionAction.POINTER_DOWN
+            MotionEvent.ACTION_POINTER_UP -> MotionAction.POINTER_UP
+            MotionEvent.ACTION_UP -> MotionAction.UP
+            MotionEvent.ACTION_CANCEL -> MotionAction.CANCEL
+            MotionEvent.ACTION_HOVER_MOVE -> MotionAction.HOVER_MOVE
+            MotionEvent.ACTION_HOVER_ENTER -> MotionAction.HOVER_ENTER
+            MotionEvent.ACTION_HOVER_EXIT -> MotionAction.HOVER_EXIT
+            MotionEvent.ACTION_SCROLL -> MotionAction.SCROLL
+            MotionEvent.ACTION_BUTTON_PRESS -> MotionAction.BUTTON_PRESS
+            MotionEvent.ACTION_BUTTON_RELEASE -> MotionAction.BUTTON_RELEASE
+            else -> MotionAction.MOVE
+        }
 
     private fun drawFrame() {
         val holder = surfaceHolder ?: return
@@ -200,6 +768,8 @@ public class MainActivity :
     // -- Touch input --------------------------------------------------------
 
     public override fun onTouchEvent(event: MotionEvent): Boolean {
+        feedMotion(event)
+        feedVirtualControls(event)
         feedInputBridge(event)
         val gestures = mutableListOf<Gesture>()
         when (event.actionMasked) {
@@ -260,15 +830,73 @@ public class MainActivity :
         return true
     }
 
+    private fun feedVirtualControls(event: MotionEvent) {
+        if (runtime.surfaceWidth <= 0 || runtime.surfaceHeight <= 0) return
+        val index = event.actionIndex
+        val normalized =
+            Vec2(
+                event.getX(index) / runtime.surfaceWidth,
+                event.getY(index) / runtime.surfaceHeight,
+            )
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+                virtualControls.onPointer(
+                    event.getPointerId(index),
+                    normalized,
+                    isDown = true,
+                    isUp = false,
+                )
+            MotionEvent.ACTION_MOVE ->
+                for (pointerIndex in 0 until event.pointerCount) {
+                    virtualControls.onPointer(
+                        event.getPointerId(pointerIndex),
+                        Vec2(
+                            event.getX(pointerIndex) / runtime.surfaceWidth,
+                            event.getY(pointerIndex) / runtime.surfaceHeight,
+                        ),
+                        isDown = false,
+                        isUp = false,
+                    )
+                }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
+                virtualControls.onPointer(
+                    event.getPointerId(index),
+                    normalized,
+                    isDown = false,
+                    isUp = true,
+                )
+            MotionEvent.ACTION_CANCEL -> virtualControls.reset()
+        }
+    }
+
     // -- Gamepad / keyboard input ------------------------------------------
 
     public override fun onKeyDown(
         keyCode: Int,
         event: KeyEvent,
     ): Boolean {
+        val owned =
+            feedKey(
+                keyCode,
+                isDown = true,
+                repeatCount = event.repeatCount,
+                metaState = event.metaState,
+                source = event.source,
+                unicodeChar = event.unicodeChar,
+            )
         val button = gamepadButtonFor(keyCode)
         if (button != null && event.repeatCount == 0) {
             runtime.gamepad.setButton(button, down = true)
+            return true
+        }
+        if (owned) return true
+        // Text entry: printable keys commit, backspace deletes a
+        // whole code point; game keys above never reach here.
+        if (keyCode == KeyEvent.KEYCODE_DEL) {
+            return textInput.deleteBeforeCursor()
+        }
+        if (event.unicodeChar > 0 && !event.isCtrlPressed && !event.isAltPressed) {
+            textInput.commit(event.unicodeChar.toChar().toString())
             return true
         }
         return super.onKeyDown(keyCode, event)
@@ -278,15 +906,35 @@ public class MainActivity :
         keyCode: Int,
         event: KeyEvent,
     ): Boolean {
+        val owned =
+            feedKey(
+                keyCode,
+                isDown = false,
+                repeatCount = event.repeatCount,
+                metaState = event.metaState,
+                source = event.source,
+            )
         val button = gamepadButtonFor(keyCode)
         if (button != null) {
             runtime.gamepad.setButton(button, down = false)
             return true
         }
+        if (owned) return true
         return super.onKeyUp(keyCode, event)
     }
 
+    public override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        // Hover/scroll/mouse-button events arrive here, not onTouchEvent.
+        val handled = onGenericMotionEvent(event)
+        return handled || super.dispatchGenericMotionEvent(event)
+    }
+
     public override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        feedMotion(event)
+        val isMouseOrStylus =
+            event.source and InputDevice.SOURCE_MOUSE == InputDevice.SOURCE_MOUSE ||
+                event.source and InputDevice.SOURCE_STYLUS == InputDevice.SOURCE_STYLUS
+        if (isMouseOrStylus) return true
         val isGamepad =
             event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK ||
                 event.source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD
@@ -515,5 +1163,21 @@ public class MainActivity :
         vibrator.vibrate(
             VibrationEffect.createWaveform(waveform.timingsMillis, waveform.amplitudes, -1),
         )
+    }
+
+    private companion object {
+        const val HOST_VIEW_ID: Int = -1
+        const val SAVED_PREFIX: String = "ma3d.scene."
+        val DIGITAL_CONTROLS: Set<String> =
+            setOf(
+                "key.w",
+                "key.a",
+                "key.s",
+                "key.d",
+                "key.up",
+                "key.down",
+                "key.left",
+                "key.right",
+            )
     }
 }
