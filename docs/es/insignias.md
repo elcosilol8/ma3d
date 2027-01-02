@@ -177,3 +177,16 @@ Rotfall: WASD/flechas mueven, mouse o J disparan, Espacio dashea,
 T modo en el menú, C códice, 1/2/3 elección de mejora tras matar
 al jefe, 4/5/6 comprar mods de arma (perforante/nova/imán) con
 núcleos desde la oleada 4.
+
+## Oleada 9 — la Corte de ceniza (todos los insignias)
+
+Emberfall Acto IV (edictos, favor/rango, duelos, asedios,
+reliquias mayores, diario 43–54, guardado v7), el insignia 2D en
+cincuenta y dos niveles y trece mundos con medallas/maestría y
+Endless mundos 11–13 (estandartes, minas del cielo, fragmentos de
+corona, guardado v6), Rotfall estandartes/minas/edictos (guardado
+v2) y Shardhold edictos, oleadas de asedio y forja de corona
+(guardado v3). Notas completas: [Oleada 9](oleada9.md). Controles
+nuevos: pestaña corte de Emberfall (V, TAB ×4; 1–6 edictos, 7
+duelo, 8 reliquia mayor, 9 desafiar), Rotfall 7/8/9 edictos,
+Shardhold K edicto y O forjar corona.

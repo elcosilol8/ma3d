@@ -227,3 +227,13 @@ README del CLI. Necesita un JDK 21 en la máquina destino
   Ma3d: no hay telemetría, ni chequeo de actualizaciones, ni llamada
   a registro hospedado en el toolchain. Revisá contención local de
   disco/lock (otro proceso Gradle/toolchain).
+
+## Comandos de calidad de la oleada 9
+
+`ma3d lint` (L9xx), `ma3d deps` (grafo de scripts, ciclos fallan),
+`ma3d i18n` (cobertura tr(en, es)), `ma3d a11y` (piso 12px, hooks
+de ajustes), `ma3d add-scene <nombre>` (plantilla D2, sin
+sobrescribir) y `ma3d release` (verify + lint + i18n + a11y +
+lockfile en un veredicto — la puerta de CI antes de un build de
+tienda). Todos offline, deterministas y limpios con `--json`. Ver
+[Oleada 9](oleada9.md).

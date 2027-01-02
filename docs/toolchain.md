@@ -214,3 +214,12 @@ CLI README. It needs a JDK 21 on the target machine
   it is not Ma3d: there is no telemetry, no update check, no hosted
   registry call in the toolchain. Check local disk/lock contention
   (another Gradle/toolchain process) instead.
+
+## Wave 9 quality commands
+
+`ma3d lint` (L9xx), `ma3d deps` (script graph, cycles fail),
+`ma3d i18n` (tr(en, es) coverage), `ma3d a11y` (12px floor,
+settings hooks), `ma3d add-scene <name>` (D2 scaffold, no
+overwrite) and `ma3d release` (verify + lint + i18n + a11y +
+lockfile in one verdict — the CI gate before a store build). All
+offline, deterministic and `--json`-clean. See [Wave 9](wave9.md).

@@ -155,3 +155,15 @@ targeting mode (first/strong/last/close/weak).
 Rotfall: WASD/arrows move, mouse or J fire, Space dash, T mode in
 the menu, C codex, 1/2/3 upgrade draft after boss kills, 4/5/6 buy
 weapon mods (pierce/nova/magnet) with cores from wave 4.
+
+## Wave 9 — the Ashen Court (all flagships)
+
+Emberfall Act IV (edicts, favour/rank, duels, sieges, greater
+relics, journal 43–54, save v7), the 2D flagship at fifty-two
+levels in thirteen worlds with medals/mastery and Endless worlds
+11–13 (banners, sky mines, crown shards, save v6), Rotfall court
+banners/mines/edicts (save v2) and Shardhold edicts, siege waves
+and crown forging (save v3). Full notes: [Wave 9](wave9.md).
+Controls add: Emberfall court tab (V, TAB ×4; 1–6 edicts, 7 duel,
+8 greater relic, 9 defy), Rotfall 7/8/9 edicts, Shardhold K edict
+and O forge crown.
