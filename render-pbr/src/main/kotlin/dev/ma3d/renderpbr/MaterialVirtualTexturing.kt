@@ -326,6 +326,16 @@ public class MaterialStreamer(
 
     public fun stateOf(page: VirtualTexturePage): GroupState = groups[page.pack()]?.state ?: GroupState.NOT_RESIDENT
 
+    /** All tracked groups (resident, pinned and in-flight), page-key order. */
+    public fun residentGroups(): List<ResidentGroup> = groups.values.sortedBy { it.page.pack() }
+
+    /** Groups sampleable right now (RESIDENT or PINNED, required complete). */
+    public fun sampleableGroups(): List<ResidentGroup> =
+        residentGroups().filter { group ->
+            (group.state == GroupState.RESIDENT || group.state == GroupState.PINNED) &&
+                (materials[group.page.textureId]?.let { group.requiredComplete(it) } == true)
+        }
+
     public fun group(page: VirtualTexturePage): ResidentGroup? = groups[page.pack()]
 
     public fun residentBytes(): Long {
