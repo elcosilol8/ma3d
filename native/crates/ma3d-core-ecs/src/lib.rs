@@ -31,6 +31,12 @@
 //! identical. The shared vectors in `native/equivalence/ecs.json`
 //! pin this contract.
 
+pub mod events;
+pub mod hierarchy;
+
+pub use events::{ByteEventBus, EventChannel, EventReader, SequencedEvent};
+pub use hierarchy::{mat4_mul, mat4_transform_point, mat4_translation, Hierarchy, Transform};
+
 use std::collections::BTreeMap;
 
 /// Entity handle: a monotonic index, never reused within a world.
