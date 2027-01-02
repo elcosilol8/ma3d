@@ -13,6 +13,20 @@
 //! replay screenshots and golden-image tests, so every sort key is
 //! total and tie-broken by entity id.
 
+pub mod hiz;
+pub mod mesh_opt;
+pub mod shadow;
+
+pub use hiz::{occluded_flags, project_sphere, DepthPyramid};
+pub use mesh_opt::{
+    average_cache_miss_ratio, compute_aabb, compute_bounding_sphere, compute_smooth_normals,
+    optimize_vertex_cache, remove_degenerate_triangles,
+};
+pub use shadow::{
+    cascade_index_for_distance, cascade_splits, fit_cascade_bounds, frustum_slice_corners,
+    plan_cascades, CascadeBounds,
+};
+
 use ma3d_physics::{Aabb, Vec3};
 use std::collections::BTreeSet;
 

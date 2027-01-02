@@ -78,6 +78,39 @@ int32_t ma3d_native_physics_step(void *handle);
 int32_t ma3d_native_physics_body_state(void *handle, int32_t body_id, float *out);
 uint64_t ma3d_native_physics_state_hash(void *handle);
 
+/* Batch physics (wave 8): one crossing per batch, never per body.
+ * Spawn record = 10 floats: x,y,z, vx,vy,vz, radius, mass,
+ * restitution, friction. All-or-nothing; ids written to out_ids. */
+#define MA3D_SPAWN_STRIDE 10
+int32_t ma3d_native_physics_add_spheres_batch(void *handle, const float *data,
+                                              size_t count, int32_t *out_ids);
+int32_t ma3d_native_physics_step_n(void *handle, uint32_t count);
+/* Body state record = 8 floats: x,y,z, vx,vy,vz, radius, flags
+ * (bit0 grounded, bit1 sleeping, bit2 removed), id order.
+ * out_body_count always set; status 2 when capacity is too small. */
+#define MA3D_BODY_STATE_STRIDE 8
+int32_t ma3d_native_physics_body_states(void *handle, float *out,
+                                        size_t capacity_floats,
+                                        int32_t *out_body_count);
+/* Opt-in sleeping (off by default). Disabling wakes every body. */
+int32_t ma3d_native_physics_set_sleeping(void *handle, int32_t enabled,
+                                         float linear_speed_threshold,
+                                         float time_to_sleep,
+                                         float wake_impact_speed);
+/* Wakes a body + its island: 1 exists, 0 unknown, negative status. */
+int32_t ma3d_native_physics_wake_body(void *handle, int32_t body_id);
+/* out receives 6 ints: candidate_pairs, resolved_pairs,
+ * awake_bodies, sleeping_bodies, islands, used_spatial_hash. */
+int32_t ma3d_native_physics_last_step_stats(void *handle, int32_t *out);
+
+/* LZ4-framed compression (4-byte length + LZ4 block). */
+int32_t ma3d_native_lz4_compress(const unsigned char *data, size_t len,
+                                 unsigned char *out, size_t capacity,
+                                 size_t *out_len);
+int32_t ma3d_native_lz4_decompress(const unsigned char *data, size_t len,
+                                   unsigned char *out, size_t capacity,
+                                   size_t *out_len);
+
 /* Archetype ECS world (Kotlin ArchetypeWorld semantics).
  * Register component types in qualified-name order. */
 void *ma3d_native_ecs_create(void);
