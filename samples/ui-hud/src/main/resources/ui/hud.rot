@@ -18,7 +18,7 @@
 //   - hot-reloadable `val` theme tuning with `var` menu state preserved.
 //
 // Screens: 0 title, 1 HUD, 2 pause, 3 settings, 4 inventory, 5 quests,
-// 6 shop, 7 achievements, 8 dialogue (wave 7).
+// 6 shop, 7 achievements, 8 dialogue (wave 7), 9 court (wave 9).
 
 val viewWidth = 1280.0
 val viewHeight = 720.0
@@ -322,6 +322,7 @@ fun updateMenus() {
             if (keyPressed("b")) { emitEvent("shop", 0) }
             if (keyPressed("a")) { emitEvent("achievements", 0) }
             if (keyPressed("d")) { emitEvent("dialogue", 0) }
+            if (keyPressed("c")) { emitEvent("court", 0) }
             if (keyPressed("p")) { cycleProfile() }
         }
         1 -> {
@@ -373,6 +374,7 @@ fun updateMenus() {
         }
         6 -> updateShop()
         8 -> updateDialogue()
+        9 -> updateCourt()
         else -> {
             if (keyPressed("escape") || keyPressed("a")) {
                 emitEvent("back", 0)
@@ -746,6 +748,141 @@ fun chooseDialogue(index: Int) {
     dialogueCursor = 0
 }
 
+
+// ---------------------------------------------------------------------------
+// Wave 9 screen: the Ashen Court (9). The edict picker every flagship
+// shares, in the D2 identity — white on black, matte type, one
+// accent. Focus navigation and announcements work exactly like the
+// other screens; issuing an edict emits `edict` for the shell, and
+// the favour/rank state is script-owned so hot reload preserves it.
+// Opened with C from the title (the shell maps the event to screen 9).
+// ---------------------------------------------------------------------------
+
+var courtFavor = 25
+var courtEdict = 0
+var courtCursor = 0
+var edictsIssued = 0
+
+fun courtRank(): Int = when {
+    courtFavor >= 120 -> 5
+    courtFavor >= 80 -> 4
+    courtFavor >= 50 -> 3
+    courtFavor >= 25 -> 2
+    courtFavor >= 10 -> 1
+    else -> 0
+}
+
+fun courtRankName(rank: Int): String = when (rank) {
+    1 -> tr("Ash Friend", "Amigo de la ceniza")
+    2 -> tr("Court Speaker", "Voz de la corte")
+    3 -> tr("Ember Knight", "Caballero de brasa")
+    4 -> tr("Court Champion", "Campeon de la corte")
+    5 -> tr("Two-Flame Regent", "Regente de dos llamas")
+    else -> tr("Unnoticed", "Sin notar")
+}
+
+fun courtEdictName(index: Int): String = when (index) {
+    1 -> tr("Edict of the Tithe", "Edicto del diezmo")
+    2 -> tr("Edict of the Vigil", "Edicto de la vigilia")
+    3 -> tr("Edict of the Hunt", "Edicto de la caceria")
+    4 -> tr("Edict of Mercy", "Edicto de la misericordia")
+    5 -> tr("Edict of Silence", "Edicto del silencio")
+    6 -> tr("Edict of Dawn", "Edicto del alba")
+    else -> tr("No edict in force", "Sin edicto vigente")
+}
+
+fun courtEdictFavour(index: Int): String = when (index) {
+    1 -> tr("+20% gold", "+20% de oro")
+    2 -> tr("+18 armor", "+18 de armadura")
+    3 -> tr("+15% damage", "+15% de dano")
+    4 -> tr("revives heal more", "revivir cura mas")
+    5 -> tr("+35% mana regen", "+35% de mana")
+    6 -> tr("+10% crit", "+10% de critico")
+    else -> ""
+}
+
+fun courtEdictPrice(index: Int): String = when (index) {
+    1 -> tr("the Court taxes every dawn", "la Corte cobra cada alba")
+    2 -> tr("dash recharges slower", "esquiva mas lenta")
+    3 -> tr("foes hit 12% harder", "enemigos pegan 12% mas")
+    4 -> tr("party damage -8%", "dano del grupo -8%")
+    5 -> tr("melee damage -10%", "cuerpo a cuerpo -10%")
+    6 -> tr("nights last longer", "noches mas largas")
+    else -> ""
+}
+
+fun issueCourtEdict(index: Int): Bool {
+    if (index < 1 || index > 6) { return false }
+    if (index == courtEdict) { return false }
+    val cost = if (edictsIssued == 0) { 0 } else { 5 }
+    if (courtFavor < cost) {
+        toast(tr("Not enough favour", "Favor insuficiente"))
+        emitEvent("edict-denied", index)
+        return false
+    }
+    courtFavor -= cost
+    courtEdict = index
+    edictsIssued += 1
+    toast(courtEdictName(index))
+    announce(courtEdictName(index) + ": " + courtEdictFavour(index) +
+        ", " + courtEdictPrice(index))
+    playSound("edict", 0.9, 1.0)
+    emitEvent("edict", index)
+    return true
+}
+
+fun drawCourt() {
+    // D2: pure black ground, white matte type, single accent edge.
+    drawRect(0.0, 0.0, viewWidth, viewHeight, "#000000", 18)
+    drawRect(290.0, 60.0, 700.0, 600.0, "#000000", 20)
+    drawRect(290.0, 60.0, 700.0, 4.0, "#ffffff", 21)
+    centeredLabel(640.0, 130.0,
+        tr("THE ASHEN COURT", "LA CORTE DE CENIZA"), 40.0, "#ffffff")
+    centeredLabel(640.0, 168.0,
+        courtRankName(courtRank()) +
+            tr(" · favour ", " · favor ") + toString(courtFavor),
+        18.0, "#ffffff")
+    bar(440.0, 186.0, 400.0, courtFavor / 120.0, "#ffffff")
+    for (index in 1 until 7) {
+        val y = 222.0 + (index - 1) * 62.0
+        val focused = courtCursor == index - 1
+        val active = courtEdict == index
+        if (focused) {
+            drawRect(360.0, y - 6.0, 560.0, 54.0, "#1a1a1a", 21)
+            drawRect(360.0, y - 6.0, 4.0, 54.0, "#ffffff", 22)
+        }
+        val marker = if (active) { "> " } else { "  " }
+        label(384.0, y + 20.0, marker + courtEdictName(index), 20.0,
+            if (active) { Theme.accent } else { "#ffffff" })
+        label(384.0, y + 44.0,
+            courtEdictFavour(index) + " · " + courtEdictPrice(index),
+            15.0, Theme.muted)
+    }
+    centeredLabel(640.0, 628.0,
+        tr("Arrows + ENTER issue · ESC back",
+            "Flechas + ENTER emitir · ESC volver"),
+        16.0, Theme.muted)
+}
+
+fun updateCourt() {
+    if (keyPressed("down") || keyPressed("s")) {
+        courtCursor = (courtCursor + 1) % 6
+        announce(courtEdictName(courtCursor + 1))
+        playSound("menu-move", 0.5, 1.0)
+    }
+    if (keyPressed("up") || keyPressed("w")) {
+        courtCursor = (courtCursor + 5) % 6
+        announce(courtEdictName(courtCursor + 1))
+        playSound("menu-move", 0.5, 1.05)
+    }
+    if (keyPressed("enter") || keyPressed("space")) {
+        issueCourtEdict(courtCursor + 1)
+    }
+    if (keyPressed("escape") || keyPressed("c")) {
+        emitEvent("back", 0)
+    }
+}
+
 // Entry points the Kotlin shell calls.
 fun boot() {
     saveSetVersion(1)
@@ -768,6 +905,7 @@ fun onTick(dt: Float) {
         5 -> drawQuests()
         6 -> drawShop()
         7 -> drawAchievements()
+        9 -> drawCourt()
         else -> drawDialogue()
     }
     drawToast()
@@ -782,5 +920,7 @@ fun summary(): String {
         " textScale=" + toString(int(textScale * 100.0)) +
         " purchases=" + toString(purchasesMade) +
         " achievements=" + toString(achievementsUnlocked) +
-        " profile=" + toString(accessProfile)
+        " profile=" + toString(accessProfile) +
+        " court=" + toString(courtFavor) +
+        " edict=" + toString(courtEdict)
 }
