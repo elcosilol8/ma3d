@@ -263,6 +263,7 @@ public fun isAssignableRich(
  * recording bindings. Returns false on a structural mismatch. Numeric
  * widening is honoured: unifying T with Int after T=Float keeps Float.
  */
+@Suppress("CyclomaticComplexMethod") // exhaustive type-shape dispatch
 internal fun unifyType(
     pattern: TypeExpr,
     actual: TypeExpr,
@@ -271,13 +272,27 @@ internal fun unifyType(
     when (pattern) {
         is TypeExpr.Variable -> {
             val existing = bindings[pattern.name]
-            if (existing == null) {
-                bindings[pattern.name] = actual
-                true
-            } else {
-                val joined = TypeExpr.join(existing, actual)
-                bindings[pattern.name] = joined
-                true
+            when {
+                // `T` against `T` (a lambda parameter typed by the
+                // still-open variable) binds nothing.
+                actual == pattern -> true
+                // Null/Any carry no element type: `getOr(map, key, null)`
+                // must not bind V = Null and poison the result type.
+                actual == TypeExpr.NULL || actual == TypeExpr.ANY -> true
+                existing == null -> {
+                    if (pattern.name !in actual.variables()) {
+                        bindings[pattern.name] = actual
+                    }
+                    true
+                }
+                // An actual still mentioning the variable (lambda
+                // checked before inference closed it) must not widen
+                // the binding into a union like `Enemy | T`.
+                pattern.name in actual.variables() -> true
+                else -> {
+                    bindings[pattern.name] = TypeExpr.join(existing, actual)
+                    true
+                }
             }
         }
         is TypeExpr.Generic -> {

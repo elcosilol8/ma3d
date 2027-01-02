@@ -1536,6 +1536,38 @@ public class Parser(
                         val op = advance()
                         Expr.IsType(left, parseType(), op.span)
                     }
+                    TokenKind.BANG -> {
+                        if (peekAt(1).kind != TokenKind.IS &&
+                            peekAt(1).kind != TokenKind.IN
+                        ) {
+                            return left
+                        }
+                        // Kotlin-style negated tests: `x !is Circle`
+                        // and `x !in list` desugar to `!(x is Circle)`
+                        // / `!(x in list)`, so checker narrowing and
+                        // every backend see the plain forms.
+                        val op = advance()
+                        if (check(TokenKind.IS)) {
+                            advance()
+                            Expr.Unary(
+                                UnaryOp.NOT,
+                                Expr.IsType(left, parseType(), op.span),
+                                op.span,
+                            )
+                        } else {
+                            advance() // in
+                            Expr.Unary(
+                                UnaryOp.NOT,
+                                Expr.Binary(
+                                    BinaryOp.IN,
+                                    left,
+                                    parseShift(),
+                                    op.span,
+                                ),
+                                op.span,
+                            )
+                        }
+                    }
                     else -> return left
                 }
         }
@@ -1736,7 +1768,30 @@ public class Parser(
         if (!check(TokenKind.LBRACE)) return false
         val next = peekAt(1)
         return when (next.kind) {
-            TokenKind.RBRACE, TokenKind.ELLIPSIS, TokenKind.LBRACKET -> true
+            TokenKind.RBRACE, TokenKind.ELLIPSIS -> true
+            // `{[key]: v}` is a computed-key map, but `{ [a, b] }` is a
+            // lambda returning a list: only a colon after the closing
+            // bracket makes it a map.
+            TokenKind.LBRACKET -> {
+                var depth = 0
+                var offset = 1
+                var colonAfterBracket = false
+                while (true) {
+                    val kind = peekAt(offset).kind
+                    if (kind == TokenKind.EOF) break
+                    if (kind == TokenKind.LBRACKET) depth++
+                    if (kind == TokenKind.RBRACKET) {
+                        depth--
+                        if (depth == 0) {
+                            colonAfterBracket =
+                                peekAt(offset + 1).kind == TokenKind.COLON
+                            break
+                        }
+                    }
+                    offset++
+                }
+                colonAfterBracket
+            }
             TokenKind.STRING_LITERAL -> peekAt(2).kind == TokenKind.COLON
             TokenKind.IDENT -> peekAt(2).kind == TokenKind.COLON && !looksLikeBraceLambda()
             else -> false
@@ -1771,6 +1826,20 @@ public class Parser(
             if (!match(TokenKind.COMMA)) break
         }
         return parameters
+    }
+
+    /** Single-expression if/else chain as a ternary, or null. */
+    private fun ifExpressionOf(statement: Stmt.If): Expr? {
+        fun branchValue(body: List<Stmt>): Expr? =
+            when (val only = body.singleOrNull()) {
+                is Stmt.Expression -> only.expr
+                is Stmt.Return -> only.value
+                is Stmt.If -> ifExpressionOf(only)
+                else -> null
+            }
+        val thenExpr = branchValue(statement.thenBody) ?: return null
+        val elseExpr = branchValue(statement.elseBody) ?: return null
+        return Expr.Ternary(statement.condition, thenExpr, elseExpr, statement.span)
     }
 
     /**
@@ -1834,6 +1903,12 @@ public class Parser(
         val last = body.lastOrNull()
         if (last is Stmt.Expression) {
             body[body.size - 1] = Stmt.Return(last.expr, last.span)
+        } else if (last is Stmt.If) {
+            // Kotlin lambda value: `{ if (c) { a } else { b } }` is
+            // the if-expression, not a Unit statement.
+            ifExpressionOf(last)?.let { expr ->
+                body[body.size - 1] = Stmt.Return(expr, last.span)
+            }
         }
         return Expr.Lambda(parameters, null, body, token.span, null, suspend = suspend)
     }
@@ -2226,6 +2301,11 @@ public class Parser(
         functions: MutableList<FunctionDecl>,
     ) {
         expect(TokenKind.LBRACE, "'{' to start class body")
+        // Methods are lowered after the whole body is parsed, so a
+        // method may reference a property declared below it
+        // (`fun play() { plays += 1 }` before `var plays = 0`),
+        // matching Kotlin member order independence.
+        val pendingMethods = mutableListOf<FunctionDecl>()
         while (!check(TokenKind.RBRACE)) {
             if (check(TokenKind.EOF)) fail("Expected '}' to close class body")
             skipSemicolons()
@@ -2237,13 +2317,7 @@ public class Parser(
                     val method = parseFunction(exported = false, suspend = methodSuspend)
                     methods += method
                     methodNames += method.name
-                    functions +=
-                        methodFunction(
-                            typeName,
-                            method,
-                            constructorFields + bodyFields,
-                            singletonName = if (isObjectBody) typeName else null,
-                        )
+                    pendingMethods += method
                 }
                 isIdent("companion") && isIdentAt(1, "object") -> {
                     advance()
@@ -2284,6 +2358,15 @@ public class Parser(
             }
         }
         advance() // }
+        for (method in pendingMethods) {
+            functions +=
+                methodFunction(
+                    typeName,
+                    method,
+                    constructorFields + bodyFields,
+                    singletonName = if (isObjectBody) typeName else null,
+                )
+        }
     }
 
     /**
@@ -2528,6 +2611,9 @@ public class Parser(
                 RotType.MAP,
                 Expr.MapLiteral(entries, token.span),
                 token.span,
+                // Typed as the enum itself so `Kind.BAT` is a Kind and
+                // `Kind.NOPE` fails at compile time, not at runtime.
+                richType = TypeExpr.Named(name),
                 exported = exported,
             )
     }
@@ -2676,6 +2762,10 @@ public class Parser(
                 RotType.MAP,
                 Expr.MapLiteral(entries, token.span),
                 token.span,
+                // The singleton is typed as its own declared type, not as
+                // a bare Map: `Audio.volume` resolves against the object
+                // fields and `Audio.nope` is a compile-time error.
+                richType = TypeExpr.Named(name),
                 exported = exported,
             )
     }
