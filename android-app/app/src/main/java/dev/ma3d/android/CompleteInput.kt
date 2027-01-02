@@ -104,9 +104,24 @@ public data class InputSnapshot(
  * Not thread-safe: feed it from the UI thread, like the events arrive.
  */
 public class CompleteInputTranslator(
-    public val surfaceWidthPx: Float = 0f,
-    public val surfaceHeightPx: Float = 0f,
+    surfaceWidthPx: Float = 0f,
+    surfaceHeightPx: Float = 0f,
 ) {
+    public var surfaceWidthPx: Float = surfaceWidthPx
+        private set
+    public var surfaceHeightPx: Float = surfaceHeightPx
+        private set
+
+    /** Surface resized/rotated: normalized touch follows the new size. */
+    public fun resize(
+        widthPx: Float,
+        heightPx: Float,
+    ) {
+        require(widthPx >= 0f && heightPx >= 0f) { "surface size must not be negative" }
+        surfaceWidthPx = widthPx
+        surfaceHeightPx = heightPx
+    }
+
     private val values = LinkedHashMap<String, Float>()
     private val pointers = LinkedHashMap<Int, RawPointer>()
     private val heldKeys = LinkedHashSet<Int>()
@@ -269,6 +284,9 @@ public class CompleteInputTranslator(
             }
             setControl("stylus.pressure", 0f, pressed, released)
             setControl("stylus.hover", 0f, pressed, released)
+            for (slot in 0 until MAX_POINTER_SLOTS) {
+                setControl("touch.pointer_$slot" + "_down", 0f, pressed, released)
+            }
             return
         }
         val normalizedX =
@@ -293,6 +311,29 @@ public class CompleteInputTranslator(
         }
         if (primary.tool == RawTool.MOUSE) {
             updateMouseButtons(primary.buttonState, pressed, released)
+        }
+        // Every active pointer gets stable slot controls in touch order,
+        // so two-finger gameplay reads pointer_0/pointer_1 without
+        // caring which Android pointer ids the driver assigned.
+        pointers.values.forEachIndexed { slot, pointer ->
+            val prefix = "touch.pointer_$slot"
+            values[prefix + "_x"] =
+                if (surfaceWidthPx > 0f) {
+                    (pointer.position.x / surfaceWidthPx).coerceIn(0f, 1f)
+                } else {
+                    pointer.position.x
+                }
+            values[prefix + "_y"] =
+                if (surfaceHeightPx > 0f) {
+                    (pointer.position.y / surfaceHeightPx).coerceIn(0f, 1f)
+                } else {
+                    pointer.position.y
+                }
+            setControl(prefix + "_down", if (pointer.pressure > 0f) 1f else 0f, pressed, released)
+            values[prefix + "_pressure"] = pointer.pressure.coerceIn(0f, 1f)
+        }
+        for (slot in pointers.size until MAX_POINTER_SLOTS) {
+            setControl("touch.pointer_$slot" + "_down", 0f, pressed, released)
         }
     }
 
@@ -354,6 +395,7 @@ public class CompleteInputTranslator(
     }
 
     public companion object {
+        public const val MAX_POINTER_SLOTS: Int = 4
         public const val TRIGGER_PRESS: Float = 0.55f
         public const val TRIGGER_RELEASE: Float = 0.35f
 
@@ -428,6 +470,57 @@ public object AndroidKeyNames {
             58 to "key.alt_right",
             4 to "key.back",
             82 to "key.menu",
+            7 to "key.0",
+            8 to "key.1",
+            9 to "key.2",
+            10 to "key.3",
+            11 to "key.4",
+            12 to "key.5",
+            13 to "key.6",
+            14 to "key.7",
+            15 to "key.8",
+            16 to "key.9",
+            131 to "key.f1",
+            132 to "key.f2",
+            133 to "key.f3",
+            134 to "key.f4",
+            135 to "key.f5",
+            136 to "key.f6",
+            137 to "key.f7",
+            138 to "key.f8",
+            139 to "key.f9",
+            140 to "key.f10",
+            141 to "key.f11",
+            142 to "key.f12",
+            92 to "key.page_up",
+            93 to "key.page_down",
+            122 to "key.home",
+            123 to "key.end",
+            124 to "key.insert",
+            112 to "key.delete",
+            115 to "key.caps_lock",
+            144 to "key.numpad_0",
+            145 to "key.numpad_1",
+            146 to "key.numpad_2",
+            147 to "key.numpad_3",
+            148 to "key.numpad_4",
+            149 to "key.numpad_5",
+            150 to "key.numpad_6",
+            151 to "key.numpad_7",
+            152 to "key.numpad_8",
+            153 to "key.numpad_9",
+            160 to "key.numpad_enter",
+            68 to "key.grave",
+            69 to "key.minus",
+            70 to "key.equals",
+            71 to "key.left_bracket",
+            72 to "key.right_bracket",
+            73 to "key.backslash",
+            74 to "key.semicolon",
+            75 to "key.apostrophe",
+            76 to "key.slash",
+            55 to "key.comma",
+            56 to "key.period",
         )
 
     private val gamepadNames: Map<Int, String> =

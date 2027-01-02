@@ -69,6 +69,22 @@ public class DemoScene(
     public var gyroPan: Vec2 = Vec2.ZERO
         private set
 
+    /** Camera pan from consumed control input (keys/sticks/virtual stick). */
+    public var controlPan: Vec2 = Vec2.ZERO
+        private set
+
+    /** Paused by start/escape/TalkBack toggle: simulation holds still. */
+    public var paused: Boolean = false
+        private set
+
+    /** How hard the touch attractor pulls (stylus/touch pressure). */
+    public var attractorStrength: Float = 1f
+        private set
+
+    /** Bursts fired through any input path (tap, key, pad, TalkBack). */
+    public var burstCount: Int = 0
+        private set
+
     init {
         require(bodyCount > 0) { "bodyCount must be positive" }
         repeat(bodyCount) { index ->
@@ -101,6 +117,7 @@ public class DemoScene(
         when (gesture) {
             is Gesture.Tap -> {
                 tapCount++
+                burstCount++
                 burst(gesture.position)
             }
             is Gesture.Pinch -> zoom = (zoom * gesture.scaleFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
@@ -120,8 +137,79 @@ public class DemoScene(
             )
     }
 
-    /** One fixed simulation step. */
+    public fun setPaused(value: Boolean) {
+        paused = value
+    }
+
+    /** Pans the camera by consumed input, clamped to half the surface. */
+    public fun panCamera(
+        deltaX: Float,
+        deltaY: Float,
+    ) {
+        val maxPanX = (width / 2f).coerceAtLeast(0f)
+        val maxPanY = (height / 2f).coerceAtLeast(0f)
+        controlPan =
+            Vec2(
+                (controlPan.x + deltaX).coerceIn(-maxPanX, maxPanX),
+                (controlPan.y + deltaY).coerceIn(-maxPanY, maxPanY),
+            )
+    }
+
+    /** Multiplicative zoom from triggers/wheel/bumpers/TalkBack slider. */
+    public fun zoomBy(factor: Float) {
+        require(factor > 0f) { "zoom factor must be positive" }
+        zoom = (zoom * factor).coerceIn(MIN_ZOOM, MAX_ZOOM)
+    }
+
+    /** Absolute zoom as a percentage of the slider range, for TalkBack. */
+    public fun setZoomPercent(percent: Float) {
+        val fraction = (percent / 100f).coerceIn(0f, 1f)
+        zoom = MIN_ZOOM + fraction * (MAX_ZOOM - MIN_ZOOM)
+    }
+
+    /** Zoom as a percentage of the slider range, for TalkBack. */
+    public fun zoomPercent(): Float = (zoom - MIN_ZOOM) / (MAX_ZOOM - MIN_ZOOM) * 100f
+
+    public fun resetCamera() {
+        controlPan = Vec2.ZERO
+        gyroPan = Vec2.ZERO
+        zoom = 1f
+    }
+
+    public fun setAttractorStrength(strength: Float) {
+        attractorStrength = strength.coerceIn(0f, 2f)
+    }
+
+    /** Burst from the surface centre: space/pad A/mouse/TalkBack click. */
+    public fun burstAtCenter(strength: Float = 1f) {
+        burstCount++
+        burst(Vec2(width / 2f, height / 2f), strength.coerceIn(0.1f, 3f))
+    }
+
+    /** Serializable scene state for activity recreation (rotation). */
+    public fun snapshotState(): DemoSceneState =
+        DemoSceneState(
+            stepCount = stepCount,
+            zoom = zoom,
+            tapCount = tapCount,
+            burstCount = burstCount,
+            paused = paused,
+            controlPanX = controlPan.x,
+            controlPanY = controlPan.y,
+        )
+
+    public fun restoreState(state: DemoSceneState) {
+        stepCount = state.stepCount.coerceAtLeast(0L)
+        zoom = state.zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        tapCount = state.tapCount.coerceAtLeast(0)
+        burstCount = state.burstCount.coerceAtLeast(0)
+        paused = state.paused
+        controlPan = Vec2(state.controlPanX, state.controlPanY)
+    }
+
+    /** One fixed simulation step. Paused scenes hold still. */
     public fun step(dtSeconds: Double) {
+        if (paused) return
         stepCount++
         val dt = dtSeconds.toFloat()
         val centerPull = CENTER_GRAVITY
@@ -139,8 +227,8 @@ public class DemoScene(
                 val targetDistance = toTarget.length().coerceAtLeast(1f)
                 acceleration +=
                     Vec2(
-                        toTarget.x / targetDistance * ATTRACTOR_GRAVITY,
-                        toTarget.y / targetDistance * ATTRACTOR_GRAVITY,
+                        toTarget.x / targetDistance * ATTRACTOR_GRAVITY * attractorStrength,
+                        toTarget.y / targetDistance * ATTRACTOR_GRAVITY * attractorStrength,
                     )
             }
             body.velocity =
@@ -157,8 +245,8 @@ public class DemoScene(
     public fun drawList(): List<DrawCommand> {
         val commands = mutableListOf<DrawCommand>()
         commands += DrawCommand.Clear(BACKGROUND_ARGB)
-        val centerX = width / 2f + gyroPan.x
-        val centerY = height / 2f + gyroPan.y
+        val centerX = width / 2f + gyroPan.x + controlPan.x
+        val centerY = height / 2f + gyroPan.y + controlPan.y
         for (body in bodies) {
             val screen =
                 Vec2(
@@ -197,7 +285,7 @@ public class DemoScene(
             )
         commands +=
             DrawCommand.Text(
-                text = "GameActivity runtime — touch, pinch, swipe",
+                text = if (paused) "Paused — start or escape to resume" else "GameActivity runtime — touch, pinch, swipe",
                 position = Vec2(centerX, height - 48f),
                 argb = HINT_ARGB,
                 textSizePx = 32f,
@@ -205,12 +293,15 @@ public class DemoScene(
         return commands
     }
 
-    private fun burst(at: Vec2) {
+    private fun burst(
+        at: Vec2,
+        strengthScale: Float = 1f,
+    ) {
         val origin = Vec2(at.x - width / 2f, at.y - height / 2f)
         for (body in bodies) {
             val away = body.position - origin
             val distance = away.length().coerceAtLeast(1f)
-            val strength = BURST_STRENGTH / distance
+            val strength = BURST_STRENGTH * strengthScale / distance
             body.velocity += Vec2(away.x / distance * strength, away.y / distance * strength)
         }
     }
@@ -300,5 +391,42 @@ public class DemoScene(
             val blue = ((b + m) * 255f).toInt().coerceIn(0, 255)
             return (0xFF shl 24) or (red shl 16) or (green shl 8) or blue
         }
+    }
+}
+
+/** Saved-instance-state payload for [DemoScene] across recreation. */
+public data class DemoSceneState(
+    public val stepCount: Long = 0L,
+    public val zoom: Float = 1f,
+    public val tapCount: Int = 0,
+    public val burstCount: Int = 0,
+    public val paused: Boolean = false,
+    public val controlPanX: Float = 0f,
+    public val controlPanY: Float = 0f,
+) {
+    /** Flat key/value encoding for a Bundle or a save file. */
+    public fun encode(): Map<String, String> =
+        mapOf(
+            "stepCount" to stepCount.toString(),
+            "zoom" to zoom.toString(),
+            "tapCount" to tapCount.toString(),
+            "burstCount" to burstCount.toString(),
+            "paused" to paused.toString(),
+            "controlPanX" to controlPanX.toString(),
+            "controlPanY" to controlPanY.toString(),
+        )
+
+    public companion object {
+        /** Tolerant decode: missing/corrupt fields fall back to defaults. */
+        public fun decode(values: Map<String, String>): DemoSceneState =
+            DemoSceneState(
+                stepCount = values["stepCount"]?.toLongOrNull() ?: 0L,
+                zoom = values["zoom"]?.toFloatOrNull() ?: 1f,
+                tapCount = values["tapCount"]?.toIntOrNull() ?: 0,
+                burstCount = values["burstCount"]?.toIntOrNull() ?: 0,
+                paused = values["paused"]?.toBooleanStrictOrNull() ?: false,
+                controlPanX = values["controlPanX"]?.toFloatOrNull() ?: 0f,
+                controlPanY = values["controlPanY"]?.toFloatOrNull() ?: 0f,
+            )
     }
 }
