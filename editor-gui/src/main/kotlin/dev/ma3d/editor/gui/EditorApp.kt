@@ -227,6 +227,7 @@ private fun TabGroupContent(
 }
 
 /** Renders one panel by catalogue entry. */
+@Suppress("CyclomaticComplexMethod") // exhaustive panel dispatch: one branch per panel
 @Composable
 private fun PanelContent(
     state: EditorGuiState,
@@ -253,6 +254,11 @@ private fun PanelContent(
         EditorPanel.ProfilerDeep -> ProfilerDeepPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.AssetInsights -> AssetInsightsPanel(state, Modifier.fillMaxSize(), showHeader)
         EditorPanel.VisualSync -> VisualSyncPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.BuildReadiness -> BuildReadinessPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.AssetPipeline -> AssetPipelinePanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.VisualDebugger -> VisualDebuggerPanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.ProfilerTimeline -> ProfilerTimelinePanel(state, Modifier.fillMaxSize(), showHeader)
+        EditorPanel.StudioQuality -> StudioQualityPanel(state, Modifier.fillMaxSize(), showHeader)
     }
 }
 

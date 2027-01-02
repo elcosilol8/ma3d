@@ -169,6 +169,63 @@ public val captureVariants: List<CaptureVariant> =
             state.openCommandPalette()
             state.setCommandPaletteQuery("delete")
         },
+        CaptureVariant("editor-build-readiness-d2", 1600, 1000) { state ->
+            // D2 white-on-black default; audit reads the live session.
+            state.renderRealProfilerFrames(45)
+            state.recordBuildReadiness()
+            state.togglePanel(EditorPanel.BuildReadiness)
+        },
+        CaptureVariant("editor-build-readiness-es", 1600, 1000) { state ->
+            state.setLocale(dev.ma3d.editor.StudioLocale.ES)
+            state.setBuildPlatform(dev.ma3d.editor.BuildPlatform.ANDROID)
+            state.togglePanel(EditorPanel.BuildReadiness)
+        },
+        CaptureVariant("editor-asset-pipeline", 1600, 1000) { state ->
+            state.enqueueAllAssets()
+            state.cookNextPipelineJob()
+            state.cookNextPipelineJob()
+            state.togglePanel(EditorPanel.AssetPipeline)
+        },
+        CaptureVariant("editor-asset-pipeline-es", 1600, 1000) { state ->
+            state.setLocale(dev.ma3d.editor.StudioLocale.ES)
+            state.enqueueDirtyAssets()
+            state.togglePanel(EditorPanel.AssetPipeline)
+        },
+        CaptureVariant("editor-visual-debugger", 1600, 1000) { state ->
+            state.rebuildVisualDebugger()
+            val firstStatement =
+                state.visualDebugger.replay.trace
+                    .firstOrNull { it.kind.isStatement }
+                    ?.nodeId
+            if (firstStatement != null) {
+                state.toggleVisualBreakpoint(firstStatement)
+                state.runVisualDebuggerToBreakpoint()
+            }
+            state.togglePanel(EditorPanel.VisualDebugger)
+        },
+        CaptureVariant("editor-visual-debugger-es", 1600, 1000) { state ->
+            state.setLocale(dev.ma3d.editor.StudioLocale.ES)
+            state.rebuildVisualDebugger()
+            state.stepVisualDebugger()
+            state.stepVisualDebugger()
+            state.togglePanel(EditorPanel.VisualDebugger)
+        },
+        CaptureVariant("editor-profiler-timeline", 1600, 1000) { state ->
+            // Real measured viewport frames feed the timeline.
+            state.renderRealProfilerFrames(90)
+            state.togglePanel(EditorPanel.ProfilerTimeline)
+        },
+        CaptureVariant("editor-profiler-timeline-empty", 1600, 1000) { state ->
+            // Honest empty state: no frames recorded, nothing seeded.
+            state.togglePanel(EditorPanel.ProfilerTimeline)
+        },
+        CaptureVariant("editor-studio-quality-d2", 1600, 1000) { state ->
+            state.togglePanel(EditorPanel.StudioQuality)
+        },
+        CaptureVariant("editor-studio-quality-es", 1600, 1000) { state ->
+            state.setLocale(dev.ma3d.editor.StudioLocale.ES)
+            state.togglePanel(EditorPanel.StudioQuality)
+        },
         CaptureVariant("editor-console-commands", 1600, 1000) { state ->
             state.executeConsoleCommand("select Crate*")
             state.executeConsoleCommand("stats")

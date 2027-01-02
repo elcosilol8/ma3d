@@ -7,8 +7,13 @@ import dev.ma3d.core.SceneNode
 import dev.ma3d.editor.AlignMode
 import dev.ma3d.editor.AssetInsights
 import dev.ma3d.editor.AssetInsightsReport
+import dev.ma3d.editor.AssetPipelineQueue
 import dev.ma3d.editor.AssetStudioSession
 import dev.ma3d.editor.BudgetAlertTracker
+import dev.ma3d.editor.BuildPlatform
+import dev.ma3d.editor.BuildReadiness
+import dev.ma3d.editor.BuildReadinessHistory
+import dev.ma3d.editor.BuildReadinessReport
 import dev.ma3d.editor.CommandCatalog
 import dev.ma3d.editor.CommandPaletteModel
 import dev.ma3d.editor.EditorSession
@@ -18,6 +23,8 @@ import dev.ma3d.editor.Gizmo
 import dev.ma3d.editor.GizmoAxis
 import dev.ma3d.editor.GizmoMode
 import dev.ma3d.editor.HierarchyEntry
+import dev.ma3d.editor.ImportIssueSeverity
+import dev.ma3d.editor.ImportValidation
 import dev.ma3d.editor.InspectorState
 import dev.ma3d.editor.InspectorValidation
 import dev.ma3d.editor.KeyChord
@@ -34,6 +41,8 @@ import dev.ma3d.editor.ProfilerDeep
 import dev.ma3d.editor.ProfilerDeepReport
 import dev.ma3d.editor.ProfilerExport
 import dev.ma3d.editor.ProfilerModel
+import dev.ma3d.editor.ProfilerTimeline
+import dev.ma3d.editor.ProfilerTimelineReport
 import dev.ma3d.editor.ProjectBrowser
 import dev.ma3d.editor.ReportBundle
 import dev.ma3d.editor.RoundTripResult
@@ -45,6 +54,8 @@ import dev.ma3d.editor.SessionSnapshot
 import dev.ma3d.editor.SnapshotDiff
 import dev.ma3d.editor.StudioCommand
 import dev.ma3d.editor.StudioPreferences
+import dev.ma3d.editor.StudioQualityAudit
+import dev.ma3d.editor.StudioQualityReport
 import dev.ma3d.editor.StudioReportBundle
 import dev.ma3d.editor.StudioSearchHit
 import dev.ma3d.editor.StudioSearchIndex
@@ -52,6 +63,7 @@ import dev.ma3d.editor.StudioSearchModel
 import dev.ma3d.editor.StudioThemeId
 import dev.ma3d.editor.Timeline
 import dev.ma3d.editor.TransformPivot
+import dev.ma3d.editor.VisualDebugSession
 import dev.ma3d.editor.VisualGraphMetrics
 import dev.ma3d.editor.VisualRoundTrip
 import dev.ma3d.editor.VisualSyncSession
@@ -149,6 +161,20 @@ public class EditorGuiState(
     /** Wave-8 visual graph <-> Rotlang sync session (conflict-aware). */
     public val visualSync: VisualSyncSession =
         VisualSyncSession(visualScript.session.graph)
+
+    /** Wave-9 asset pipeline queue (dependency-gated cook jobs). */
+    public val pipelineQueue: AssetPipelineQueue = AssetPipelineQueue()
+
+    /** Wave-9 build-readiness audit history, for score trend. */
+    public val buildHistory: BuildReadinessHistory = BuildReadinessHistory()
+
+    /** Platform the Build Readiness panel budgets against. */
+    public var buildPlatform: BuildPlatform = BuildPlatform.DESKTOP
+        private set
+
+    /** Wave-9 visual debugger replay over the live visual graph. */
+    public val visualDebugger: VisualDebugSession =
+        VisualDebugSession(visualScript.session.graph)
 
     /** Diagnostics baseline captured by the user, for snapshot diffs. */
     public var diagnosticsBaseline: SessionSnapshot? = null
@@ -2131,6 +2157,187 @@ public class EditorGuiState(
 
     /** Markdown asset-insights report in the active locale. */
     public fun assetInsightsReportText(): String = AssetInsights.report(assetInsightsReport(), locale())
+
+    // ----- wave 9: build readiness, pipeline, debugger, timeline, quality -----
+
+    /** Build-readiness audit over the live session for [buildPlatform]. */
+    public fun buildReadinessReport(): BuildReadinessReport =
+        BuildReadiness.audit(
+            session = session,
+            assets = assetStudio,
+            platform = buildPlatform,
+            visualGraph = visualScript.session.graph,
+            profiler = visualScript.liveProfiler,
+            componentStore = componentStore,
+        )
+
+    /** Records the current audit in history and returns it. */
+    public fun recordBuildReadiness(): BuildReadinessReport {
+        val report = buildHistory.record(buildReadinessReport())
+        console.info(
+            "Build readiness ${report.platform.name}: ${report.score}/100 " +
+                "(${report.blockers.size} blockers, ${report.warnings.size} warnings)",
+        )
+        status("Build readiness ${report.score}/100")
+        bump()
+        return report
+    }
+
+    public fun setBuildPlatform(platform: BuildPlatform) {
+        buildPlatform = platform
+        bump()
+    }
+
+    public fun buildReadinessReportText(): String = buildReadinessReport().markdown(locale())
+
+    /** Enqueues the dirty asset closure; returns jobs added. */
+    public fun enqueueDirtyAssets(): Int {
+        val added = pipelineQueue.enqueueDirty(assetStudio)
+        status(pipelineQueue.summary(locale()))
+        bump()
+        return added
+    }
+
+    public fun enqueueSelectedAssets(): Int {
+        val added = pipelineQueue.enqueueSelected(assetStudio)
+        status(pipelineQueue.summary(locale()))
+        bump()
+        return added
+    }
+
+    public fun enqueueAllAssets(): Int {
+        val added = pipelineQueue.enqueueAll(assetStudio)
+        status(pipelineQueue.summary(locale()))
+        bump()
+        return added
+    }
+
+    /**
+     * Cooks one ready job for real: validates the asset with the
+     * import rules, measures how long that took, and on success marks
+     * the asset imported (its fingerprint is stored, so it leaves the
+     * dirty set). Validation errors fail the job with the rule text.
+     * Returns the cooked path, or null when nothing was ready.
+     */
+    public fun cookNextPipelineJob(): String? {
+        val job = pipelineQueue.startNext() ?: return null
+        val asset = assetStudio.asset(job.path)
+        if (asset == null) {
+            pipelineQueue.fail(job.path, "asset no longer in project", nowMs = 0)
+            bump()
+            return job.path
+        }
+        val started = System.nanoTime()
+        val issues = ImportValidation.validate(asset)
+        val durationMs = (System.nanoTime() - started) / 1_000_000.0
+        val error = issues.firstOrNull { it.severity == ImportIssueSeverity.ERROR }
+        if (error != null) {
+            pipelineQueue.fail(job.path, error.problem, nowMs = 0, durationMs = durationMs)
+            console.warning("Pipeline ${job.path}: ${error.problem}")
+        } else {
+            pipelineQueue.complete(job.path, durationMs)
+            val cooked =
+                asset.copy(lastImportedFingerprint = asset.currentFingerprint())
+            assetStudio.updateAssets(
+                assetStudio.allAssets().map { if (it.path == cooked.path) cooked else it },
+            )
+            console.info("Pipeline cooked ${job.path}")
+        }
+        status(pipelineQueue.summary(locale()))
+        bump()
+        return job.path
+    }
+
+    /** Cooks every ready job (dependencies unlock as they finish). */
+    public fun cookAllPipelineJobs(): Int {
+        var cooked = 0
+        var guard = pipelineQueue.size * 4 + 4
+        while (guard-- > 0) {
+            val before = pipelineQueue.progress().doneJobs
+            cookNextPipelineJob() ?: break
+            if (pipelineQueue.progress().doneJobs > before) cooked++
+            if (pipelineQueue.nextReady() == null) break
+        }
+        bump()
+        return cooked
+    }
+
+    public fun setPipelinePaused(paused: Boolean) {
+        pipelineQueue.setPaused(paused)
+        bump()
+    }
+
+    public fun cancelPendingPipelineJobs(): Int {
+        val count = pipelineQueue.cancelPending()
+        bump()
+        return count
+    }
+
+    public fun retryFailedPipelineJobs(): Int {
+        val count = pipelineQueue.retryFailed()
+        bump()
+        return count
+    }
+
+    public fun clearFinishedPipelineJobs(): Int {
+        val count = pipelineQueue.clearFinished()
+        bump()
+        return count
+    }
+
+    /** Rebuilds the debugger trace from the current visual graph. */
+    public fun rebuildVisualDebugger() {
+        visualDebugger.rebuild(visualScript.session.graph)
+        status(visualDebugger.status(locale()))
+        bump()
+    }
+
+    public fun stepVisualDebugger(): Boolean {
+        val moved = visualDebugger.step()
+        status(visualDebugger.status(locale()))
+        bump()
+        return moved
+    }
+
+    public fun stepBackVisualDebugger(): Boolean {
+        val moved = visualDebugger.stepBack()
+        status(visualDebugger.status(locale()))
+        bump()
+        return moved
+    }
+
+    public fun runVisualDebuggerToBreakpoint(): String? {
+        val hit = visualDebugger.runToBreakpoint()
+        status(visualDebugger.status(locale()))
+        bump()
+        return hit?.nodeId
+    }
+
+    public fun resetVisualDebugger() {
+        visualDebugger.reset()
+        status(visualDebugger.status(locale()))
+        bump()
+    }
+
+    public fun toggleVisualBreakpoint(nodeId: String): Boolean {
+        val active = visualDebugger.toggleBreakpoint(nodeId)
+        bump()
+        return active
+    }
+
+    /** Profiler timeline over the real recorded frame window. */
+    public fun profilerTimelineReport(): ProfilerTimelineReport = ProfilerTimeline.analyse(visualScript.liveProfiler)
+
+    public fun profilerTimelineText(): String = profilerTimelineReport().markdown(locale())
+
+    /** Accessibility + localisation audit over real themes/tables. */
+    public fun studioQualityReport(): StudioQualityReport =
+        StudioQualityAudit.audit(
+            activeThemeId = theme(),
+            focusNodes = StudioQualityAudit.defaultChromeFocusNodes(locale()),
+        )
+
+    public fun studioQualityText(): String = studioQualityReport().markdown(locale())
 
     /**
      * Rebuilds the global search index from the live session: nodes,
