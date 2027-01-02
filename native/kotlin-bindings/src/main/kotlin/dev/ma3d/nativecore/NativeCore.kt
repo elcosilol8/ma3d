@@ -139,12 +139,34 @@ public class NativeCore private constructor(
         }
     }
 
+    /**
+     * Creates a native 6DOF rigid-body world (wave 9): dynamic
+     * oriented boxes and spheres with rotation, torque, friction
+     * and restitution colliding with each other — the rotational
+     * counterpart of [createPhysicsWorld], whose translation-only
+     * semantics stay pinned to the Kotlin world.
+     */
+    public fun createWorld6(
+        gravityX: Float = 0f,
+        gravityY: Float = -9.81f,
+        gravityZ: Float = 0f,
+        fixedTimeStep: Float = 1f / 60f,
+    ): NativeResult<NativeWorld6> {
+        val handle = nativeWorld6Create(gravityX, gravityY, gravityZ, fixedTimeStep)
+        return if (handle != 0L) {
+            NativeResult.Ok(NativeWorld6(handle))
+        } else {
+            NativeResult.Failed(nativeLastError())
+        }
+    }
+
     /** Creates a native archetype ECS world. */
     public fun createEcsWorld(): NativeEcsWorld = NativeEcsWorld(nativeEcsCreate())
 
     /** Last native error text on this thread. */
     public fun lastError(): String = nativeLastError()
 
+    @Suppress("TooManyFunctions") // flat JNI entry-point table
     public companion object {
         /** ABI version this binding expects. */
         public const val EXPECTED_ABI_VERSION: Int = 1
@@ -336,6 +358,86 @@ public class NativeCore private constructor(
 
         @JvmStatic
         public external fun nativePhysicsStateHash(handle: Long): Long
+
+        @JvmStatic
+        private external fun nativeWorld6Create(
+            gravityX: Float,
+            gravityY: Float,
+            gravityZ: Float,
+            fixedTimeStep: Float,
+        ): Long
+
+        @JvmStatic
+        public external fun nativeWorld6Destroy(handle: Long)
+
+        @JvmStatic
+        public external fun nativeWorld6AddStaticPlane(
+            handle: Long,
+            normalX: Float,
+            normalY: Float,
+            normalZ: Float,
+            distance: Float,
+            restitution: Float,
+            friction: Float,
+        ): Int
+
+        @JvmStatic
+        public external fun nativeWorld6AddStaticBox(
+            handle: Long,
+            record: FloatArray,
+        ): Int
+
+        @JvmStatic
+        public external fun nativeWorld6AddBodiesBatch(
+            handle: Long,
+            data: FloatArray,
+        ): IntArray?
+
+        @JvmStatic
+        public external fun nativeWorld6ApplyImpulsesBatch(
+            handle: Long,
+            data: FloatArray,
+        ): Int
+
+        @JvmStatic
+        public external fun nativeWorld6StepN(
+            handle: Long,
+            count: Int,
+        ): Int
+
+        @JvmStatic
+        public external fun nativeWorld6BodyStates(
+            handle: Long,
+            out: FloatArray,
+        ): Int
+
+        @JvmStatic
+        public external fun nativeWorld6StateHash(handle: Long): Long
+
+        @JvmStatic
+        public external fun nativeWorld6SetSleeping(
+            handle: Long,
+            enabled: Int,
+            linearSpeedThreshold: Float,
+            angularSpeedThreshold: Float,
+            timeToSleep: Float,
+            wakeImpactSpeed: Float,
+        ): Int
+
+        @JvmStatic
+        public external fun nativeWorld6WakeBody(
+            handle: Long,
+            bodyId: Int,
+        ): Int
+
+        @JvmStatic
+        public external fun nativeWorld6RemoveBody(
+            handle: Long,
+            bodyId: Int,
+        ): Int
+
+        @JvmStatic
+        public external fun nativeWorld6LastStepStats(handle: Long): IntArray?
 
         @JvmStatic
         public external fun nativeEcsDestroy(handle: Long)
@@ -621,4 +723,174 @@ public data class NativeStepStats(
     val islands: Int,
     /** True when the spatial hash generated the pairs. */
     val usedSpatialHash: Boolean,
+)
+
+/**
+ * Native 6DOF rigid-body world handle (wave 9). Dynamic oriented
+ * boxes and spheres with rotation/torque collide with each other
+ * and with static planes/boxes. Every hot operation is a batch:
+ * spawn, step, read states and apply impulses each cross JNI
+ * once, never per body.
+ */
+public class NativeWorld6 internal constructor(
+    private var handle: Long,
+) : AutoCloseable {
+    /** Adds a static plane; returns its static index, or -1. */
+    public fun addStaticPlane(
+        normalX: Float,
+        normalY: Float,
+        normalZ: Float,
+        distance: Float,
+        restitution: Float = 0f,
+        friction: Float = 0.8f,
+    ): Int =
+        if (handle == 0L) {
+            -1
+        } else {
+            NativeCore.nativeWorld6AddStaticPlane(
+                handle,
+                normalX,
+                normalY,
+                normalZ,
+                distance,
+                restitution,
+                friction,
+            )
+        }
+
+    /**
+     * Adds a static oriented box from a 12-float record
+     * (`x, y, z, qx, qy, qz, qw, hx, hy, hz, restitution,
+     * friction`); returns its static index, or -1.
+     */
+    public fun addStaticBox(record: FloatArray): Int =
+        if (handle == 0L || record.size != 12) {
+            -1
+        } else {
+            NativeCore.nativeWorld6AddStaticBox(handle, record)
+        }
+
+    /**
+     * Batch spawn: [data] holds [SPAWN_STRIDE] floats per body
+     * (`x, y, z, qx, qy, qz, qw, hx, hy, hz, vx, vy, vz, wx, wy,
+     * wz, mass, restitution, friction, shapeKind`; kind 0 = box,
+     * 1 = sphere with radius in `hx`). All-or-nothing; returns
+     * the new body ids in spawn order.
+     */
+    public fun addBodiesBatch(data: FloatArray): NativeResult<IntArray> {
+        if (handle == 0L) {
+            return NativeResult.Failed("world6 is closed")
+        }
+        if (data.size % SPAWN_STRIDE != 0) {
+            return NativeResult.Failed(
+                "spawn data must hold $SPAWN_STRIDE floats per body, got ${data.size}",
+            )
+        }
+        val ids = NativeCore.nativeWorld6AddBodiesBatch(handle, data)
+        return if (ids != null) {
+            NativeResult.Ok(ids)
+        } else {
+            NativeResult.Failed(NativeCore.nativeLastError())
+        }
+    }
+
+    /**
+     * Applies impulses at world points from [IMPULSE_STRIDE]-float
+     * records (`bodyId, px, py, pz, ix, iy, iz`); off-centre hits
+     * spin the body. Unknown ids are skipped.
+     */
+    public fun applyImpulsesBatch(data: FloatArray): Boolean =
+        handle != 0L &&
+            data.size % IMPULSE_STRIDE == 0 &&
+            NativeCore.nativeWorld6ApplyImpulsesBatch(handle, data) == 0
+
+    /** Advances [count] fixed steps in one crossing. */
+    public fun step(count: Int = 1): Boolean = handle != 0L && count >= 0 && NativeCore.nativeWorld6StepN(handle, count) == 0
+
+    /**
+     * Reads every body state into [out] as [BODY_STATE_STRIDE]-float
+     * records (`x, y, z, qx, qy, qz, qw, vx, vy, vz, wx, wy, wz,
+     * flags, shapeKind, size`; flags bit0 grounded, bit1 sleeping,
+     * bit2 removed) in id order. Returns the body count written,
+     * or -1 when [out] is too small.
+     */
+    public fun bodyStates(out: FloatArray): Int = if (handle == 0L) -1 else NativeCore.nativeWorld6BodyStates(handle, out)
+
+    /** Opt-in sleeping with linear + angular thresholds. */
+    public fun setSleeping(
+        enabled: Boolean,
+        linearSpeedThreshold: Float = 0.08f,
+        angularSpeedThreshold: Float = 0.15f,
+        timeToSleep: Float = 0.5f,
+        wakeImpactSpeed: Float = 1f,
+    ): Boolean =
+        handle != 0L &&
+            NativeCore.nativeWorld6SetSleeping(
+                handle,
+                if (enabled) 1 else 0,
+                linearSpeedThreshold,
+                angularSpeedThreshold,
+                timeToSleep,
+                wakeImpactSpeed,
+            ) == 0
+
+    /** Wakes a body and its contact island. */
+    public fun wakeBody(bodyId: Int): Boolean = handle != 0L && NativeCore.nativeWorld6WakeBody(handle, bodyId) == 1
+
+    /** Removes a body (tombstone); true when it was alive. */
+    public fun removeBody(bodyId: Int): Boolean = handle != 0L && NativeCore.nativeWorld6RemoveBody(handle, bodyId) == 1
+
+    /** Diagnostics from the most recent step, or null after close. */
+    public fun lastStepStats(): NativeWorld6Stats? {
+        if (handle == 0L) {
+            return null
+        }
+        val raw = NativeCore.nativeWorld6LastStepStats(handle) ?: return null
+        if (raw.size < 6) {
+            return null
+        }
+        return NativeWorld6Stats(
+            candidatePairs = raw[0],
+            manifolds = raw[1],
+            contactPoints = raw[2],
+            awakeBodies = raw[3],
+            sleepingBodies = raw[4],
+            islands = raw[5],
+        )
+    }
+
+    /** Deterministic state hash for replay checks. */
+    public fun stateHash(): Long = if (handle == 0L) 0L else NativeCore.nativeWorld6StateHash(handle)
+
+    override fun close() {
+        if (handle != 0L) {
+            NativeCore.nativeWorld6Destroy(handle)
+            handle = 0L
+        }
+    }
+
+    public companion object {
+        /** Floats per spawn record in [addBodiesBatch]. */
+        public const val SPAWN_STRIDE: Int = 20
+
+        /** Floats per body record in [bodyStates]. */
+        public const val BODY_STATE_STRIDE: Int = 16
+
+        /** Floats per impulse record in [applyImpulsesBatch]. */
+        public const val IMPULSE_STRIDE: Int = 7
+    }
+}
+
+/** Per-step 6DOF world diagnostics from the native solver. */
+public data class NativeWorld6Stats(
+    /** Candidate pairs the cascade broadphase generated. */
+    val candidatePairs: Int,
+    /** Non-empty contact manifolds built. */
+    val manifolds: Int,
+    /** Contact points solved. */
+    val contactPoints: Int,
+    val awakeBodies: Int,
+    val sleepingBodies: Int,
+    /** Contact islands (union-find over dynamic contacts). */
+    val islands: Int,
 )
