@@ -30,8 +30,8 @@ public class PuzzleWave8Test {
 
     @Test
     public fun campaignHasTenWorldsAndFortyLevels() {
-        assertEquals(40, PuzzleCampaign.levelCount())
-        assertEquals(10, PuzzleCampaign.worldCount())
+        assertEquals(52, PuzzleCampaign.levelCount())
+        assertEquals(13, PuzzleCampaign.worldCount())
         for (world in 1..10) {
             assertEquals(4, PuzzleCampaign.levelsInWorld(world).size, "world $world")
             assertTrue(PuzzleCampaign.starsAvailableInWorld(world) > 0)
@@ -39,7 +39,7 @@ public class PuzzleWave8Test {
         }
         assertEquals(PuzzleTheme.ECHO, PuzzleCampaign.themeOfWorld(9))
         assertEquals(PuzzleTheme.OATH, PuzzleCampaign.themeOfWorld(10))
-        assertEquals("Oathbound Dawn", PuzzleCampaign.LEVELS.last().name)
+        assertEquals("Two Flames, Crowned", PuzzleCampaign.LEVELS.last().name)
         // Star gates keep rising and stay reachable: every gate is at
         // or below the stars available before that level.
         var starsBefore = 0
@@ -55,13 +55,13 @@ public class PuzzleWave8Test {
     @Test
     public fun newCampaignLevelsValidateAndComplete() {
         val reports = PuzzleLevelValidator.validateCampaign()
-        assertEquals(40, reports.size)
+        assertEquals(52, reports.size)
         for (report in reports) {
             assertTrue(report.isValid, report.summary())
         }
         val campaign = runCampaign(seed = 42L)
         assertTrue(campaign.allCompleted, campaign.levels.toString())
-        assertEquals(40, campaign.levels.size)
+        assertEquals(52, campaign.levels.size)
         assertEquals(campaign.stateHash, runCampaign(seed = 42L).stateHash)
     }
 
@@ -83,10 +83,11 @@ public class PuzzleWave8Test {
                 scriptLong(game, "worldForRoom", RotValue.IntValue(firstRoom + 4)),
             )
         }
-        // Past world 10 the descent loops with a depth tier.
-        assertEquals(1L, scriptLong(game, "worldForRoom", RotValue.IntValue(51L)))
-        assertEquals(1L, scriptLong(game, "depthTierForRoom", RotValue.IntValue(51L)))
-        assertTrue(game.worldLine().contains("World 1/10"), game.worldLine())
+        // Past world 13 the descent loops with a depth tier (wave 9).
+        assertEquals(11L, scriptLong(game, "worldForRoom", RotValue.IntValue(51L)))
+        assertEquals(1L, scriptLong(game, "worldForRoom", RotValue.IntValue(66L)))
+        assertEquals(1L, scriptLong(game, "depthTierForRoom", RotValue.IntValue(66L)))
+        assertTrue(game.worldLine().contains("World 1/13"), game.worldLine())
         assertTrue(game.summary().contains("world=1/1"), game.summary())
     }
 
@@ -143,7 +144,7 @@ public class PuzzleWave8Test {
         assertEquals("worldmap", game.scene())
         val texts =
             game.drawCommands().filterIsInstance<DrawCommand.Text>().map { it.text }
-        assertTrue(texts.any { it.contains("TEN WORLDS") }, texts.toString())
+        assertTrue(texts.any { it.contains("THIRTEEN WORLDS") }, texts.toString())
         game.tick(setOf("escape"))
         game.tick()
         assertEquals("menu", game.scene())
@@ -156,11 +157,11 @@ public class PuzzleWave8Test {
         assertTrue(game.setGlobal("bestWorld", RotValue.IntValue(4L)))
         assertTrue(game.setGlobal("shardsCollected", RotValue.IntValue(9L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":5"), save)
+        assertTrue(save.contains("\"version\":6"), save)
 
         val restored = PuzzleEndlessHost(seed = 5L)
         assertTrue(restored.loadGame(save))
-        assertEquals(5L, restored.migratedFromVersion())
+        assertEquals(6L, restored.migratedFromVersion())
         assertEquals(3L, restored.worldsCleared())
         assertEquals(4L, restored.bestWorld())
         assertEquals(9L, restored.shardsCollected())

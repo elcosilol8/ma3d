@@ -146,10 +146,10 @@ public class PuzzleRelicsTest {
         game.call("startRelicDraft")
         press(game, "2")
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":5"), save)
+        assertTrue(save.contains("\"version\":6"), save)
         val restored = PuzzleEndlessHost(seed = 7L)
         assertTrue(restored.loadGame(save))
-        assertEquals(5L, restored.migratedFromVersion())
+        assertEquals(6L, restored.migratedFromVersion())
         assertEquals(1L, restored.draftsTaken())
         val v3Save =
             """{"data":{"bestRoom":6,"coins":40},"format":"ma3d-save","version":3}"""

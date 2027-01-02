@@ -392,6 +392,7 @@ fun buildRoom() {
     }
     buildWave7RoomFeatures()
     buildWave8RoomFeatures()
+    buildWave9RoomFeatures()
     announceCursedRoom()
     emitEvent("room", room)
 }
@@ -1173,7 +1174,7 @@ fun checkAchievements() {
 // --- Save / load (v2; v1 saves migrate with defaults) ------------------------
 
 fun saveGame(): String {
-    saveSetVersion(5)
+    saveSetVersion(6)
     saveSet("bestScore", bestScore)
     saveSet("bestRoom", bestRoom)
     saveSet("starsBanked", starsBanked)
@@ -1231,6 +1232,14 @@ fun saveGame(): String {
     saveSet("achWorldTen", achWorldTen)
     saveSet("achShardHunter", achShardHunter)
     saveSet("achWellRider", achWellRider)
+    // Wave-9 worlds meta (v6): banners, mines, crowns.
+    saveSet("bannersRaised", bannersRaised)
+    saveSet("minesDodged", minesDodged)
+    saveSet("minesHit", minesHit)
+    saveSet("crownsClaimed", crownsClaimed)
+    saveSet("achWorldThirteen", achWorldThirteen)
+    saveSet("achBanner", achBanner)
+    saveSet("achCrown", achCrown)
     persistSet("bestScore", bestScore)
     persistSet("bestRoom", bestRoom)
     return saveExport()
@@ -1238,8 +1247,8 @@ fun saveGame(): String {
 
 fun loadGame(text: String): Bool {
     if (!saveImport(text)) { return false }
-    migratedFromVersion = if (saveHas("worldsCleared")) { 5 } else if (saveHas("draftsTaken")) { 4 } else if (saveHas("coins")) { 3 } else if (saveHas("achievementsUnlocked")) { 2 } else { 1 }
-    if (migratedFromVersion < 5) {
+    migratedFromVersion = if (saveHas("bannersRaised")) { 6 } else if (saveHas("worldsCleared")) { 5 } else if (saveHas("draftsTaken")) { 4 } else if (saveHas("coins")) { 3 } else if (saveHas("achievementsUnlocked")) { 2 } else { 1 }
+    if (migratedFromVersion < 6) {
         emitEvent("save-migrated", migratedFromVersion)
     }
     bestScore = int(saveGet("bestScore", 0))
@@ -1296,6 +1305,13 @@ fun loadGame(text: String): Bool {
     achWorldTen = int(saveGet("achWorldTen", 0))
     achShardHunter = int(saveGet("achShardHunter", 0))
     achWellRider = int(saveGet("achWellRider", 0))
+    bannersRaised = int(saveGet("bannersRaised", 0))
+    minesDodged = int(saveGet("minesDodged", 0))
+    minesHit = int(saveGet("minesHit", 0))
+    crownsClaimed = int(saveGet("crownsClaimed", 0))
+    achWorldThirteen = int(saveGet("achWorldThirteen", 0))
+    achBanner = int(saveGet("achBanner", 0))
+    achCrown = int(saveGet("achCrown", 0))
     maxHealth = 100.0 + upHealth * 20.0
     setMasterVolume(masterVolumeSetting)
     emitEvent("loaded", bestRoom)
@@ -2070,6 +2086,7 @@ fun updateWave7(dt: Float) {
         }
     }
     updateWave8(dt)
+    updateWave9(dt)
 }
 
 // --- New foes: dasher, splitter, sniper ------------------------------------------
@@ -2145,6 +2162,7 @@ fun drawWave7Layer() {
             "#336ee7ff", 11)
     }
     drawWave8Layer()
+    drawWave9Layer()
 }
 
 fun drawWave7Hud() {
@@ -2163,6 +2181,7 @@ fun drawWave7Hud() {
     drawBar(32.0, 132.0, 120.0, 7.0, dashFraction, Palette.player,
         "#2a2340", 21)
     drawWave8Hud()
+    drawWave9Hud()
 }
 
 // ---------------------------------------------------------------------------
@@ -2197,9 +2216,9 @@ var achWorldTen = 0
 var achShardHunter = 0
 var achWellRider = 0
 
-fun worldForRoom(roomNumber: Int): Int = (roomNumber - 1) / 5 % 10 + 1
+fun worldForRoom(roomNumber: Int): Int = (roomNumber - 1) / 5 % 13 + 1
 
-fun depthTierForRoom(roomNumber: Int): Int = (roomNumber - 1) / 50
+fun depthTierForRoom(roomNumber: Int): Int = (roomNumber - 1) / 65
 
 fun currentWorld(): Int = worldForRoom(room)
 
@@ -2215,7 +2234,10 @@ fun worldName(world: Int): String = when (world) {
     7 -> tr("Shardhold Road", "Camino de Shardhold")
     8 -> tr("Dawn Eternal", "Alba eterna")
     9 -> tr("Echo Deep", "Profundidad del eco")
-    else -> tr("Oathbound Dawn", "Alba jurada")
+    10 -> tr("Oathbound Dawn", "Alba jurada")
+    11 -> tr("Ashen Court", "Corte de ceniza")
+    12 -> tr("Rotfall Sky", "Cielo de Rotfall")
+    else -> tr("Shardhold Crown", "Corona de Shardhold")
 }
 
 fun worldRule(world: Int): String = when (world) {
@@ -2237,8 +2259,14 @@ fun worldRule(world: Int): String = when (world) {
         "Fragmentos estelares pagan puntaje y monedas.")
     9 -> tr("The deep echoes: extra foes answer.",
         "La profundidad hace eco: enemigos extra responden.")
-    else -> tr("An oath shrine grants shield and score.",
+    10 -> tr("An oath shrine grants shield and score.",
         "Un santuario de juramento da escudo y puntaje.")
+    11 -> tr("Court banners grant favour and a shield.",
+        "Estandartes de la Corte dan favor y escudo.")
+    12 -> tr("Sky mines drift. Dash through to defuse.",
+        "Minas del cielo derivan. Esquiva para desactivar.")
+    else -> tr("Crown shards: the richest detour.",
+        "Fragmentos de corona: el desvio mas rico.")
 }
 
 fun worldAccent(world: Int): String = when (world) {
@@ -2251,7 +2279,10 @@ fun worldAccent(world: Int): String = when (world) {
     7 -> "#ffd24d"
     8 -> "#fff3c4"
     9 -> "#ff7a33"
-    else -> "#ffd24d"
+    10 -> "#ffd24d"
+    11 -> "#ffffff"
+    12 -> "#ff7a33"
+    else -> "#ffffff"
 }
 
 // World rule multipliers, folded into the existing mutator functions
@@ -2259,12 +2290,14 @@ fun worldAccent(world: Int): String = when (world) {
 fun worldGravityMultiplier(): Float = when (currentWorld()) {
     5 -> 0.82
     9 -> 1.12
+    12 -> 0.9
     else -> 1.0
 }
 
 fun worldFoeSpeedMultiplier(): Float = when (currentWorld()) {
     6 -> 1.15
     9 -> 1.10
+    13 -> 1.12
     else -> 1.0
 }
 
@@ -2272,11 +2305,13 @@ fun worldScoreBonus(): Int = when (currentWorld()) {
     6 -> 1
     8 -> 1
     10 -> 1
+    11 -> 1
+    13 -> 2
     else -> 0
 }
 
 fun worldLine(): String =
-    tr("World ", "Mundo ") + toString(currentWorld()) + "/10 " +
+    tr("World ", "Mundo ") + toString(currentWorld()) + "/13 " +
         worldName(currentWorld()) + " · " +
         toString(roomInWorld()) + "/5" +
         if (depthTier > 0) {
@@ -2562,7 +2597,156 @@ fun drawWave8Hud() {
         15.0, Palette.muted, 21)
 }
 
-// World map: the ten worlds, where the descent stands, what each
+
+// ---------------------------------------------------------------------------
+// Wave 9 — three more worlds of endless (11-13), matching the
+// campaign: the Ashen Court (court banners grant favour: score and
+// a shield charge, once per room), Rotfall Sky (sky mines drift and
+// burst — dash through or keep clear) and Shardhold Crown (crown
+// shards, the richest detour in the descent). Past world 13 the
+// descent loops with a depth tier. Save v6 carries the new meta;
+// older saves load with no banners raised and no crowns claimed.
+// ---------------------------------------------------------------------------
+
+var bannersRaised = 0
+var minesDodged = 0
+var minesHit = 0
+var crownsClaimed = 0
+var achWorldThirteen = 0
+var achBanner = 0
+var achCrown = 0
+var bannerUsedThisRoom = 0
+
+fun buildWave9RoomFeatures() {
+    bannerUsedThisRoom = 0
+    when (currentWorld()) {
+        11 -> {
+            spawnFeature("banner", 2, 44.0)
+            spawnFeature("banner", 5, 44.0)
+        }
+        12 -> {
+            spawnFeature("mine", 1, 90.0)
+            spawnFeature("mine", 3, 120.0)
+            spawnFeature("mine", 5, 90.0)
+        }
+        13 -> {
+            spawnFeature("crown", 2, 80.0)
+            spawnFeature("crown", 5, 80.0)
+        }
+        else -> {
+            // Worlds 1-10 keep their wave-8 features only.
+        }
+    }
+}
+
+fun updateWave9(dt: Float) {
+    if (!entityAlive(playerId)) { return }
+    // Court banners: stop, raise, be favoured — once per room.
+    for (id in queryEntities("banner")) {
+        if (bannerUsedThisRoom == 0 &&
+            entityDistance(id, playerId) < 58.0) {
+            bannerUsedThisRoom = 1
+            bannersRaised += 1
+            shieldCharges += 1
+            score += 300 * scoreMultiplier()
+            banner(tr("The Court favours you: +shield",
+                "La Corte te favorece: +escudo"))
+            playArpeggio(1.18)
+            burst(id.pos(), 24, "star-particle", 200.0)
+            emitEvent("banner", bannersRaised)
+            achBanner = unlockAchievement(achBanner,
+                tr("Banner Raised", "Estandarte alzado"))
+        }
+    }
+    // Sky mines: slow drift, honest telegraph, burst on contact.
+    // Dashing through one defuses it for score — the Rotfall way.
+    for (id in queryEntities("mine")) {
+        if (!entityAlive(id)) { continue }
+        val drift = sin(timeSeconds() * 1.7 + id.dataFloat("phase", 0.0))
+        setPosition(id, entityX(id) + drift * 26.0 * dt,
+            entityY(id) + cos(timeSeconds() * 1.3 +
+                id.dataFloat("phase", 0.0)) * 18.0 * dt)
+        if (entityDistance(id, playerId) < 42.0) {
+            despawnEntity(id)
+            if (dashTime > 0.0) {
+                minesDodged += 1
+                score += 150 * scoreMultiplier()
+                floatText(playerId.pos(),
+                    tr("DEFUSED", "DESACTIVADA"), Palette.good)
+                playSound("mine-defused", 0.85, 1.2)
+                emitEvent("mine-defused", minesDodged)
+            } else {
+                minesHit += 1
+                burst(id.pos(), 26, "ember-particle", 240.0)
+                hurtPlayer(14.0)
+                emitEvent("mine-hit", minesHit)
+            }
+        }
+    }
+    // Crown shards: the richest detour, guarded by placement alone.
+    for (id in queryEntities("crown")) {
+        if (entityAlive(id) && entityDistance(id, playerId) < 46.0) {
+            despawnEntity(id)
+            crownsClaimed += 1
+            val gained = 500 * scoreMultiplier()
+            score += gained
+            earnCoins(18, playerId.pos())
+            floatText(playerId.pos(), "+" + toString(gained),
+                Palette.accent)
+            burst(playerId.pos(), 30, "star-particle", 220.0)
+            playArpeggio(1.35)
+            emitEvent("crown", crownsClaimed)
+            achCrown = unlockAchievement(achCrown,
+                tr("Crown Claimed", "Corona reclamada"))
+        }
+    }
+    if (currentWorld() >= 13) {
+        achWorldThirteen = unlockAchievement(achWorldThirteen,
+            tr("Crowned Descent", "Descenso coronado"))
+    }
+}
+
+fun drawWave9Layer() {
+    for (id in queryEntities("banner")) {
+        val used = bannerUsedThisRoom == 1
+        val color = if (used) { Palette.muted } else { "#ffffff" }
+        drawRect(entityX(id) - 3.0, entityY(id) - 52.0, 6.0, 84.0,
+            color, 8)
+        drawRect(entityX(id) + 3.0, entityY(id) - 52.0, 44.0, 28.0,
+            "#000000", 8)
+        drawText(entityX(id) + 10.0, entityY(id) - 32.0, "M3",
+            15.0, color, 9)
+        drawText(entityX(id) - 30.0, entityY(id) + 52.0,
+            tr("COURT BANNER", "ESTANDARTE"), 12.0, color, 9)
+    }
+    for (id in queryEntities("mine")) {
+        val pulse = 0.8 + 0.2 * sin(timeSeconds() * 6.0 +
+            id.dataFloat("phase", 0.0))
+        drawCircle(entityX(id), entityY(id), 20.0 * pulse,
+            Palette.danger, 8)
+        drawCircle(entityX(id), entityY(id), 8.0, Palette.text, 9)
+        drawText(entityX(id) - 18.0, entityY(id) - 34.0, "MINE",
+            12.0, Palette.danger, 9)
+    }
+    for (id in queryEntities("crown")) {
+        val bob = sin(timeSeconds() * 3.0 + id.dataFloat("phase", 0.0)) * 6.0
+        drawCircle(entityX(id), entityY(id) + bob, 19.0, "#ffffff", 8)
+        drawText(entityX(id) - 7.0, entityY(id) + bob + 7.0, "C",
+            18.0, "#000000", 9)
+        drawText(entityX(id) - 24.0, entityY(id) + bob - 34.0, "CROWN",
+            12.0, Palette.accent, 9)
+    }
+}
+
+fun drawWave9Hud() {
+    if (currentWorld() < 11) { return }
+    drawText(880.0, 180.0,
+        tr("Banners ", "Estandartes ") + toString(bannersRaised) +
+            tr(" · crowns ", " · coronas ") + toString(crownsClaimed),
+        15.0, Palette.muted, 21)
+}
+
+// World map: the thirteen worlds, where the descent stands, what each
 // world does. Opened with W from the menu; pure Rotlang drawing.
 scene worldmap {
     enter {
@@ -2577,16 +2761,16 @@ scene worldmap {
     draw {
         drawBackground()
         drawRect(150.0, 60.0, 980.0, 620.0, Palette.panel, 10)
-        drawText(430.0, 124.0, tr("TEN WORLDS", "DIEZ MUNDOS"),
+        drawText(430.0, 124.0, tr("THIRTEEN WORLDS", "TRECE MUNDOS"),
             42.0, Palette.accent, 11)
         drawText(300.0, 158.0,
             tr("Five rooms each. The fifth is the Warden.",
                 "Cinco salas cada uno. La quinta es el Guardian."),
             17.0, Palette.muted, 11)
-        for (world in 1 until 11) {
+        for (world in 1 until 14) {
             val col = int((world - 1) / 5)
             val row = (world - 1) % 5
-            val x = 220.0 + col * 480.0
+            val x = 200.0 + col * 360.0
             val y = 206.0 + row * 84.0
             val reached = world <= bestWorld || worldsCleared >= world - 1
             val marker = if (world == currentWorld()) { ">" } else { " " }
@@ -2882,7 +3066,7 @@ scene gameover {
 
 // Entry points the Kotlin shell calls.
 fun boot() {
-    saveSetVersion(5)
+    saveSetVersion(6)
     sceneGo("menu")
     sceneEnter("menu")
 }
@@ -2919,5 +3103,7 @@ fun summary(): String {
         toString(roomInWorld()) +
         " worldsCleared=" + toString(worldsCleared) +
         " worldsMastered=" + toString(worldsMastered) +
-        " shards=" + toString(shardsCollected)
+        " shards=" + toString(shardsCollected) +
+        " banners=" + toString(bannersRaised) +
+        " crowns=" + toString(crownsClaimed)
 }

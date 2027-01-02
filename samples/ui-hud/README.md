@@ -28,3 +28,10 @@ its own line and choices, and the final pick emits the full path
 (`dialogue-choice` with node*10+choice). Accessibility profiles (P
 in the title) bundle contrast/text-scale/reduced-motion presets and
 emit the same settings events as the settings screen.
+
+## Wave 9 — the Court screen
+
+Screen 9 (C from the title): the Ashen Court edict picker in the
+D2 identity — white on black, favour bar, rank, six edicts with
+favour/price, focus announcements EN/ES, `edict`/`edict-denied`
+events for the shell. Tests: `UiWave9Test`.

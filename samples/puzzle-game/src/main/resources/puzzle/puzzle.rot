@@ -126,8 +126,8 @@ fun drawTitle() {
     panel(320.0, 130.0, 640.0, 460.0)
     centeredText(640.0, 230.0, "PUZZLE PLATFORMS", 46.0, Palette.accent)
     centeredText(640.0, 272.0,
-        tr("The 2D flagship — forty levels, ten worlds",
-            "El insignia 2D — cuarenta niveles, diez mundos"),
+        tr("The 2D flagship — fifty-two levels, thirteen worlds",
+            "El insignia 2D — cincuenta y dos niveles, trece mundos"),
         19.0, Palette.muted)
     drawRect(360.0, 300.0, 560.0, 2.0, Palette.muted, 21)
     val summary = "Stars " + toString(totalStars) + "/" + toString(starsAvailable) +
