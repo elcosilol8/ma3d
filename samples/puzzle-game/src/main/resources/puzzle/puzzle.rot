@@ -126,8 +126,8 @@ fun drawTitle() {
     panel(320.0, 130.0, 640.0, 460.0)
     centeredText(640.0, 230.0, "PUZZLE PLATFORMS", 46.0, Palette.accent)
     centeredText(640.0, 272.0,
-        tr("The 2D flagship — thirty-two levels, eight worlds",
-            "El insignia 2D — treinta y dos niveles, ocho mundos"),
+        tr("The 2D flagship — forty levels, ten worlds",
+            "El insignia 2D — cuarenta niveles, diez mundos"),
         19.0, Palette.muted)
     drawRect(360.0, 300.0, 560.0, 2.0, Palette.muted, 21)
     val summary = "Stars " + toString(totalStars) + "/" + toString(starsAvailable) +
@@ -378,7 +378,7 @@ fun achievementLine(index: Int): String = when (index) {
     17 -> tr("Paragon — twelve pars", "Paragon — doce pares")
     18 -> tr("Depthwalker — unlock world 6", "Caminante profundo — mundo 6")
     19 -> tr("Roadkeeper — unlock world 7", "Guardacamino — mundo 7")
-    20 -> tr("Dawn Eternal — complete all 32", "Alba eterna — completa los 32")
+    20 -> tr("Oathbound Dawn — complete all 40", "Alba jurada — completa los 40")
     21 -> tr("Star Banker — hold 60 stars", "Banquero estelar — 60 estrellas")
     22 -> tr("Relic Bearer — take a relic", "Portador de reliquias — toma una")
     else -> tr("Curse Walker — clear a cursed room", "Caminante maldito — sala maldita")
