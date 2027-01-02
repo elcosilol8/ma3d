@@ -123,10 +123,10 @@ public class EmberfallAct2Test {
         game.call("onBossKilledAct2")
         assertTrue(game.setGlobal("relicsFound", RotValue.IntValue(2L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":5"), save)
+        assertTrue(save.contains("\"version\":6"), save)
         val restored = EmberfallRotHost(seed = 7L)
         assertTrue(restored.loadGame(save))
-        assertEquals(5L, restored.migratedFromVersion())
+        assertEquals(6L, restored.migratedFromVersion())
         assertEquals(2L, restored.act())
         assertEquals(2L, restored.relicsFound())
         val v4Save =

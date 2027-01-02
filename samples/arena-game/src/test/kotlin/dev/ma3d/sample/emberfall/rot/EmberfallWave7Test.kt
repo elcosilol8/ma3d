@@ -309,11 +309,11 @@ public class EmberfallWave7Test {
         assertTrue(game.setGlobal("journalUnlocked", RotValue.IntValue(9L)))
         assertTrue(game.setGlobal("elitesSlain", RotValue.IntValue(4L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":5"), save)
+        assertTrue(save.contains("\"version\":6"), save)
 
         val restored = EmberfallRotHost(seed = 5L)
         assertTrue(restored.loadGame(save))
-        assertEquals(5L, restored.migratedFromVersion())
+        assertEquals(6L, restored.migratedFromVersion())
         assertEquals(5L, restored.gearWeapon())
         assertEquals(77L, restored.repVillage())
         assertEquals(9L, restored.journalUnlocked())
