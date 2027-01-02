@@ -121,3 +121,28 @@ Los scripts corren en una VM con límites (presupuesto de instrucciones,
 profundidad, pila). No hay acceso a filesystem, red ni reloj desde el
 lenguaje; las funciones host son el único puente, chequeadas en
 compilación y en llamada. Nada lanza excepciones a través de la API.
+
+## Puntos de entrada: `scene game` primero, `main()` opcional
+
+Un juego no necesita una función `main()`. Entra por la declaración
+`scene game`, con la clave `main` de `ma3d.rot` apuntando al
+archivo principal:
+
+```rotlang
+// scripts/main.rot — ma3d.rot declara main = "scripts/main.rot"
+scene game {
+    enter { /* construir el mundo */ }
+    tick { /* un paso fijo, dt en alcance */ }
+    draw { /* draw list como datos */ }
+}
+```
+
+`fun main()` queda para programas sueltos, herramientas, tests y
+la entrada del export AOT (`--entry main` hace un binario suelto;
+la forma librería mantiene el runtime del motor en control).
+`ma3d verify` impone la regla: un proyecto sin `scene game` ni
+`fun main()` falla la puerta de CI, y `ma3d export-plan` reporta
+qué tipo de entrada usará un export antes de compilar nada. Los
+juegos insignia son la referencia: Emberfall, Puzzle Endless,
+Shardhold y Rotfall entran por escenas, con guardado, HUD y menús
+en los mismos archivos Rotlang.
