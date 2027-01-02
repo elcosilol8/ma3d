@@ -109,3 +109,21 @@ through `StudioStrings` in English or Spanish. Capture variants
 `editor-asset-insights`, `editor-visual-sync` and
 `editor-command-palette-blocked` cover them headlessly through
 `ImageComposeScene`.
+
+## Wave 9 panels
+
+Build Readiness, Asset Pipeline, Visual Debugger, Profiler Timeline
+and Studio Quality (`StudioPanelsWave9.kt`) render the wave-9 models
+from `:editor` over live session data. Cooking a pipeline job
+validates the asset with the import rules, measures the duration and
+stores the fingerprint so the asset leaves the dirty set; the
+debugger steps the deterministic replay of the current graph; the
+timeline only ever shows real recorded frames. Default theme is D2
+(white on black); every label resolves through `StudioStrings` in
+English or Spanish. Capture variants `editor-build-readiness-d2`,
+`editor-build-readiness-es`, `editor-asset-pipeline`,
+`editor-asset-pipeline-es`, `editor-visual-debugger`,
+`editor-visual-debugger-es`, `editor-profiler-timeline`,
+`editor-profiler-timeline-empty`, `editor-studio-quality-d2` and
+`editor-studio-quality-es` cover them headlessly through
+`ImageComposeScene`.
