@@ -128,3 +128,12 @@ per tower). Emberfall's forge re-tempers equipped affixes with
 Q/W/E in the oath tab (deterministic cycle, shards + gold).
 Rotfall pylons overcharge when all three rings are held in one
 wave (+damage/+speed, +15 cores).
+
+## Wave 9 — the Ashen Court
+
+Emberfall Act IV: six edicts, favour/rank, champion duels, the
+third-night siege, greater relics, journal 43–54, save v7 (court
+tab: V, TAB ×4; 1–6 edicts, 7 duel, 8 greater relic, 9 defy).
+Rotfall: court banners, sky mines, edicts on 7/8/9, save v2.
+Shardhold: edicts (K), siege waves from wave 10, crown forging
+from champion shards (O), save v3. All gameplay in Rotlang.
