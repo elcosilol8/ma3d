@@ -33,9 +33,11 @@
 
 pub mod events;
 pub mod hierarchy;
+pub mod query_cache;
 
 pub use events::{ByteEventBus, EventChannel, EventReader, SequencedEvent};
 pub use hierarchy::{mat4_mul, mat4_transform_point, mat4_translation, Hierarchy, Transform};
+pub use query_cache::{CachedQuery, QueryChunk};
 
 use std::collections::BTreeMap;
 
@@ -588,6 +590,47 @@ impl World {
     #[must_use]
     pub fn next_entity_index(&self) -> u32 {
         self.next_index
+    }
+
+    /// Total archetypes ever created, including empty ones.
+    /// Archetypes are append-only, so this is a monotonic
+    /// generation counter for query caches.
+    pub(crate) fn archetype_total(&self) -> usize {
+        self.archetypes.len()
+    }
+
+    pub(crate) fn archetype_types(&self, index: usize) -> Option<&[ComponentId]> {
+        self.archetypes.get(index).map(|a| a.types.as_slice())
+    }
+
+    pub(crate) fn archetype_entities(&self, index: usize) -> Option<&[Entity]> {
+        self.archetypes.get(index).map(|a| a.entities.as_slice())
+    }
+
+    /// Column bytes + change ticks for one archetype/component.
+    pub(crate) fn archetype_column(
+        &self,
+        index: usize,
+        component: ComponentId,
+    ) -> Option<(&[u8], &[u64])> {
+        let archetype = self.archetypes.get(index)?;
+        let column = archetype.column_index(component)?;
+        let column = &archetype.columns[column];
+        Some((&column.data, &column.changed_at))
+    }
+
+    /// Mutable column bytes + change ticks, with the entity list
+    /// cloned out so callers can iterate rows while writing.
+    pub(crate) fn archetype_column_mut(
+        &mut self,
+        index: usize,
+        component: ComponentId,
+    ) -> Option<(Vec<Entity>, &mut [u8], &mut [u64])> {
+        let archetype = self.archetypes.get_mut(index)?;
+        let column = archetype.column_index(component)?;
+        let entities = archetype.entities.clone();
+        let column = &mut archetype.columns[column];
+        Some((entities, &mut column.data, &mut column.changed_at))
     }
 
     /// Deterministic binary snapshot of registry + archetypes + ticks.

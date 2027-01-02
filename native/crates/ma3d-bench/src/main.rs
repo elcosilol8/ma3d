@@ -480,4 +480,154 @@ fn main() {
             ma3d_render_core::optimize_vertex_cache(&indices, (size + 1) * (size + 1), 32);
         black_box(optimized.len() as u64)
     });
+    // ---- Wave 9: rotation / 6DOF / cascade / cached queries ----
+    bench("world6 pile 200 boxes x 120 steps", 5, quick, || {
+        let mut world =
+            ma3d_physics::World6::new(ma3d_physics::Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0)
+                .unwrap();
+        world
+            .add_static_plane(ma3d_physics::Plane::ground(0.0), 0.0, 0.8)
+            .unwrap();
+        let mut state = 0x2468_ACE0u32;
+        for i in 0..200 {
+            let jitter = (xorshift(&mut state) % 100) as f32 / 500.0 - 0.1;
+            let params = ma3d_physics::Body6Params {
+                orientation: ma3d_physics::Quat::from_euler_yxz(
+                    jitter * 3.0,
+                    jitter,
+                    -jitter * 2.0,
+                ),
+                friction: 0.8,
+                ..ma3d_physics::Body6Params::default()
+            };
+            world
+                .add_box(
+                    ma3d_physics::Vec3::new(
+                        (i % 8) as f32 * 1.1 - 3.85 + jitter,
+                        0.6 + (i / 8) as f32 * 1.05,
+                        ((i / 8) % 3) as f32 * 1.1 - 1.1,
+                    ),
+                    ma3d_physics::Vec3::new(0.5, 0.5, 0.5),
+                    params,
+                )
+                .unwrap();
+        }
+        world.step_n(120);
+        black_box(world.state_hash())
+    });
+    {
+        // Cascade vs brute force on a mixed-size scene: same pair
+        // set (asserted), cascade timed alone.
+        let mut state = 0x0BAD_F00Du32;
+        let entries: Vec<ma3d_physics::CascadeEntry> = (0..5_000)
+            .map(|i| {
+                let unit = |state: &mut u32| (xorshift(state) >> 8) as f32 / (1u32 << 24) as f32;
+                let center = ma3d_physics::Vec3::new(
+                    unit(&mut state) * 400.0 - 200.0,
+                    unit(&mut state) * 40.0 - 20.0,
+                    unit(&mut state) * 400.0 - 200.0,
+                );
+                let half = 0.05 * (160.0f32).powf(unit(&mut state));
+                ma3d_physics::CascadeEntry {
+                    id: i,
+                    aabb: ma3d_physics::Aabb::from_center_half_extents(
+                        center,
+                        ma3d_physics::Vec3::new(half, half * 0.7, half * 1.3),
+                    )
+                    .unwrap(),
+                }
+            })
+            .collect();
+        let expected = ma3d_physics::brute_force_overlap_pairs(&entries, 0.05).len();
+        bench("cascade pairs 5k mixed sizes", 20, quick, || {
+            let mut grid = ma3d_physics::CascadeGrid::new(0.5, 10).unwrap();
+            grid.rebuild(&entries);
+            let pairs = grid.candidate_pairs(0.05);
+            assert_eq!(pairs.len(), expected, "cascade must match brute force");
+            black_box(pairs.len() as u64)
+        });
+        bench(
+            "cascade brute-force reference 5k (same scene)",
+            5,
+            quick,
+            || black_box(ma3d_physics::brute_force_overlap_pairs(&entries, 0.05).len() as u64),
+        );
+    }
+    bench("ecs cached query + par integrate 100k", 10, quick, || {
+        let mut world = ma3d_core_ecs::World::new();
+        let position = world.register_component("Position", 12).unwrap();
+        let velocity = world.register_component("Velocity", 12).unwrap();
+        let mut pos_bytes = [0u8; 12];
+        let mut vel_bytes = [0u8; 12];
+        for i in 0..3 {
+            pos_bytes[i * 4..i * 4 + 4].copy_from_slice(&(i as f32).to_le_bytes());
+            vel_bytes[i * 4..i * 4 + 4].copy_from_slice(&0.5f32.to_le_bytes());
+        }
+        for _ in 0..100_000 {
+            world
+                .create_entity(&[(position, &pos_bytes), (velocity, &vel_bytes)])
+                .unwrap();
+        }
+        let mut cached =
+            ma3d_core_ecs::CachedQuery::new(ma3d_core_ecs::Query::all(&[position, velocity]));
+        let visited = cached.par_for_each_mut::<[f32; 3], _>(&mut world, position, 4, |_, p| {
+            p[0] += 0.5 / 60.0;
+            p[1] += 0.5 / 60.0;
+            p[2] += 0.5 / 60.0;
+        });
+        black_box(visited as u64)
+    });
+    bench("audio lookahead limiter 48000 samples", 20, quick, || {
+        let mut limiter = ma3d_audio_dsp::LookaheadLimiter::new(48_000, -1.0, 5.0, 100.0).unwrap();
+        let mut buffer: Vec<f32> = (0..48_000)
+            .map(|i| ((i as f32) * 0.05).sin() * 1.2)
+            .collect();
+        limiter.process_block(&mut buffer);
+        black_box(u64::from(buffer[47_999].to_bits()))
+    });
+    bench(
+        "audio loudness meter stereo 48000 frames",
+        10,
+        quick,
+        || {
+            let mut meter = ma3d_audio_dsp::LoudnessMeter::new(48_000, 2).unwrap();
+            let buffer: Vec<f32> = (0..96_000)
+                .map(|i| ((i as f32) * 0.13).sin() * 0.7)
+                .collect();
+            meter.process_block(&buffer);
+            black_box(meter.integrated_lufs().map_or(0, f64::to_bits))
+        },
+    );
+    bench("net reconciler predict+replay 600 ticks", 50, quick, || {
+        let movement =
+            |state: ma3d_net::KinematicState, input: ma3d_net::PlayerInput, _tick: u64| {
+                let velocity = [input.move_axes[0] * 6.0, 0.0, input.move_axes[1] * 6.0];
+                ma3d_net::KinematicState {
+                    position: [
+                        state.position[0] + velocity[0] / 60.0,
+                        state.position[1],
+                        state.position[2] + velocity[2] / 60.0,
+                    ],
+                    velocity,
+                }
+            };
+        let mut reconciler =
+            ma3d_net::Reconciler::new(256, ma3d_net::KinematicState::default()).unwrap();
+        let input = ma3d_net::PlayerInput {
+            move_axes: [1.0, 0.5],
+            look_delta: [0.0, 0.0],
+            buttons: 0,
+        };
+        for tick in 1..=600u64 {
+            reconciler.predict(tick, input, movement);
+            if tick % 6 == 0 && tick > 12 {
+                let mut authoritative = ma3d_net::KinematicState::default();
+                for t in 1..=(tick - 12) {
+                    authoritative = movement(authoritative, input, t);
+                }
+                reconciler.reconcile(tick - 12, authoritative, movement);
+            }
+        }
+        black_box(u64::from(reconciler.state().position[0].to_bits()))
+    });
 }
