@@ -85,6 +85,12 @@ public object Ma3dCli {
             "verify" -> Wave8Commands.verify(commandArgs, workingDir, json)
             "export-plan" -> Wave8Commands.exportPlan(commandArgs, workingDir, json)
             "templates" -> Wave8Commands.templates(commandArgs, json)
+            "lint" -> Wave9Commands.lint(commandArgs, workingDir, json)
+            "deps" -> Wave9Commands.deps(commandArgs, workingDir, json)
+            "i18n" -> Wave9Commands.i18n(commandArgs, workingDir, json)
+            "a11y" -> Wave9Commands.a11y(commandArgs, workingDir, json)
+            "add-scene" -> Wave9Commands.addScene(commandArgs, workingDir, json)
+            "release" -> Wave9Commands.release(commandArgs, workingDir, json)
             "rot" -> RotlangCommands.run(commandArgs, workingDir, stdin)
             "fmt", "test", "docs", "examples", "repl", "disasm", "transpile" ->
                 RotlangCommands.run(rest, workingDir, stdin)

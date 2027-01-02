@@ -93,3 +93,11 @@ The distribution contains the `ma3d` launcher, all runtime jars in
 `lib/` and this README. It needs a JDK 21 on the target machine
 (`ma3d doctor` verifies). No other dependencies: the toolchain is
 Kotlin-stdlib-only like the rest of the engine core.
+
+## Wave 9 quality commands
+
+`ma3d lint` (L9xx), `ma3d deps` (script graph; cycles fail),
+`ma3d i18n` (tr(en, es) coverage), `ma3d a11y` (12px floor,
+settings hooks), `ma3d add-scene <name>` (D2 scaffold, no
+overwrite), `ma3d release` (verify + lint + i18n + a11y +
+lockfile in one CI verdict). All offline, deterministic, `--json`.
