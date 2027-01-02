@@ -363,8 +363,68 @@ public class VulkanPresenter private constructor(
     private val profilers: List<VulkanGpuProfiler?> = emptyList(),
     /** Exact reason when GPU timestamp profiling is unavailable. */
     public val profilerFallbackReason: String? = null,
+    private val vtSystem: VulkanMaterialVtSystem? = null,
+    /** Exact driver failure when VT was requested but rejected. */
+    public val vtFallbackReason: String? = null,
 ) : AutoCloseable {
     private var swapchain: VulkanSwapchain? = null
+
+    /**
+     * Scene rendered this frame. Starts as the creation scene;
+     * [setInstanceTransforms] swaps in moved instances (same meshes /
+     * materials / order) so object velocity, CSM dynamic casters and
+     * VT footprints see real motion.
+     */
+    public var currentScene: PbrScene = scene
+        private set
+
+    /**
+     * Moves instances for subsequent frames. [models] must match the
+     * creation scene's instance count/order. Call between frames
+     * (push constants are host-side, no GPU synchronization needed
+     * beyond the usual slot fence the frame loop already waits).
+     */
+    public fun setInstanceTransforms(models: List<dev.ma3d.math.Mat4>) {
+        check(!closed) { "presenter already closed" }
+        require(models.size == scene.instances.size) {
+            "models ${models.size} != instances ${scene.instances.size}"
+        }
+        val moved =
+            scene.instances.mapIndexed { index, instance ->
+                PbrInstance(
+                    mesh = instance.mesh,
+                    material = instance.material,
+                    modelMatrix = models[index],
+                    albedoMap = instance.albedoMap,
+                    label = instance.label,
+                    velocityKind = instance.velocityKind,
+                    reactive = instance.reactive,
+                    dynamicCaster = instance.dynamicCaster,
+                    virtualMaterialId = instance.virtualMaterialId,
+                )
+            }
+        currentScene =
+            PbrScene(
+                camera = scene.camera,
+                lights = scene.lights,
+                ambient = scene.ambient,
+                instances = moved,
+                clearColor = scene.clearColor,
+                exposure = scene.exposure,
+                drawSky = scene.drawSky,
+                pointLights = scene.pointLights,
+                spotLights = scene.spotLights,
+            )
+        resources.updateInstanceModels(currentScene)
+    }
+
+    /** Camera cut: next frame's TAA history is invalid everywhere. */
+    public fun notifyCameraCut() {
+        velocityTracker.notifyCameraCut()
+        postStack?.resetHistory()
+        previousViewProjection = null
+    }
+
     private var depthTarget: VulkanImage? = null
     private var renderPass: VulkanRenderPass? = null
     private var framebuffers: List<VulkanFramebuffer> = emptyList()
@@ -390,6 +450,35 @@ public class VulkanPresenter private constructor(
     public val particlesActive: Boolean
         get() = particles != null
 
+    /** Particle dispatch accounting (emission budget, alive count). */
+    public fun particleStatsDescribe(): String = particles?.describe() ?: (particleFallbackReason ?: "particles not requested")
+
+    /** True when VT feedback/streaming records each frame. */
+    public val vtActive: Boolean
+        get() = vtSystem != null
+
+    /** VT streaming accounting + last frame report. */
+    public fun vtStatsDescribe(): String =
+        vtSystem?.let { system ->
+            system.describe() + " last=" + (system.lastReport?.describe() ?: "none")
+        } ?: (vtFallbackReason ?: "virtual texturing not requested")
+
+    /** CSM cache accounting (redrawn vs cached cascades). */
+    public fun csmStatsDescribe(): String = resources.csmStatsDescribe()
+
+    /** Object-velocity mode of the active post stack, if any. */
+    public val velocityMode: VelocityMode
+        get() = postStack?.velocityMode ?: VelocityMode.NO_TAA
+
+    /** Exact reason object velocity fell back, when it did. */
+    public val velocityFallbackReason: String?
+        get() = postStack?.velocityFallbackReason
+
+    /** Velocity tracker + prepass accounting. */
+    public fun velocityStatsDescribe(): String =
+        velocityTracker.describe() +
+            (postStack?.velocityPrepass?.let { " ${it.describe()}" } ?: " prepass inactive")
+
     /** Clustered assignment path actually in use. */
     public val clusterAssignmentMode: ClusterAssignmentMode
         get() = resources.clusterAssignmentMode
@@ -408,6 +497,8 @@ public class VulkanPresenter private constructor(
     public val stats: FrameStats = FrameStats()
     private val timer: FrameTimer = FrameTimer()
     private var frameIndex: Long = 0
+    private val velocityTracker: SceneVelocityTracker = SceneVelocityTracker()
+    private var previousViewProjection: dev.ma3d.math.Mat4? = null
 
     public val framesPresented: Long
         get() = frameIndex
@@ -580,7 +671,12 @@ public class VulkanPresenter private constructor(
         }
         renderFinishedSemaphores = current.images.map { backend.createSemaphore() }
         frameGraph =
-            VulkanFrameGraphExecutor.presenterGraph(current.width, current.height)
+            VulkanFrameGraphExecutor.presenterGraph(
+                current.width,
+                current.height,
+                vtEnabled = vtSystem != null,
+                particlesEnabled = particles != null,
+            )
     }
 
     private fun destroySwapchainResources() {
@@ -680,6 +776,7 @@ public class VulkanPresenter private constructor(
         val activePipeline = pipeline!!
         resources.updateUniforms(
             frameSlot = activeSlot,
+            currentScene = currentScene,
             aspect = currentSwapchain.width.toFloat() / currentSwapchain.height.toFloat(),
             // With the post stack the scene renders linear HDR and
             // the composite encodes; direct keeps the old behaviour.
@@ -746,13 +843,25 @@ public class VulkanPresenter private constructor(
                 depthFormat = depth.format,
                 dynamicRendering = dynamicRendering,
                 renderPass = renderPass,
-                camera = scene.camera,
+                camera = currentScene.camera,
                 aspect = aspect,
                 jitterNdc = jitter,
             )
         }
+        // VT feedback/streaming records in every path (direct too):
+        // residency work is independent of the post stack.
+        vtSystem?.let { system ->
+            profiled("vt") {
+                system.recordFrame(commandBuffer, activeSlot, vtRequests(currentSwapchain))
+            }
+        }
         val post = postStack
         if (post != null) {
+            if (post.objectVelocityActive) {
+                profiled("velocity") {
+                    recordVelocityPrepass(commandBuffer, post, activeSlot, aspect)
+                }
+            }
             profiled("shadow") {
                 resources.recordShadowPass(commandBuffer, activeSlot, dynamicRendering)
             }
@@ -817,7 +926,7 @@ public class VulkanPresenter private constructor(
             // composite exposure stays 1 to avoid double application.
             val params =
                 PostFrameParams(
-                    camera = scene.camera,
+                    camera = currentScene.camera,
                     aspect = aspect,
                     exposure = 1f,
                     encodeSrgb = !currentSwapchain.negotiated.format.isSrgb,
@@ -915,7 +1024,21 @@ public class VulkanPresenter private constructor(
                             resources.shadowAtlas.handle,
                             resources.shadowAtlas.aspectMask,
                         ) { layout -> resources.shadowAtlas.layout = layout },
-                )
+                ) +
+                    listOfNotNull(
+                        vtSystem?.let { system ->
+                            "vtPageTable" to
+                                GraphBinding.Buffer(system.pageTableHandle, system.pageTableBytes)
+                        },
+                        particles?.let { renderer ->
+                            "particleBuffer" to
+                                GraphBinding.Buffer(
+                                    renderer.particleBufferHandle,
+                                    renderer.particleBufferBytes,
+                                )
+                        },
+                    ).toMap()
+            // VT already recorded above (before the post/direct split).
             lastGraphBarriersRecorded +=
                 executor.recordBarriersBefore(commandBuffer, "shadowCascades", bindings)
             profiled("shadow") {
@@ -1011,6 +1134,72 @@ public class VulkanPresenter private constructor(
         }
     }
 
+    /** Plans + records the object-velocity prepass for this frame. */
+    private fun recordVelocityPrepass(
+        commandBuffer: VkCommandBuffer,
+        post: VulkanPostStack,
+        activeSlot: Int,
+        aspect: Float,
+    ) {
+        val currentViewProjection = VulkanClipCorrection.viewProjection(currentScene.camera, aspect)
+        val plan =
+            velocityTracker.planFrame(
+                scene = currentScene,
+                currentViewProjection = currentViewProjection,
+                previousViewProjection = previousViewProjection ?: currentViewProjection,
+                capabilities =
+                    VelocityCapabilities(
+                        velocityTargetRg16f = true,
+                        objectIdAttachment = true,
+                        computeShaders = true,
+                        skinnedVelocity = false,
+                    ),
+            )
+        previousViewProjection = currentViewProjection
+        if (plan.draws.size > post.settings.maxVelocityObjects) {
+            System.err.println(
+                "ma3d presenter: velocity plan ${plan.draws.size} draws exceeds " +
+                    "capacity ${post.settings.maxVelocityObjects}; camera-only this frame",
+            )
+            return
+        }
+        post.recordVelocityPrepass(
+            commandBuffer = commandBuffer,
+            slot = activeSlot,
+            plan = plan,
+            dynamicRendering = dynamicRendering,
+        ) { pipeline ->
+            resources.recordVelocityDraws(commandBuffer, pipeline, plan)
+        }
+    }
+
+    /** Footprint feedback requests for streamed instances. */
+    private fun vtRequests(currentSwapchain: VulkanSwapchain): List<VtFeedbackRequest> {
+        val system = vtSystem ?: return emptyList()
+        return currentScene.instances.mapNotNull { instance ->
+            if (instance.virtualMaterialId < 0) return@mapNotNull null
+            val material =
+                system.material(instance.virtualMaterialId)
+                    ?: return@mapNotNull null
+            val center =
+                dev.ma3d.math.Vec3(
+                    instance.modelMatrix[0, 3],
+                    instance.modelMatrix[1, 3],
+                    instance.modelMatrix[2, 3],
+                )
+            val radius =
+                instance.mesh.vertices.maxOfOrNull { it.position.length() } ?: 1f
+            VtFeedbackPacking.footprintRequest(
+                material = material,
+                instanceCenter = center,
+                instanceRadius = radius,
+                cameraPosition = currentScene.camera.position,
+                viewportHeight = currentSwapchain.height,
+                fovYRadians = currentScene.camera.fovYRadians,
+            )
+        }
+    }
+
     private fun recordSwapchainBarrier(
         commandBuffer: VkCommandBuffer,
         image: Long,
@@ -1057,9 +1246,29 @@ public class VulkanPresenter private constructor(
     }
 
     private fun clearColorArray(): FloatArray {
-        val clear = scene.clearColor
+        val clear = currentScene.clearColor
         return floatArrayOf(clear.r, clear.g, clear.b, clear.a)
     }
+
+    /**
+     * One-line-per-system wiring report for HUD/logs/capture files:
+     * every wave-9 system states whether it is active or exactly why
+     * it fell back.
+     */
+    public fun wiringReport(): String =
+        listOf(
+            "presenter device='$deviceName' dynamicRendering=$dynamicRendering " +
+                "swapchain=$swapchainDescription frames=$framesPresented recreates=$recreates",
+            "post active=$postActive ${postStack?.describe() ?: postFallbackReason ?: "direct"}",
+            "velocity mode=$velocityMode ${velocityStatsDescribe()}",
+            "csm ${csmStatsDescribe()}",
+            "cluster mode=$clusterAssignmentMode " +
+                (clusterFallbackReason ?: "gpu assignment"),
+            "particles active=$particlesActive ${particleStatsDescribe()}",
+            "vt active=$vtActive ${vtStatsDescribe()}",
+            "graph barriersLastFrame=$lastGraphBarriersRecorded " +
+                "passes=${frameGraph?.orderedPasses?.map { it.name } ?: emptyList()}",
+        ).joinToString("\n")
 
     /** Runs up to [maxFrames] frames or until the window closes. */
     public fun runFrames(maxFrames: Int): Int {
@@ -1089,6 +1298,7 @@ public class VulkanPresenter private constructor(
             backend.destroySyncObject(frame.inFlightFence)
         }
         profilers.forEach { it?.close() }
+        vtSystem?.close()
         particles?.close()
         resources.close()
         backend.close()
@@ -1113,6 +1323,7 @@ public class VulkanPresenter private constructor(
             particleConfig: ParticleEmitterConfig? = null,
             particleOrigin: Vec3 = Vec3.ZERO,
             profilerEnabled: Boolean = true,
+            vtConfig: VtPresenterConfig? = null,
         ): Pair<VulkanPresenter?, String?> {
             val (window, windowFailure) = VulkanWindow.create(windowConfig, visible)
             if (window == null) return null to windowFailure
@@ -1125,6 +1336,7 @@ public class VulkanPresenter private constructor(
                 particleConfig,
                 particleOrigin,
                 profilerEnabled,
+                vtConfig,
             )
         }
 
@@ -1138,6 +1350,7 @@ public class VulkanPresenter private constructor(
             particleConfig: ParticleEmitterConfig? = null,
             particleOrigin: Vec3 = Vec3.ZERO,
             profilerEnabled: Boolean = true,
+            vtConfig: VtPresenterConfig? = null,
         ): Pair<VulkanPresenter?, String?> {
             val extensions = VulkanWindow.requiredInstanceExtensions()
             if (extensions.isEmpty()) {
@@ -1153,6 +1366,7 @@ public class VulkanPresenter private constructor(
                 return null to failure
             }
             var particleRenderer: ParticleBillboardRenderer? = null
+            var vtSystem: VulkanMaterialVtSystem? = null
             var slotProfilers: List<VulkanGpuProfiler?> = emptyList()
             try {
                 val size = window.framebufferSize()
@@ -1195,6 +1409,22 @@ public class VulkanPresenter private constructor(
                 if (particleReason != null) {
                     System.err.println("ma3d presenter: $particleReason; presenting without particles")
                 }
+                val (createdVt, vtReason) =
+                    if (vtConfig != null) {
+                        VulkanMaterialVtSystem.createOrNull(
+                            backend,
+                            vtConfig.materials,
+                            vtConfig.pageSource,
+                            framesInFlight,
+                            vtConfig.settings,
+                        )
+                    } else {
+                        null to null
+                    }
+                vtSystem = createdVt
+                if (vtReason != null) {
+                    System.err.println("ma3d presenter: $vtReason; presenting without VT")
+                }
                 val presenter =
                     VulkanPresenter(
                         window = window,
@@ -1210,10 +1440,13 @@ public class VulkanPresenter private constructor(
                         particleFallbackReason = particleReason,
                         profilers = slotProfilers,
                         profilerFallbackReason = profilerReason,
+                        vtSystem = vtSystem,
+                        vtFallbackReason = vtReason,
                     )
                 presenter.recreateSwapchain()
                 return presenter to null
             } catch (failure: Throwable) {
+                runCatching { vtSystem?.close() }
                 runCatching { particleRenderer?.close() }
                 slotProfilers.forEach { profiler -> runCatching { profiler?.close() } }
                 backend.close()

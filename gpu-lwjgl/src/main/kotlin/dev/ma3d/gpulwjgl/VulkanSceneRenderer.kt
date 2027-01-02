@@ -13,6 +13,7 @@ import dev.ma3d.renderpbr.MemoryKind
 import dev.ma3d.renderpbr.RasterState
 import dev.ma3d.renderpbr.SamplerDesc
 import dev.ma3d.renderpbr.ShaderStage
+import dev.ma3d.renderpbr.ShadowCaster
 import org.lwjgl.system.MemoryStack
 import org.lwjgl.vulkan.VK10
 import org.lwjgl.vulkan.VkBufferCopy
@@ -71,8 +72,17 @@ public class ShadowFrameData(
     public val plans: List<CascadeRenderPlan>,
     public val splits: FloatArray,
     public val enabled: Boolean,
+    /** Wave-9 CSM frame plan: per-cascade redraw/cache decisions. */
+    public val csmPlan: CsmFramePlan? = null,
 ) {
-    public fun describe(): String = "shadows enabled=$enabled cascades=${plans.size} splits=${splits.toList()}"
+    /** Cascades that must rasterize this frame (others keep depth). */
+    public val redrawCount: Int
+        get() = csmPlan?.redrawCount ?: plans.size
+
+    public fun describe(): String =
+        "shadows enabled=$enabled cascades=${plans.size} splits=${splits.toList()} " +
+            "redraw=$redrawCount" +
+            (csmPlan?.let { " ${it.describe()}" } ?: "")
 }
 
 /** CPU packing for the shader blocks; offsets come from [VulkanShaderLayout]. */
@@ -248,7 +258,7 @@ private class InstanceBuffers(
     val indexCount: Int,
     val indexType: IndexType,
     val texture: VulkanImage,
-    val pushConstants: ByteArray,
+    var pushConstants: ByteArray,
 )
 
 @Suppress("LongParameterList")
@@ -276,6 +286,29 @@ public class VulkanSceneResources private constructor(
     public val clusterFallbackReason: String? = null,
 ) : AutoCloseable {
     private var shadowPipelineDynamic: VulkanGraphicsPipeline? = null
+    private val csmPlanner: CsmFramePlanner =
+        CsmFramePlanner(
+            atlasSize = VulkanShaderLayout.SHADOW_ATLAS_SIZE,
+            cascadeCount = VulkanShaderLayout.SHADOW_CASCADES,
+        )
+    private val frozenCascadePlans: Array<CascadeRenderPlan?> =
+        arrayOfNulls(VulkanShaderLayout.SHADOW_CASCADES)
+    private var previousInstanceModels: List<dev.ma3d.math.Mat4> = emptyList()
+    private var shadowFramesPlanned: Long = 0
+    private var shadowCascadesRedrawn: Long = 0
+    private var shadowCascadesCached: Long = 0
+
+    /** Last CSM frame plan (redraw/cache decisions), for reports. */
+    public var lastCsmPlan: CsmFramePlan? = null
+        private set
+
+    /** CSM cache accounting since creation. */
+    public fun csmStatsDescribe(): String =
+        "csm frames=$shadowFramesPlanned redrawn=$shadowCascadesRedrawn " +
+            "cached=$shadowCascadesCached " +
+            "hitRate=${"%.3f".format(csmPlanner.updatePolicy.cacheHitRate())} " +
+            csmPlanner.updatePolicy.describe()
+
     private var shadowPipelineRenderPass: VulkanGraphicsPipeline? = null
     private var shadowRenderPass: VulkanRenderPass? = null
     private var shadowFramebuffer: VulkanFramebuffer? = null
@@ -507,7 +540,7 @@ public class VulkanSceneResources private constructor(
                     instance.mesh.vertices.maxOfOrNull { it.position.length() } ?: 1f
                 CasterBounds(center, radius * 1.5f)
             }
-        val plans =
+        val fitted =
             planner.plan(
                 near = camera.near,
                 far = camera.far,
@@ -520,10 +553,69 @@ public class VulkanSceneResources private constructor(
                 lightDirection = lightDirection,
                 casters = casters,
             )
+        val splits = planner.splits(camera.near, camera.far)
+        if (!enabled || currentScene.lights.isEmpty()) {
+            return ShadowFrameData(plans = fitted, splits = splits, enabled = false)
+        }
+        // Wave-9 CSM on device: the wave-8 frame planner decides per
+        // cascade redraw vs cached atlas depth (staggered refresh,
+        // dynamic casters, light rotation, centre movement). Cached
+        // cascades keep their frozen view-projection so the sampled
+        // matrix always matches the depth actually in the atlas.
+        val shadowCasters =
+            currentScene.instances.mapIndexed { index, instance ->
+                val moved =
+                    previousInstanceModels.getOrNull(index)?.let { previous ->
+                        !previous.toFloatArray().contentEquals(instance.modelMatrix.toFloatArray())
+                    } ?: false
+                ShadowCaster(
+                    casterId = index,
+                    center = casters[index].center,
+                    radius = casters[index].radius,
+                    dynamic = instance.dynamicCaster || moved,
+                )
+            }
+        previousInstanceModels = currentScene.instances.map { it.modelMatrix }
+        val cascadeCenters =
+            fitted.mapIndexed { index, plan ->
+                val sliceNear = if (index == 0) camera.near else splits[index - 1]
+                val sliceFar = splits.getOrElse(index) { camera.far }
+                camera.position + forward * ((sliceNear + sliceFar) * 0.5f)
+            }
+        val csmPlan =
+            csmPlanner.plan(
+                cascades = fitted.map { it.cascade },
+                casters = shadowCasters,
+                cascadeCenters = cascadeCenters,
+                lightDirection = lightDirection * -1f,
+                sweepDistance = camera.far,
+            )
+        lastCsmPlan = csmPlan
+        shadowFramesPlanned++
+        val plans =
+            fitted.mapIndexed { index, plan ->
+                val decision = csmPlan.decisions[index]
+                if (decision.redraw) {
+                    shadowCascadesRedrawn++
+                    val redrawn =
+                        CascadeRenderPlan(
+                            cascade = plan.cascade,
+                            atlasRect = plan.atlasRect,
+                            bias = plan.bias,
+                            casterIndices = decision.casterIds.toIntArray(),
+                        )
+                    frozenCascadePlans[index] = redrawn
+                    redrawn
+                } else {
+                    shadowCascadesCached++
+                    frozenCascadePlans[index] ?: plan
+                }
+            }
         return ShadowFrameData(
             plans = plans,
-            splits = planner.splits(camera.near, camera.far),
-            enabled = enabled && currentScene.lights.isNotEmpty(),
+            splits = splits,
+            enabled = true,
+            csmPlan = csmPlan,
         )
     }
 
@@ -564,6 +656,8 @@ public class VulkanSceneResources private constructor(
                 listOf(
                     VulkanAttachmentDesc(
                         format = shadowAtlas.format,
+                        loadOp = dev.ma3d.renderpbr.LoadOp.LOAD,
+                        initialLayout = VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         finalLayout = VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         storeOp = dev.ma3d.renderpbr.StoreOp.STORE,
                     ),
@@ -655,9 +749,30 @@ public class VulkanSceneResources private constructor(
         val shadowFrame = lastShadowFrame ?: return
         if (!shadowFrame.enabled) return
         val pipeline = shadowPipeline(dynamicRendering)
+        // Wave-9 CSM cache: cached cascades keep their atlas depth.
+        // The pass loads the atlas and clears only redrawn quadrants;
+        // when every cascade is cached the raster is skipped entirely
+        // (the atlas is already in SHADER_READ_ONLY for sampling).
+        val decisions = shadowFrame.csmPlan?.decisions
+        val redrawPlans =
+            shadowFrame.plans.filterIndexed { index, _ ->
+                decisions?.getOrNull(index)?.redraw ?: true
+            }
+        if (redrawPlans.isEmpty()) {
+            if (shadowAtlas.layout != VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                shadowAtlas.transition(
+                    commandBuffer,
+                    VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                )
+            }
+            return
+        }
+        val clearRects =
+            redrawPlans.map { plan ->
+                intArrayOf(plan.atlasRect.x, plan.atlasRect.y, plan.atlasRect.size, plan.atlasRect.size)
+            }
         if (dynamicRendering) {
             if (initialTransition) {
-                shadowAtlas.layout = VK10.VK_IMAGE_LAYOUT_UNDEFINED
                 shadowAtlas.transition(
                     commandBuffer,
                     VK10.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -674,6 +789,7 @@ public class VulkanSceneResources private constructor(
                 floatArrayOf(0f, 0f, 0f, 1f),
                 clearDepth = 1f,
                 depthStoreOp = VK10.VK_ATTACHMENT_STORE_OP_STORE,
+                depthLoadOp = VK10.VK_ATTACHMENT_LOAD_OP_LOAD,
             )
         } else {
             shadowAtlas.layout = VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -685,8 +801,9 @@ public class VulkanSceneResources private constructor(
                 floatArrayOf(0f, 0f, 0f, 1f),
             )
         }
+        VulkanPipelines.clearDepthRects(commandBuffer, clearRects, clearDepth = 1f)
         pipeline.bind(commandBuffer)
-        for (plan in shadowFrame.plans) {
+        for (plan in redrawPlans) {
             val rect = plan.atlasRect
             VulkanPipelines.setViewportRect(
                 commandBuffer,
@@ -743,6 +860,69 @@ public class VulkanSceneResources private constructor(
             }
         } else {
             shadowRenderPass!!.end(commandBuffer)
+            shadowAtlas.layout = VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        }
+    }
+
+    /**
+     * Records velocity-prepass draws for [plan] in plan order: each
+     * draw pushes its object-block index and binds the instance's
+     * vertex/index buffers. The prepass pipeline + descriptor set
+     * must already be bound (VulkanVelocityPrepass.record owns that).
+     */
+    public fun recordVelocityDraws(
+        commandBuffer: VkCommandBuffer,
+        pipeline: VulkanGraphicsPipeline,
+        plan: VelocityPassPlan,
+    ) {
+        plan.draws.forEachIndexed { drawIndex, draw ->
+            val instanceIndex = draw.objectId - 1
+            require(instanceIndex in instances.indices) {
+                "velocity draw objectId ${draw.objectId} has no instance"
+            }
+            val instance = instances[instanceIndex]
+            pipeline.pushConstants(
+                commandBuffer,
+                setOf(ShaderStage.VERTEX),
+                0,
+                VelocityPrepassPush.pack(drawIndex),
+            )
+            MemoryStack.stackPush().use { stack ->
+                val buffers = stack.mallocLong(1)
+                buffers.put(0, instance.vertexBuffer.handle)
+                val offsets = stack.mallocLong(1)
+                offsets.put(0, 0L)
+                VK10.vkCmdBindVertexBuffers(commandBuffer, 0, buffers, offsets)
+            }
+            VK10.vkCmdBindIndexBuffer(
+                commandBuffer,
+                instance.indexBuffer.handle,
+                0,
+                if (instance.indexType == IndexType.UINT16) {
+                    VK10.VK_INDEX_TYPE_UINT16
+                } else {
+                    VK10.VK_INDEX_TYPE_UINT32
+                },
+            )
+            VK10.vkCmdDrawIndexed(commandBuffer, instance.indexCount, 1, 0, 0, 0)
+        }
+    }
+
+    /**
+     * Replaces instance model matrices (moving objects) without
+     * re-uploading meshes: push constants are repacked from
+     * [currentScene] instances, which must match the uploaded scene
+     * in count/order. The velocity tracker and CSM dynamic-caster
+     * detection read the same matrices, so motion, shadows and TAA
+     * stay consistent.
+     */
+    public fun updateInstanceModels(currentScene: PbrScene) {
+        require(currentScene.instances.size == instances.size) {
+            "instance count ${currentScene.instances.size} != uploaded ${instances.size}"
+        }
+        currentScene.instances.forEachIndexed { index, instance ->
+            instances[index].pushConstants =
+                VulkanUniformPacking.packPushConstants(instance, index + 1)
         }
     }
 
