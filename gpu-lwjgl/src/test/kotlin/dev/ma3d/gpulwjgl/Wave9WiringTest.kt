@@ -4,6 +4,9 @@ import dev.ma3d.math.Transform
 import dev.ma3d.math.Vec2
 import dev.ma3d.math.Vec3
 import dev.ma3d.render.Mesh
+import dev.ma3d.renderpbr.GpuFormat
+import dev.ma3d.renderpbr.TextureDesc
+import dev.ma3d.renderpbr.TextureUsage
 import dev.ma3d.renderpbr.MaterialChannel
 import dev.ma3d.renderpbr.MaterialFeedback
 import dev.ma3d.renderpbr.PbrMaterial
