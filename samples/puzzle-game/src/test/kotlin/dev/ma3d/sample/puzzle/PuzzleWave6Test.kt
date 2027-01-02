@@ -16,8 +16,8 @@ import kotlin.test.assertTrue
 public class PuzzleWave6Test {
     @Test
     public fun campaignHasTenWorldsAndFortyLevels() {
-        assertEquals(40, PuzzleCampaign.levelCount())
-        assertEquals(10, PuzzleCampaign.worldCount())
+        assertEquals(52, PuzzleCampaign.levelCount())
+        assertEquals(13, PuzzleCampaign.worldCount())
         for (world in 1..10) {
             assertEquals(4, PuzzleCampaign.levelsInWorld(world).size, "world $world")
             assertTrue(PuzzleCampaign.starsAvailableInWorld(world) > 0)
@@ -25,7 +25,7 @@ public class PuzzleWave6Test {
         }
         assertEquals(PuzzleTheme.FROST, PuzzleCampaign.themeOfWorld(4))
         assertEquals(PuzzleTheme.SKY, PuzzleCampaign.themeOfWorld(5))
-        assertEquals("Oathbound Dawn", PuzzleCampaign.LEVELS.last().name)
+        assertEquals("Two Flames, Crowned", PuzzleCampaign.LEVELS.last().name)
     }
 
     @Test
@@ -33,7 +33,7 @@ public class PuzzleWave6Test {
         val first = runCampaign(seed = 42L)
         val second = runCampaign(seed = 42L)
         assertTrue(first.allCompleted, first.levels.toString())
-        assertEquals(40, first.levels.size)
+        assertEquals(52, first.levels.size)
         assertEquals(first.stateHash, second.stateHash)
         assertEquals(first.totalTicks, second.totalTicks)
     }
@@ -41,7 +41,7 @@ public class PuzzleWave6Test {
     @Test
     public fun everyCampaignLevelValidates() {
         val reports = PuzzleLevelValidator.validateCampaign()
-        assertEquals(40, reports.size)
+        assertEquals(52, reports.size)
         for (report in reports) {
             assertTrue(report.isValid, report.summary())
         }
@@ -200,7 +200,7 @@ public class PuzzleWave6Test {
         assertTrue(game.setGlobal("bestScore", RotValue.IntValue(4321L)))
         assertTrue(game.setGlobal("achievementsUnlocked", RotValue.IntValue(3L)))
         val save = game.saveGame()
-        assertTrue(save.contains("\"version\":5"), save)
+        assertTrue(save.contains("\"version\":6"), save)
         val restored = PuzzleEndlessHost(seed = 1L)
         assertTrue(restored.loadGame(save))
         assertEquals(4321L, restored.bestScore())
@@ -230,7 +230,7 @@ public class PuzzleWave6Test {
         ui.feedMeta(meta = meta, daily = daily, streak = streak, language = 0)
         ui.tick()
         assertTrue(
-            ui.drawnTexts().any { it.contains("forty levels, ten worlds") },
+            ui.drawnTexts().any { it.contains("fifty-two levels, thirteen worlds") },
             ui.drawnTexts().toString(),
         )
         // Title -> world map event, then draw it.
@@ -279,7 +279,7 @@ public class PuzzleWave6Test {
         ui.tick()
         assertEquals(1L, ui.language())
         assertTrue(
-            ui.drawnTexts().any { it.contains("cuarenta niveles") },
+            ui.drawnTexts().any { it.contains("cincuenta y dos niveles") },
             ui.drawnTexts().toString(),
         )
     }

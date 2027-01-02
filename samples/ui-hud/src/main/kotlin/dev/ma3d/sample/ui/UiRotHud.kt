@@ -82,6 +82,7 @@ public class UiRotHud(
         SHOP,
         ACHIEVEMENTS,
         DIALOGUE,
+        COURT,
     }
 
     /** Writes shell state into script globals. Call before [tick]. */
@@ -139,6 +140,14 @@ public class UiRotHud(
     public fun dialogueCursor(): Long = longGlobal("dialogueCursor")
 
     /** Last screen-reader announcement the script made. */
+    public fun courtFavor(): Long = longGlobal("courtFavor")
+
+    public fun courtEdict(): Long = longGlobal("courtEdict")
+
+    public fun courtCursor(): Long = longGlobal("courtCursor")
+
+    public fun edictsIssued(): Long = longGlobal("edictsIssued")
+
     public fun announcement(): String = (module.global("announcement") as? RotValue.StringValue)?.value ?: ""
 
     public fun summary(): String = (callScript("summary") as? RotValue.StringValue)?.value ?: ""
