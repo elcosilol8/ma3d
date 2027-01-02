@@ -18,6 +18,16 @@ public enum class Key {
     SPACE,
     SHIFT,
     ESCAPE,
+    ENTER,
+    TAB,
+    R,
+    F,
+    CTRL,
+    ALT,
+    DIGIT_1,
+    DIGIT_2,
+    DIGIT_3,
+    DIGIT_4,
 }
 
 /** Accumulated mouse movement in pixels since the last consume. */
@@ -41,6 +51,7 @@ public class InputState {
     private val pressedButtons: MutableSet<Int> = mutableSetOf()
     private var mouseDeltaX: Int = 0
     private var mouseDeltaY: Int = 0
+    private var wheelDelta: Double = 0.0
 
     public fun keyPressed(key: Key) {
         pressedKeys.add(key)
@@ -96,12 +107,25 @@ public class InputState {
         (if (isDown(Key.E) || isDown(Key.SPACE)) 1f else 0f) -
             (if (isDown(Key.Q) || isDown(Key.SHIFT)) 1f else 0f)
 
-    /** Clears every key, button and pending mouse delta (for example on focus loss). */
+    /** Accumulates mouse-wheel rotation (positive = wheel down). */
+    public fun addWheelDelta(notches: Double) {
+        wheelDelta += notches
+    }
+
+    /** Returns accumulated wheel notches and resets to zero. */
+    public fun consumeWheelDelta(): Double {
+        val delta = wheelDelta
+        wheelDelta = 0.0
+        return delta
+    }
+
+    /** Clears every key, button and pending delta (for example on focus loss). */
     public fun clear() {
         pressedKeys.clear()
         pressedButtons.clear()
         mouseDeltaX = 0
         mouseDeltaY = 0
+        wheelDelta = 0.0
     }
 }
 
@@ -111,6 +135,7 @@ public class InputState {
  * (and testable) in a headless JVM.
  */
 public object KeyMapping {
+    @Suppress("CyclomaticComplexMethod") // flat key table, one branch per key
     public fun fromKeyCode(keyCode: Int): Key? =
         when (keyCode) {
             KeyEvent.VK_W -> Key.W
@@ -126,6 +151,16 @@ public object KeyMapping {
             KeyEvent.VK_SPACE -> Key.SPACE
             KeyEvent.VK_SHIFT -> Key.SHIFT
             KeyEvent.VK_ESCAPE -> Key.ESCAPE
+            KeyEvent.VK_ENTER -> Key.ENTER
+            KeyEvent.VK_TAB -> Key.TAB
+            KeyEvent.VK_R -> Key.R
+            KeyEvent.VK_F -> Key.F
+            KeyEvent.VK_CONTROL -> Key.CTRL
+            KeyEvent.VK_ALT -> Key.ALT
+            KeyEvent.VK_1 -> Key.DIGIT_1
+            KeyEvent.VK_2 -> Key.DIGIT_2
+            KeyEvent.VK_3 -> Key.DIGIT_3
+            KeyEvent.VK_4 -> Key.DIGIT_4
             else -> null
         }
 }
