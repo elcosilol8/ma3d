@@ -2,9 +2,11 @@
 
 This page states plainly what Ma3d does not do yet. It is updated every wave
 and is part of every release report. A declared limit is acceptable; a hidden
-one is not. Last updated: wave 7 (~403k Kotlin + ~12.5k Rust lines; the 700k envelope
-counts Kotlin+Rust real lines reported separately and is not a ceiling —
-Emanuel, 2027-01-01. No padding is added to approach it).
+one is not. Last updated: wave 8, flagships/toolchain/docs lane (the
+700k envelope counts Kotlin+Rust real lines reported separately and is
+not a ceiling — Emanuel, 2027-01-01. No padding is added to approach
+it; wave totals are reported at wave close, not guessed here).
+Spanish documentation is first-class: see `docs/es/limites-honestos.md`.
 
 ## Platforms
 
@@ -71,12 +73,16 @@ Emanuel, 2027-01-01. No padding is added to approach it).
 ## Games
 
 - Two flagships: Emberfall (3D, Rotlang edition with co-op rollback) and the
-  2D campaign (32 levels / 8 worlds). Wave 7 deleted Emberfall's legacy
-  Kotlin edition after porting its unique systems: Rotlang share is now
-  ~83% (Kotlin is host shell only), plus a third Rotlang game, Shardhold
-  (tower defense). New-world levels reuse proven geometries and are not
-  all autopilot-verified; balance beyond early waves is unverified. Dialog/quest localization EN/ES is partial
-  outside wave-6 surfaces.
+  2D campaign (40 levels / 10 worlds since wave 8). Wave 7 deleted
+  Emberfall's legacy Kotlin edition after porting its unique systems:
+  Rotlang share was ~83% (Kotlin is host shell only) and wave 8's Act III
+  (oaths, forge, contracts, rifts, echo ladder) is all Rotlang, raising
+  it further; the exact share is recomputed at wave close. Shardhold
+  (tower defense, three maps) and Rotfall (arena) carry the same
+  contract system. New-world levels reuse proven geometries and are
+  autopilot-tested with the campaign; balance beyond early waves is
+  unverified. Dialog/quest localization EN/ES is partial outside the
+  surfaces each wave touches; wave-8 systems ship EN/ES together.
 
 ## Distribution
 

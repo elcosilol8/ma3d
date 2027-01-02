@@ -196,3 +196,28 @@ declarations back into data/scene/archetype sugar), document symbols,
 diagnostics, hover and completions via the LSP payload models, bytecode
 `disassemble()`, a budget-stepping debugger facade, and the example
 library (`RotExamples`) in primary syntax. See `rotlang-vm/README.md`.
+
+## Entry points: `scene game` first, `main()` optional
+
+A game does not need a `main()` function. It enters through the
+`scene game` declaration, with `ma3d.rot`'s `main` key pointing at
+the principal file:
+
+```rotlang
+// scripts/main.rot — ma3d.rot declares main = "scripts/main.rot"
+scene game {
+    enter { /* build the world */ }
+    tick { /* one fixed step, dt in scope */ }
+    draw { /* draw list as data */ }
+}
+```
+
+`fun main()` remains available for standalone programs, tools,
+tests and the AOT export entry (`--entry main` makes a standalone
+binary; the library form keeps the engine runtime in control).
+`ma3d verify` enforces the rule: a project with neither
+`scene game` nor `fun main()` fails the CI gate, and
+`ma3d export-plan` reports which entry kind an export will use
+before anything compiles. The flagship games are the reference:
+Emberfall, Puzzle Endless, Shardhold and Rotfall all enter through
+scenes, with save data, HUD and menus in the same Rotlang files.

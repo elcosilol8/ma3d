@@ -87,3 +87,23 @@ nunca un crash. El test `AotNativeLibraryTest` compila un `.rot`
 con hosts mock de input/ECS/audio a cdylib, registra el registry
 desde Kotlin y verifica resultado y secuencia exacta de llamadas
 contra la VM.
+
+## Planificar un export: `ma3d export-plan`
+
+Antes de pagar rustc, CI puede afirmar el plan completo:
+
+```sh
+ma3d export-plan [directorio] [--target host|linux|windows|macos]
+```
+
+No escribe nada y no compila nada. Reporta el archivo de entrada y
+su tipo (`scene game` para juegos, `fun main` para herramientas y
+binarios sueltos), el nombre del crate, el triple de Rust, el
+nombre de la librería nativa para ese target, el censo de scripts
+y un censo de host calls (qué funciones host llama realmente el
+juego, la misma tabla que el export incrusta como
+`ROT_HOST_NAMES`). Un proyecto sin entrada declarada falla el plan
+con código de salida 1, así un export roto se atrapa en la etapa
+barata de CI, no en la etapa rustc. El export real sigue siendo
+`ma3d export`, y `ma3d export --verify <dir>` re-hashea un export
+terminado contra su reporte.

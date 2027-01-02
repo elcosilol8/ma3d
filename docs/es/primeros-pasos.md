@@ -36,9 +36,11 @@ python3 tools/count-lines.py
 ./tools/run-sample.sh --seed 42 --ticks 600   # hello-engine, imprime stateHash
 ```
 
-Los juegos insignia viven en `samples/`: Emberfall (3D, edición Rotlang
-con co-op rollback) en `samples/arena-game` y la insignia 2D en
-`samples/puzzle-game`, con campaña, replay/ghost y guardado versionado.
+Los juegos insignia viven en `samples/`: Emberfall (RPG cooperativo,
+Acto III la Profundidad Jurada) y Shardhold/Rotfall en
+`samples/arena-game`, y la insignia 2D (cuarenta niveles de campaña
+en diez mundos más Puzzle Endless) en `samples/puzzle-game`, con
+replay/ghost y guardado versionado. Ver `docs/es/insignias.md`.
 
 ## Crear un proyecto
 
@@ -49,10 +51,16 @@ con co-op rollback) en `samples/arena-game` y la insignia 2D en
 ```
 
 Un proyecto es un directorio con `ma3d.rot` (DSL declarativo validado
-por esquema: nombre, targets, ventana, render, física, assets,
+por esquema: nombre, entrada, targets, ventana, render, física, assets,
 dependencias), `ma3d.lock` generado, fuentes Rotlang y assets en
 formatos abiertos (glTF/PNG/OGG/WAV/TTF) que el toolchain cocina a
-formato propio por plataforma.
+formato propio por plataforma. Un juego entra por `scene game`
+(`main` en `ma3d.rot` apunta al archivo principal); `fun main()` es
+opcional, para herramientas, tests y AOT. La referencia completa de
+comandos es `docs/es/toolchain.md`; `ma3d verify` es la puerta de CI
+y `ma3d completions <shell>` instala completions de shell. El núcleo
+duro es Rust con Kotlin orquestando (ADR-0044, `docs/es/nucleo-nativo.md`)
+y la identidad visual es D2: blanco mate extruido sobre negro.
 
 ## Dónde vive cada cosa
 
