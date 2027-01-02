@@ -12,9 +12,14 @@
 //! `native/equivalence/net.json`).
 
 pub mod clock;
+pub mod prediction;
 pub mod snapshot;
 
 pub use clock::{ClockSample, ClockSync, InterestSet, TokenBucket};
+pub use prediction::{
+    InputRing, KinematicState, PlayerInput, PriorityAccumulator, Reconciler, ReconciliationReport,
+    RewindBuffer,
+};
 pub use snapshot::{
     apply_delta, encode_delta, EntityState, InterpolationBuffer, Quantization, Snapshot,
 };

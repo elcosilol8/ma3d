@@ -26,6 +26,7 @@
 
 pub mod batch;
 pub mod jni;
+pub mod world6;
 
 use ma3d_physics::Broadphase;
 use std::cell::RefCell;
