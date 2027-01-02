@@ -249,6 +249,8 @@ public class VulkanFrameGraphExecutor(
         public fun presenterGraph(
             width: Int,
             height: Int,
+            vtEnabled: Boolean = false,
+            particlesEnabled: Boolean = false,
         ): CompiledGraph {
             require(width > 0 && height > 0) { "presenter extent must be positive" }
             val graph = RenderGraph()
@@ -270,7 +272,11 @@ public class VulkanFrameGraphExecutor(
                     width = VulkanShaderLayout.SHADOW_ATLAS_SIZE,
                     height = VulkanShaderLayout.SHADOW_ATLAS_SIZE,
                     imported = true,
-                    initialLayout = VK10.VK_IMAGE_LAYOUT_UNDEFINED,
+                    // Wave-9 CSM cache: the atlas starts (and ends
+                    // each frame) in SHADER_READ_ONLY with cached
+                    // cascade depth intact; UNDEFINED here would
+                    // discard cached quadrants on the barrier.
+                    initialLayout = VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 ),
             )
             graph.buffer(
@@ -283,6 +289,21 @@ public class VulkanFrameGraphExecutor(
                 ClusteredPbrConfig.indexBufferBytes,
                 imported = true,
             )
+            if (vtEnabled) {
+                graph.buffer("vtPageTable", 64L * 1024L, imported = true)
+            }
+            if (particlesEnabled) {
+                graph.buffer("particleBuffer", 64L * 1024L, imported = true)
+            }
+            if (vtEnabled) {
+                graph.pass(
+                    GraphPass(
+                        name = "vtStreaming",
+                        writes = listOf(GraphUse("vtPageTable", GraphAccess.COMPUTE_WRITE)),
+                        estimatedMicros = 500,
+                    ),
+                )
+            }
             graph.pass(
                 GraphPass(
                     name = "shadowCascades",
@@ -301,6 +322,16 @@ public class VulkanFrameGraphExecutor(
                     estimatedMicros = 80,
                 ),
             )
+            if (particlesEnabled) {
+                graph.pass(
+                    GraphPass(
+                        name = "particleSimulate",
+                        reads = listOf(GraphUse("particleBuffer", GraphAccess.COMPUTE_READ)),
+                        writes = listOf(GraphUse("particleBuffer", GraphAccess.COMPUTE_WRITE)),
+                        estimatedMicros = 700,
+                    ),
+                )
+            }
             graph.pass(
                 GraphPass(
                     name = "opaquePbr",
@@ -309,7 +340,17 @@ public class VulkanFrameGraphExecutor(
                             GraphUse("clusterLights", GraphAccess.SHADER_READ),
                             GraphUse("clusterIndices", GraphAccess.SHADER_READ),
                             GraphUse("shadowAtlas", GraphAccess.SHADER_READ),
-                        ),
+                        ) +
+                            if (vtEnabled) {
+                                listOf(GraphUse("vtPageTable", GraphAccess.SHADER_READ))
+                            } else {
+                                emptyList()
+                            } +
+                            if (particlesEnabled) {
+                                listOf(GraphUse("particleBuffer", GraphAccess.SHADER_READ))
+                            } else {
+                                emptyList()
+                            },
                     writes =
                         listOf(
                             GraphUse("swapchain", GraphAccess.COLOR_WRITE),
