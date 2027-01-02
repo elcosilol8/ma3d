@@ -108,6 +108,13 @@ public class MainActivity :
     /** TalkBack session: semantics tree, focus, actions, announcements. */
     public val talkBackHost: TalkBackHost = TalkBackHost(scene)
 
+    /** Pure lifecycle/focus/surface coordinator fed by every callback. */
+    public val lifecycleCoordinator: LifecycleCoordinator = LifecycleCoordinator()
+
+    /** Last directive the coordinator produced (tests/diagnostics). */
+    public var lastDirective: CoordinatorDirective? = null
+        private set
+
     private val inputConsumer: GameInputConsumer = GameInputConsumer(scene)
 
     /** Last frame of consumed input and what it did (tests/diagnostics). */
@@ -154,6 +161,7 @@ public class MainActivity :
         registerInputDeviceListener()
         registerPredictiveBack()
         refreshTalkBack(force = true)
+        lastDirective = lifecycleCoordinator.onCreate(savedInstanceState != null)
     }
 
     private fun currentLanguageTag(): String = resources.configuration.locales[0]?.toLanguageTag() ?: "en"
@@ -179,11 +187,13 @@ public class MainActivity :
         talkBackHost.strings = TalkBackStrings.forLanguage(currentLanguageTag())
         refreshTalkBack(force = true)
         applyImmersiveMode()
+        lastDirective = lifecycleCoordinator.onConfigurationChanged()
     }
 
     public override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         lastTrimLevel = level
+        lastDirective = lifecycleCoordinator.onTrimMemory(lifecycleCoordinator.severityForTrimLevel(level))
         if (level >= TRIM_MEMORY_RUNNING_CRITICAL) {
             // Shed transient input state before the system kills us;
             // scene state survives via onSaveInstanceState.
@@ -212,11 +222,13 @@ public class MainActivity :
     public override fun onStart() {
         super.onStart()
         runtime.onStart()
+        lastDirective = lifecycleCoordinator.onStart()
     }
 
     public override fun onResume() {
         super.onResume()
         runtime.onResume()
+        lastDirective = lifecycleCoordinator.onResume()
         registerGyro()
         startFrameLoop()
     }
@@ -229,17 +241,20 @@ public class MainActivity :
         unregisterGyro()
         stopFrameLoop()
         runtime.onPause()
+        lastDirective = lifecycleCoordinator.onPause()
         super.onPause()
     }
 
     public override fun onStop() {
         runtime.onStop()
+        lastDirective = lifecycleCoordinator.onStop()
         super.onStop()
     }
 
     public override fun onDestroy() {
         stopFrameLoop()
         runtime.onDestroy()
+        lastDirective = lifecycleCoordinator.onDestroy()
         surfaceHolder = null
         super.onDestroy()
     }
@@ -247,6 +262,7 @@ public class MainActivity :
     public override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         runtime.onWindowFocusChanged(hasFocus)
+        lastDirective = lifecycleCoordinator.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
             // Stuck-key guard: nothing stays held across focus loss.
             completeInput.onFocusLost()
@@ -264,6 +280,7 @@ public class MainActivity :
         surfaceHolder = holder
         val frame = holder.surfaceFrame
         runtime.onSurfaceCreated(frame.width(), frame.height())
+        lastDirective = lifecycleCoordinator.onSurfaceCreated(frame.width(), frame.height())
         scene.resize(frame.width(), frame.height())
         completeInput.resize(frame.width().toFloat(), frame.height().toFloat())
         refreshTalkBack(force = true)
