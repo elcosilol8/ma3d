@@ -16,6 +16,8 @@
 //! identical partitioning, reduction and frame-budget rules. The
 //! shared vectors in `native/equivalence/jobs.json` pin the plans.
 
+pub mod parallel;
+
 use std::collections::BTreeMap;
 
 /// One unit of deterministic work. Lower `priority` runs earlier
