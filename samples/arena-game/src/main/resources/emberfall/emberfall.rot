@@ -35,6 +35,13 @@
 // Inventory (V) gained a fourth tab: oaths & forge (1-6 swear,
 // 7/8/9 forge, 0 call the echo).
 //
+// Wave 9 adds Act IV, the Ashen Court: six edicts, favour and rank,
+// champion duels, a siege every third Court night, greater relics
+// forged from the four lesser ones, the tithe tax and journal
+// entries 43-54 — all in this file, save v7. Inventory gained a
+// fifth tab: the Court (1-6 edicts, 7 duel, 8 greater relic,
+// 9 defy). Act IV opens once the relics hold and an echo has fallen.
+//
 // Hot reload: `val` tuning below takes the new value on reload while every
 // `var` global (run state) and every host entity is preserved, so a designer
 // can retune the boss mid-fight without losing the fight.
@@ -560,7 +567,8 @@ fun damageMultiplier(): Float {
     var multiplier = 1.0 + tEmberEdge * 0.08
     if (mightTimer > 0.0) { multiplier = multiplier * 1.25 }
     // Wave 8: oath, forge and set bonuses ride the same multiplier.
-    multiplier = multiplier * oathDamageMultiplier() * setDamageMultiplier()
+    multiplier = multiplier * oathDamageMultiplier() * setDamageMultiplier() *
+        edictDamageMultiplier() * greaterRelicDamageMultiplier()
     multiplier = multiplier + forgeDamageBonus() / 100.0
     return multiplier
 }
@@ -572,7 +580,8 @@ fun swordDamage(): Float =
 fun armorPoints(): Float =
     6.0 + (armorTier - 1) * 9.0 + (heroLevel - 1) * 1.5 +
         tWardSkin * 4.0 + runeStone * 3.0 + gearArmorBonus() +
-        oathArmorBonus() + forgeArmorBonus() + setArmorBonus()
+        oathArmorBonus() + forgeArmorBonus() + setArmorBonus() +
+        edictArmorBonus() + greaterRelicArmorBonus()
 
 fun boltDamage(distance: Float): Float {
     val base = (26.0 + (heroLevel - 1) * 3.0 + (swordTier - 1) * 2.0) *
@@ -586,7 +595,7 @@ fun maxManaNow(): Float = maxMana + tFlowWell * 15.0
 fun manaRegenNow(): Float {
     var regen = manaRegenPerSecond + tFlowWell * 2.0
     if (weather == 4) { regen = regen * 1.6 }
-    regen = regen * oathManaRegenMultiplier()
+    regen = regen * oathManaRegenMultiplier() * edictManaMultiplier()
     return regen
 }
 
@@ -607,7 +616,8 @@ fun dashCooldownNow(): Float {
 }
 
 fun critChanceNow(): Float = critChance + tFlowEcho * 0.02 + gearCritBonus() +
-    oathCritBonus() + forgeCritBonus() + setCritBonus()
+    oathCritBonus() + forgeCritBonus() + setCritBonus() +
+    edictCritBonus() + greaterRelicCritBonus()
 
 fun comboWindowNow(): Float = comboWindowSeconds + tFlowEcho * 0.25
 
@@ -1396,6 +1406,7 @@ fun killFoe(id: Int, sourcePlayer: Int) {
     val wasBoss = hasTag(id, "boss")
     val wasRift = id.dataInt("rift", 0) == 1
     val wasEcho = id.dataInt("echo", 0) > 0
+    val wasDuel = id.dataInt("duel", 0) == 1
     despawnEntity(id)
     kills += 1
     val killGold = int((foeGold + titleGoldBonus()) * oathGoldMultiplier())
@@ -1422,7 +1433,7 @@ fun killFoe(id: Int, sourcePlayer: Int) {
     }
     onFoeKilledWave7(kind, at, eliteAffix, wasBoss)
     onFoeKilledAct2(kind, at, eliteAffix, wasBoss, ash)
-    onFoeKilledWave8(kind, at, eliteAffix, wasBoss, wasRift, wasEcho)
+    onFoeKilledWave8(kind, at, eliteAffix, wasBoss, wasRift, wasEcho, wasDuel)
 }
 
 fun hurtHero(player: Int, rawAmount: Float) {
@@ -1432,7 +1443,7 @@ fun hurtHero(player: Int, rawAmount: Float) {
     val id = heroId(player)
     if (!id.isAlive()) { return }
     var amount = rawAmount * armorMitigation(armorPoints(), 55.0) *
-        oathDamageTakenMultiplier()
+        oathDamageTakenMultiplier() * edictDamageTakenMultiplier()
     if (guardTimer > 0.0) { amount = amount * 0.7 }
     // Ward Aegis: a regenerating bubble absorbs before health is touched.
     if (player == 1) {
@@ -2567,7 +2578,7 @@ fun defeat() {
 }
 
 fun saveGame(): String {
-    saveSetVersion(6)
+    saveSetVersion(7)
     saveSet("gold", gold)
     saveSet("shards", shards)
     saveSet("kills", kills)
@@ -2720,6 +2731,26 @@ fun saveGame(): String {
     saveSet("achEchoSlayer", achEchoSlayer)
     saveSet("achBonded", achBonded)
     saveSet("achSetBonus", achSetBonus)
+    // Wave-9 state (v7): the Ashen Court. Older saves load with the
+    // Court still travelling; Act IV opens when its gate is met.
+    saveSet("courtState", courtState)
+    saveSet("courtFavor", courtFavor)
+    saveSet("courtEdict", courtEdict)
+    saveSet("edictsIssued", edictsIssued)
+    saveSet("courtTaxesPaid", courtTaxesPaid)
+    saveSet("courtTaxGold", courtTaxGold)
+    saveSet("courtDuelsWon", courtDuelsWon)
+    saveSet("courtDuelsLost", courtDuelsLost)
+    saveSet("siegesSurvived", siegesSurvived)
+    saveSet("greaterRelics", greaterRelics)
+    saveSet("greaterRelicMask", greaterRelicMask)
+    saveSet("courtNights", courtNights)
+    saveSet("achCourtArrives", achCourtArrives)
+    saveSet("achEdictBound", achEdictBound)
+    saveSet("achDuelist", achDuelist)
+    saveSet("achSiegeBreaker", achSiegeBreaker)
+    saveSet("achGreaterRelic", achGreaterRelic)
+    saveSet("achCourtDefied", achCourtDefied)
     persistSet("bestNight", bestNight)
     persistSet("victories", victories)
     return saveExport()
@@ -2730,7 +2761,7 @@ fun loadGame(text: String): Bool {
     // Migration: v1 predates co-op tiers, v2 predates talents/crafting/
     // bounties/achievements/settings. Every new key has a default below,
     // so old saves load as a fresh-but-progressed party instead of failing.
-    migratedFromVersion = if (saveHas("oath")) { 6 } else if (saveHas("act")) { 5 } else if (saveHas("gearWeapon")) { 4 } else if (saveHas("tEmberEdge")) { 3 } else if (saveHas("questState")) { 2 } else { 1 }
+    migratedFromVersion = if (saveHas("courtState")) { 7 } else if (saveHas("oath")) { 6 } else if (saveHas("act")) { 5 } else if (saveHas("gearWeapon")) { 4 } else if (saveHas("tEmberEdge")) { 3 } else if (saveHas("questState")) { 2 } else { 1 }
     if (migratedFromVersion < 4) {
         emitEvent("save-migrated", migratedFromVersion)
     }
@@ -2877,6 +2908,24 @@ fun loadGame(text: String): Bool {
     achEchoSlayer = int(saveGet("achEchoSlayer", 0))
     achBonded = int(saveGet("achBonded", 0))
     achSetBonus = int(saveGet("achSetBonus", 0))
+    courtState = int(saveGet("courtState", 0))
+    courtFavor = int(saveGet("courtFavor", 0))
+    courtEdict = int(saveGet("courtEdict", 0))
+    edictsIssued = int(saveGet("edictsIssued", 0))
+    courtTaxesPaid = int(saveGet("courtTaxesPaid", 0))
+    courtTaxGold = int(saveGet("courtTaxGold", 0))
+    courtDuelsWon = int(saveGet("courtDuelsWon", 0))
+    courtDuelsLost = int(saveGet("courtDuelsLost", 0))
+    siegesSurvived = int(saveGet("siegesSurvived", 0))
+    greaterRelics = int(saveGet("greaterRelics", 0))
+    greaterRelicMask = int(saveGet("greaterRelicMask", 0))
+    courtNights = int(saveGet("courtNights", 0))
+    achCourtArrives = int(saveGet("achCourtArrives", 0))
+    achEdictBound = int(saveGet("achEdictBound", 0))
+    achDuelist = int(saveGet("achDuelist", 0))
+    achSiegeBreaker = int(saveGet("achSiegeBreaker", 0))
+    achGreaterRelic = int(saveGet("achGreaterRelic", 0))
+    achCourtDefied = int(saveGet("achCourtDefied", 0))
     shield1 = aegisCapacity()
     shield2 = aegisCapacity()
     setMasterVolume(masterVolumeSetting)
@@ -5235,7 +5284,7 @@ fun journalBody(entry: Int): String = when (entry) {
 
 // --- Journal ------------------------------------------------------------------
 
-fun journalEntryCount(): Int = 42
+fun journalEntryCount(): Int = 54
 
 fun unlockJournalEntry(entry: Int) {
     if (entry > journalUnlocked && entry <= journalEntryCount()) {
@@ -6875,7 +6924,7 @@ fun journalTitleWave8(entry: Int): String = when (entry) {
     40 -> tr("Act III", "Acto III")
     41 -> tr("Maren's Plates", "Los platos de Maren")
     42 -> tr("Two Flames, Sworn", "Dos llamas, juradas")
-    else -> tr("Blank page", "Pagina en blanco")
+    else -> journalTitleWave9(entry)
 }
 
 fun journalBodyWave8(entry: Int): String = when (entry) {
@@ -6891,7 +6940,7 @@ fun journalBodyWave8(entry: Int): String = when (entry) {
     40 -> tr("Act I was survival, Act II was the hunt. Act III is the promise: what the party swears to become.", "El Acto I fue sobrevivir, el II cazar. El III es la promesa: lo que el grupo jura ser.")
     41 -> tr("Two extra plates, every supper, for whoever the ember sends. One is the sprite's now. Maren added a third.", "Dos platos extra, cada cena, para quien la brasa envie. Uno es del espiritu ahora. Maren agrego un tercero.")
     42 -> tr("Two flames, sworn. The dungeon enforces the old law; the oath is the heroes enforcing it on themselves.", "Dos llamas, juradas. La mazmorra impone la ley antigua; el juramento es los heroes imponiendosela.")
-    else -> ""
+    else -> journalBodyWave9(entry)
 }
 
 // --- Wave-8 lifecycle, kill hook, HUD and inventory tab ------------------------------
@@ -6904,10 +6953,12 @@ fun startWave8Run() {
     echoActive = 0
     bondProgress = 0
     signContract()
+    startWave9Run()
     emitEvent("wave8-run", oath)
 }
 
 fun updateWave8Systems(dt: Float) {
+    updateWave9Systems(dt)
     updateRift(dt)
     // Oath of Twins, the curse half: one downed hero bleeds the other.
     if (oath == 6 && downed1 + downed2 == 1) {
@@ -6931,7 +6982,8 @@ fun updateWave8Systems(dt: Float) {
 }
 
 fun onFoeKilledWave8(kind: String, at: Vec2, eliteAffix: Int,
-                      wasBoss: Bool, wasRift: Bool, wasEcho: Bool) {
+                      wasBoss: Bool, wasRift: Bool, wasEcho: Bool,
+                      wasDuel: Bool) {
     if (oath != 0) { oathKills += 1 }
     if (wasRift && riftState == 1) {
         riftKilled += 1
@@ -6941,10 +6993,12 @@ fun onFoeKilledWave8(kind: String, at: Vec2, eliteAffix: Int,
     }
     advanceContractKill(kind, eliteAffix, wasRift)
     if (wasEcho) { onEchoKilled() }
+    onFoeKilledWave9(kind, wasBoss, wasDuel)
     if (wasBoss && act >= 2) { unlockJournalEntry(41) }
 }
 
 fun drawWave8Hud() {
+    drawWave9Hud()
     drawRift()
     val y = 716.0
     if (oath != 0) {
@@ -7008,6 +7062,594 @@ fun updateOathTabKeys() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wave 9 — Act IV, the Ashen Court. The oath pinned the party to a
+// promise; the Court arrives to collect. Six court edicts (a favour
+// and a price, like oaths but political), favour/rank with the Court,
+// a deterministic siege every third night, champion duels called at
+// the shrine, greater relics forged from the four lesser ones, a
+// court caravan tax, and journal entries 43..54. All Rotlang; the
+// Kotlin host only reports globals. Save v7 carries this state and
+// older saves load with the Court still travelling — not yet arrived.
+// Act IV does not move `act` (Act II scaling stays the simulation
+// axis); it is a political layer unlocked by relics + a slain echo,
+// so existing runs, replays and balance keep their meaning until the
+// party deliberately opens the Court's door.
+// ---------------------------------------------------------------------------
+
+// Court state: 0 travelling, 1 arrived (Act IV open), 2 defied.
+var courtState = 0
+var courtFavor = 0
+var courtEdict = 0
+var edictsIssued = 0
+var courtTaxesPaid = 0
+var courtTaxGold = 0
+var courtDuelsWon = 0
+var courtDuelsLost = 0
+var duelState = 0
+var duelChampion = 0
+var duelTimer = 0.0
+var siegesSurvived = 0
+var siegeState = 0
+var siegeWave = 0
+var siegeKills = 0
+var siegeQuota = 0
+var siegeTimer = 0.0
+var greaterRelics = 0
+var greaterRelicMask = 0
+var courtKills = 0
+var courtNights = 0
+var achCourtArrives = 0
+var achEdictBound = 0
+var achDuelist = 0
+var achSiegeBreaker = 0
+var achGreaterRelic = 0
+var achCourtDefied = 0
+
+fun act4Unlocked(): Bool = relicsFound >= 4 && echoesSlain >= 1
+
+fun act4Name(): String = when (courtState) {
+    1 -> tr("Act IV — the Ashen Court", "Acto IV — la Corte de ceniza")
+    2 -> tr("Act IV — the Court Defied", "Acto IV — la Corte desafiada")
+    else -> tr("Act III — the Oathbound Deep", "Acto III — la Profundidad jurada")
+}
+
+fun courtRank(): Int = when {
+    courtFavor >= 120 -> 5
+    courtFavor >= 80 -> 4
+    courtFavor >= 50 -> 3
+    courtFavor >= 25 -> 2
+    courtFavor >= 10 -> 1
+    else -> 0
+}
+
+fun courtRankName(rank: Int): String = when (rank) {
+    1 -> tr("Ash Friend", "Amigo de la ceniza")
+    2 -> tr("Court Speaker", "Voz de la corte")
+    3 -> tr("Ember Knight", "Caballero de brasa")
+    4 -> tr("Court Champion", "Campeon de la corte")
+    5 -> tr("Two-Flame Regent", "Regente de dos llamas")
+    else -> tr("Unnoticed", "Sin notar")
+}
+
+fun courtFavorForRank(rank: Int): Int = when (rank) {
+    1 -> 10
+    2 -> 25
+    3 -> 50
+    4 -> 80
+    5 -> 120
+    else -> 0
+}
+
+fun gainCourtFavor(amount: Int) {
+    if (courtState == 0) { return }
+    val before = courtRank()
+    courtFavor = max(0, courtFavor + amount)
+    val after = courtRank()
+    if (after > before) {
+        banner(tr("Court rank: ", "Rango de corte: ") + courtRankName(after))
+        playSound("court-rank", 0.9, 1.05)
+        emitEvent("court-rank", after)
+        unlockJournalEntry(43 + after)
+    }
+}
+
+fun openAct4(): Bool {
+    if (courtState != 0) { return false }
+    if (!act4Unlocked()) { return false }
+    courtState = 1
+    courtFavor = 10 + contractsDone * 2 + riftsClosed * 3
+    banner(tr("ACT IV — the Ashen Court arrives",
+        "ACTO IV — llega la Corte de ceniza"))
+    say("Court Herald", tr(
+        "The Court has read your oath. It approves. It has notes.",
+        "La Corte leyo su juramento. Aprueba. Tiene notas."))
+    playSound("court-arrives", 0.95, 0.85)
+    emitEvent("act4", 1)
+    achCourtArrives = unlockAchievement(achCourtArrives,
+        tr("The Court Arrives", "Llega la Corte"))
+    unlockJournalEntry(43)
+    return true
+}
+
+fun defyCourt(): Bool {
+    if (courtState != 1) { return false }
+    courtState = 2
+    courtEdict = 0
+    banner(tr("The Court is defied. The dark takes notes too.",
+        "La Corte es desafiada. La oscuridad tambien toma notas."))
+    playSound("court-defied", 0.95, 0.75)
+    emitEvent("court-defied", courtFavor)
+    achCourtDefied = unlockAchievement(achCourtDefied,
+        tr("Court Defied", "Corte desafiada"))
+    unlockJournalEntry(54)
+    return true
+}
+
+// --- Edicts: 1 Tithe, 2 Vigil, 3 Hunt, 4 Mercy, 5 Silence, 6 Dawn. ---
+
+fun edictName(index: Int): String = when (index) {
+    1 -> tr("Edict of the Tithe", "Edicto del diezmo")
+    2 -> tr("Edict of the Vigil", "Edicto de la vigilia")
+    3 -> tr("Edict of the Hunt", "Edicto de la caceria")
+    4 -> tr("Edict of Mercy", "Edicto de la misericordia")
+    5 -> tr("Edict of Silence", "Edicto del silencio")
+    6 -> tr("Edict of Dawn", "Edicto del alba")
+    else -> tr("No edict in force", "Sin edicto vigente")
+}
+
+fun edictFavour(index: Int): String = when (index) {
+    1 -> tr("+20% gold from kills", "+20% de oro por muertes")
+    2 -> tr("+18 armor, shrine channels faster", "+18 de armadura, santuario mas rapido")
+    3 -> tr("+15% damage, elites marked", "+15% de dano, elites marcados")
+    4 -> tr("revives heal more, potions stronger", "revivir cura mas, pociones mas fuertes")
+    5 -> tr("+35% mana regen, cheaper bolts", "+35% de mana, rayos mas baratos")
+    6 -> tr("+10% crit, combo window longer", "+10% de critico, combo mas largo")
+    else -> ""
+}
+
+fun edictPrice(index: Int): String = when (index) {
+    1 -> tr("the Court taxes every dawn", "la Corte cobra cada alba")
+    2 -> tr("dash recharges slower", "la esquiva recarga mas lento")
+    3 -> tr("foes hit 12% harder", "los enemigos pegan 12% mas")
+    4 -> tr("party damage -8%", "dano del grupo -8%")
+    5 -> tr("melee damage -10%", "dano cuerpo a cuerpo -10%")
+    6 -> tr("nights last longer", "las noches duran mas")
+    else -> ""
+}
+
+fun edictLore(index: Int): String = when (index) {
+    1 -> tr("The Court counts gold the way Maren counts plates.",
+        "La Corte cuenta oro como Maren cuenta platos.")
+    2 -> tr("A vigil is a promise with its eyes open.",
+        "Una vigilia es una promesa con los ojos abiertos.")
+    3 -> tr("The Hunt edict has one line: bring proof.",
+        "El edicto de caceria tiene una linea: traigan prueba.")
+    4 -> tr("Mercy, issued by a court that respects only kills.",
+        "Misericordia, emitida por una corte que solo respeta muertes.")
+    5 -> tr("Silence is the Court listening back.",
+        "El silencio es la Corte escuchando de vuelta.")
+    6 -> tr("Dawn, scheduled. The Court is punctual about endings.",
+        "Alba, programada. La Corte es puntual con los finales.")
+    else -> ""
+}
+
+fun edictDamageMultiplier(): Float = when (courtEdict) {
+    3 -> 1.15
+    4 -> 0.92
+    5 -> 0.95
+    else -> 1.0
+}
+
+fun edictArmorBonus(): Float = if (courtEdict == 2) { 18.0 } else { 0.0 }
+
+fun edictCritBonus(): Float = if (courtEdict == 6) { 0.10 } else { 0.0 }
+
+fun edictGoldMultiplier(): Float = if (courtEdict == 1) { 1.20 } else { 1.0 }
+
+fun edictManaMultiplier(): Float = if (courtEdict == 5) { 1.35 } else { 1.0 }
+
+fun edictDamageTakenMultiplier(): Float = if (courtEdict == 3) { 1.12 } else { 1.0 }
+
+fun edictPotionMultiplier(): Float = if (courtEdict == 4) { 1.30 } else { 1.0 }
+
+fun edictNightMultiplier(): Float = if (courtEdict == 6) { 1.15 } else { 1.0 }
+
+fun issueEdict(index: Int): Bool {
+    if (courtState != 1) { return false }
+    if (index < 1 || index > 6) { return false }
+    if (index == courtEdict) { return false }
+    val cost = if (edictsIssued == 0) { 0 } else { 5 }
+    if (courtFavor < cost) { return false }
+    courtFavor -= cost
+    courtEdict = index
+    edictsIssued += 1
+    banner(edictName(index))
+    say("Court Herald", edictLore(index))
+    playSound("edict", 0.9, 1.0)
+    emitEvent("edict", index)
+    achEdictBound = unlockAchievement(achEdictBound,
+        tr("Edict Bound", "Atado al edicto"))
+    unlockJournalEntry(44)
+    return true
+}
+
+fun courtTaxForNight(): Int {
+    if (courtState != 1 || courtEdict != 1) { return 0 }
+    return 12 + night * 3 + courtRank() * 4
+}
+
+fun payCourtTax(): Int {
+    val tax = courtTaxForNight()
+    if (tax <= 0) { return 0 }
+    val paid = min(gold, tax)
+    gold -= paid
+    courtTaxGold += paid
+    courtTaxesPaid += 1
+    if (paid < tax) {
+        gainCourtFavor(-4)
+        banner(tr("The Court notes the short tithe.",
+            "La Corte nota el diezmo corto."))
+    } else {
+        gainCourtFavor(2)
+    }
+    emitEvent("court-tax", paid)
+    return paid
+}
+
+// --- Champion duels: called deliberately, one champion, timed. -------
+
+fun duelChampionName(index: Int): String = when (index % 4) {
+    0 -> tr("Ser Ashveil", "Ser Velo de Ceniza")
+    1 -> tr("Dame Cinder", "Dama Carbon")
+    2 -> tr("The Pale Warden", "El Guardian Palido")
+    else -> tr("Herald of Embers", "Heraldo de brasas")
+}
+
+fun duelRewardGold(): Int = 120 + courtDuelsWon * 60 + courtRank() * 25
+
+fun duelTimeLimit(): Float = max(45.0, 90.0 - courtDuelsWon * 5.0)
+
+fun callDuel(): Bool {
+    if (courtState != 1 || duelState != 0) { return false }
+    duelChampion = courtDuelsWon + courtDuelsLost
+    duelState = 1
+    duelTimer = duelTimeLimit()
+    val id = spawnFoeByName("WARDEN", 900.0, 400.0)
+    setEntityData(id, "duel", 1)
+    setMaxHealth(id, entityMaxHealth(id) * (1.4 + courtDuelsWon * 0.25), true)
+    banner(tr("Duel: ", "Duelo: ") + duelChampionName(duelChampion))
+    playSound("duel-call", 0.95, 0.9)
+    emitEvent("duel", duelChampion)
+    unlockJournalEntry(49)
+    return true
+}
+
+fun winDuel() {
+    duelState = 0
+    courtDuelsWon += 1
+    val pay = duelRewardGold()
+    gold += pay
+    goldEarnedTotal += pay
+    gainCourtFavor(8)
+    banner(tr("Duel won! +", "Duelo ganado! +") + toString(pay) + "g")
+    playSound("duel-won", 0.95, 1.15)
+    emitEvent("duel-won", courtDuelsWon)
+    achDuelist = unlockAchievement(achDuelist,
+        tr("Court Duelist", "Duelista de la corte"))
+    if (courtDuelsWon >= 3) { unlockJournalEntry(50) }
+}
+
+fun loseDuel() {
+    duelState = 0
+    courtDuelsLost += 1
+    gainCourtFavor(-6)
+    banner(tr("The Court applauds, politely, for the other side.",
+        "La Corte aplaude, con cortesia, al otro lado."))
+    playSound("duel-lost", 0.9, 0.8)
+    emitEvent("duel-lost", courtDuelsLost)
+}
+
+fun updateDuel(dt: Float) {
+    if (duelState == 0) { return }
+    duelTimer -= dt
+    if (duelTimer <= 0.0) {
+        loseDuel()
+    }
+}
+
+// --- The siege: every third Court night, deterministic quota. ---------
+
+fun siegeQuotaForNight(forNight: Int): Int = 10 + forNight * 2 + courtRank() * 2
+
+fun siegeNight(forNight: Int): Bool = courtState == 1 && forNight % 3 == 0
+
+fun startSiege() {
+    siegeState = 1
+    siegeWave = night
+    siegeKills = 0
+    siegeQuota = siegeQuotaForNight(night)
+    siegeTimer = 120.0
+    banner(tr("SIEGE — the Court tests the walls",
+        "ASEDIO — la Corte prueba los muros"))
+    playSound("siege-horn", 0.95, 0.8)
+    emitEvent("siege", siegeQuota)
+    unlockJournalEntry(51)
+}
+
+fun completeSiege() {
+    siegeState = 0
+    siegesSurvived += 1
+    val pay = 150 + night * 25
+    gold += pay
+    goldEarnedTotal += pay
+    shards += 4
+    gainCourtFavor(10)
+    banner(tr("Siege broken! +", "Asedio roto! +") + toString(pay) + "g")
+    playSound("siege-won", 0.95, 1.1)
+    emitEvent("siege-won", siegesSurvived)
+    achSiegeBreaker = unlockAchievement(achSiegeBreaker,
+        tr("Siege Breaker", "Rompeasedios"))
+    if (siegesSurvived >= 2) { unlockJournalEntry(52) }
+}
+
+fun failSiege() {
+    siegeState = 0
+    gainCourtFavor(-8)
+    banner(tr("The walls hold. The Court's opinion does not.",
+        "Los muros aguantan. La opinion de la Corte no."))
+    emitEvent("siege-failed", night)
+}
+
+fun updateSiege(dt: Float) {
+    if (siegeState == 0) { return }
+    siegeTimer -= dt
+    if (siegeKills >= siegeQuota) {
+        completeSiege()
+    } else if (siegeTimer <= 0.0) {
+        failSiege()
+    }
+}
+
+// --- Greater relics: forge the four lesser relics into named powers. --
+// Mask bits: 1 Warden, 2 Court, 4 Shrine, 8 Two Flames.
+
+fun greaterRelicName(index: Int): String = when (index) {
+    1 -> tr("Greater Relic of the Warden", "Reliquia mayor del Guardian")
+    2 -> tr("Greater Relic of the Court", "Reliquia mayor de la Corte")
+    3 -> tr("Greater Relic of the Shrine", "Reliquia mayor del santuario")
+    4 -> tr("Greater Relic of Two Flames", "Reliquia mayor de dos llamas")
+    else -> ""
+}
+
+fun greaterRelicPower(index: Int): String = when (index) {
+    1 -> tr("+24 armor", "+24 de armadura")
+    2 -> tr("+12% damage", "+12% de dano")
+    3 -> tr("potions +40%, revives stronger", "pociones +40%, revivir mas fuerte")
+    4 -> tr("+8% crit, nova charges faster", "+8% de critico, nova mas rapida")
+    else -> ""
+}
+
+fun greaterRelicBit(index: Int): Int = when (index) {
+    1 -> 1
+    2 -> 2
+    3 -> 4
+    4 -> 8
+    else -> 0
+}
+
+fun hasGreaterRelic(index: Int): Bool {
+    val bit = greaterRelicBit(index)
+    if (bit == 0) { return false }
+    return greaterRelicMask / bit % 2 == 1
+}
+
+fun greaterRelicShardCost(): Int = 6 + greaterRelics * 4
+
+fun greaterRelicGoldCost(): Int = 160 + greaterRelics * 120
+
+fun forgeGreaterRelic(index: Int): Bool {
+    if (courtState == 0) { return false }
+    if (index < 1 || index > 4) { return false }
+    if (hasGreaterRelic(index)) { return false }
+    if (relicsFound < 4) { return false }
+    if (shards < greaterRelicShardCost()) { return false }
+    if (gold < greaterRelicGoldCost()) { return false }
+    shards -= greaterRelicShardCost()
+    gold -= greaterRelicGoldCost()
+    greaterRelicMask += greaterRelicBit(index)
+    greaterRelics += 1
+    banner(greaterRelicName(index))
+    say("Court Herald", greaterRelicPower(index))
+    playSound("greater-relic", 0.95, 1.08)
+    emitEvent("greater-relic", index)
+    achGreaterRelic = unlockAchievement(achGreaterRelic,
+        tr("Greater Relic", "Reliquia mayor"))
+    unlockJournalEntry(53)
+    return true
+}
+
+fun greaterRelicDamageMultiplier(): Float = if (hasGreaterRelic(2)) { 1.12 } else { 1.0 }
+
+fun greaterRelicArmorBonus(): Float = if (hasGreaterRelic(1)) { 24.0 } else { 0.0 }
+
+fun greaterRelicCritBonus(): Float = if (hasGreaterRelic(4)) { 0.08 } else { 0.0 }
+
+fun greaterRelicPotionMultiplier(): Float = if (hasGreaterRelic(3)) { 1.40 } else { 1.0 }
+
+fun courtLine(): String {
+    if (courtState == 0) {
+        return if (act4Unlocked()) {
+            tr("The Court waits: open Act IV (V, court tab)",
+                "La Corte espera: abran el Acto IV (V, pestana corte)")
+        } else {
+            tr("The Court travels: relics + echo first",
+                "La Corte viaja: primero reliquias + eco")
+        }
+    }
+    return act4Name() + " · " + courtRankName(courtRank()) +
+        " · " + edictName(courtEdict) +
+        tr(" · favour ", " · favor ") + toString(courtFavor)
+}
+
+// --- Journal entries 43..54 -------------------------------------------
+
+fun journalTitleWave9(entry: Int): String = when (entry) {
+    43 -> tr("The Court Arrives", "Llega la Corte")
+    44 -> tr("Edicts", "Edictos")
+    45 -> tr("Ash Friend", "Amigo de la ceniza")
+    46 -> tr("Court Speaker", "Voz de la corte")
+    47 -> tr("Ember Knight", "Caballero de brasa")
+    48 -> tr("Two-Flame Regent", "Regente de dos llamas")
+    49 -> tr("The Duel", "El duelo")
+    50 -> tr("Three Duels", "Tres duelos")
+    51 -> tr("The Siege", "El asedio")
+    52 -> tr("Siege Broken Twice", "Asedio roto dos veces")
+    53 -> tr("Greater Relics", "Reliquias mayores")
+    54 -> tr("Defiance", "Desafio")
+    else -> tr("Blank page", "Pagina en blanco")
+}
+
+fun journalBodyWave9(entry: Int): String = when (entry) {
+    43 -> tr("They arrived with banners, ledgers and opinions. Maren set plates. The Court, unsettled, sat.",
+        "Llegaron con estandartes, libros y opiniones. Maren puso platos. La Corte, incomoda, se sento.")
+    44 -> tr("An edict is an oath the party did not write. Favour and price, same as always, better calligraphy.",
+        "Un edicto es un juramento que el grupo no escribio. Favor y precio, como siempre, mejor caligrafia.")
+    45 -> tr("Ash Friend: the lowest rank, and the only honest one. Everything above it is theatre with armour.",
+        "Amigo de la ceniza: el rango mas bajo y el unico honesto. Todo lo demas es teatro con armadura.")
+    46 -> tr("A Court Speaker may address the dark formally. The dark, formally, ignores them.",
+        "Una Voz de la corte puede hablarle a la oscuridad formalmente. La oscuridad, formalmente, la ignora.")
+    47 -> tr("Ember Knights swear twice: once to the oath, once to whoever is watching.",
+        "Los Caballeros de brasa juran dos veces: una al juramento, otra a quien mira.")
+    48 -> tr("Regent of two flames: a title for heroes who refused to be one flame with a crown.",
+        "Regente de dos llamas: un titulo para heroes que se negaron a ser una llama con corona.")
+    49 -> tr("The duel is the Court's handshake: one champion, one clock, no dungeon to hide in.",
+        "El duelo es el apreton de manos de la Corte: un campeon, un reloj, sin mazmorra donde esconderse.")
+    50 -> tr("Three duels won. The herald now bows before speaking, which Maren calls progress.",
+        "Tres duelos ganados. El heraldo ahora se inclina antes de hablar; Maren lo llama progreso.")
+    51 -> tr("Every third night the Court tests the walls it did not build. Bring proof, as the edict says.",
+        "Cada tercera noche la Corte prueba muros que no construyo. Traigan prueba, como dice el edicto.")
+    52 -> tr("Twice broken, the siege becomes a tradition. Traditions are just sieges the village won.",
+        "Roto dos veces, el asedio se vuelve tradicion. Las tradiciones son asedios que el pueblo gano.")
+    53 -> tr("Four lesser relics, forged greater: the pin becomes a key, and keys invite doors.",
+        "Cuatro reliquias menores, forjadas mayores: el alfiler se vuelve llave, y las llaves invitan puertas.")
+    54 -> tr("Defiance is also an answer. The Court writes it down, which is its way of applauding.",
+        "Desafiar tambien es una respuesta. La Corte lo anota, que es su forma de aplaudir.")
+    else -> ""
+}
+
+// --- Wave-9 lifecycle, kill hook, HUD and court tab --------------------
+
+fun startWave9Run() {
+    duelState = 0
+    siegeState = 0
+    courtKills = 0
+    if (courtState == 1) {
+        courtNights += 1
+        payCourtTax()
+        if (siegeNight(night)) { startSiege() }
+    }
+    emitEvent("wave9-run", courtState)
+}
+
+fun updateWave9Systems(dt: Float) {
+    updateDuel(dt)
+    updateSiege(dt)
+    if (metaTimer <= 0.0 && courtState == 0 && act4Unlocked()) {
+        unlockJournalEntry(43)
+    }
+}
+
+fun onFoeKilledWave9(kind: String, wasBoss: Bool, wasDuel: Bool) {
+    if (courtState == 1) {
+        courtKills += 1
+        if (courtKills % 25 == 0) { gainCourtFavor(3) }
+    }
+    if (siegeState == 1) { siegeKills += 1 }
+    if (duelState == 1 && wasDuel) { winDuel() }
+    if (wasBoss && courtState == 1) { gainCourtFavor(12) }
+}
+
+fun drawWave9Hud() {
+    if (courtState == 0 && !act4Unlocked()) { return }
+    drawText(560.0, 644.0, courtLine(), 14.0, Palette.accent, 21)
+    if (duelState == 1) {
+        drawText(560.0, 620.0,
+            tr("Duel: ", "Duelo: ") + duelChampionName(duelChampion) +
+                " " + toString(int(duelTimer)) + "s",
+            14.0, Palette.danger, 21)
+    }
+    if (siegeState == 1) {
+        drawText(560.0, 620.0,
+            tr("Siege ", "Asedio ") + toString(siegeKills) + "/" +
+                toString(siegeQuota) + " " + toString(int(siegeTimer)) + "s",
+            14.0, Palette.danger, 21)
+    }
+}
+
+fun drawCourtTab() {
+    drawText(300.0, 190.0, courtLine(), 19.0, Palette.accent, 42)
+    if (courtState == 0) {
+        drawText(300.0, 240.0,
+            tr("Relics ", "Reliquias ") + toString(relicsFound) + "/4" +
+                tr("   echoes slain ", "   ecos muertos ") +
+                toString(echoesSlain),
+            17.0, Palette.text, 42)
+        drawText(300.0, 290.0,
+            tr("1 — open Act IV when the Court can arrive",
+                "1 — abrir el Acto IV cuando la Corte pueda llegar"),
+            17.0, Palette.muted, 42)
+        return
+    }
+    for (index in 1 until 7) {
+        val y = 226.0 + (index - 1) * 52.0
+        val marker = if (index == courtEdict) { ">" } else { " " }
+        drawText(300.0, y, marker + toString(index) + ". " + edictName(index),
+            19.0, if (index == courtEdict) { Palette.accent } else { Palette.text }, 42)
+        drawText(600.0, y, edictFavour(index), 15.0, Palette.good, 42)
+        drawText(600.0, y + 22.0, edictPrice(index), 15.0, Palette.danger, 42)
+    }
+    drawText(300.0, 548.0,
+        tr("7 duel · 8 forge greater relic · 9 defy the Court",
+            "7 duelo · 8 forjar reliquia mayor · 9 desafiar a la Corte"),
+        17.0, Palette.text, 42)
+    drawText(300.0, 578.0,
+        tr("Duels ", "Duelos ") + toString(courtDuelsWon) + "/" +
+            toString(courtDuelsLost) +
+            tr("   sieges ", "   asedios ") + toString(siegesSurvived) +
+            tr("   greater relics ", "   reliquias mayores ") +
+            toString(greaterRelics) + "/4",
+        16.0, Palette.muted, 42)
+    drawText(300.0, 608.0,
+        tr("Greater relic: ", "Reliquia mayor: ") +
+            toString(greaterRelicShardCost()) +
+            tr(" shards + ", " fragmentos + ") +
+            toString(greaterRelicGoldCost()) + "g",
+        16.0, Palette.muted, 42)
+}
+
+fun updateCourtTabKeys() {
+    if (courtState == 0) {
+        if (keyPressed("1")) { openAct4() }
+        return
+    }
+    for (index in 1 until 7) {
+        if (keyPressed(toString(index))) { issueEdict(index) }
+    }
+    if (keyPressed("7")) {
+        if (callDuel()) { scenePop() }
+    }
+    if (keyPressed("8")) {
+        for (index in 1 until 5) {
+            if (!hasGreaterRelic(index)) {
+                forgeGreaterRelic(index)
+                return
+            }
+        }
+    }
+    if (keyPressed("9")) { defyCourt() }
+}
+
 fun drawInventoryScene() {
     drawWorld()
     drawRect(0.0, 0.0, worldWidth, worldHeight, "#aa000000", 40)
@@ -7018,8 +7660,10 @@ fun drawInventoryScene() {
         tr("FACTIONS & DIRECTOR", "FACCIONES Y DIRECTOR")
     } else if (inventoryTab == 2) {
         tr("JOURNAL", "DIARIO")
-    } else {
+    } else if (inventoryTab == 3) {
         tr("OATHS & FORGE", "JURAMENTOS Y FORJA")
+    } else {
+        tr("THE ASHEN COURT", "LA CORTE DE CENIZA")
     }
     drawText(300.0, 112.0, title, 36.0 * textScale, Palette.accent, 42)
     drawText(300.0, 146.0,
@@ -7102,6 +7746,8 @@ fun drawInventoryScene() {
             17.0, Palette.muted, 42)
     } else if (inventoryTab == 3) {
         drawOathTab()
+    } else if (inventoryTab == 4) {
+        drawCourtTab()
     } else {
         val entry = journalPage + 1
         drawText(300.0, 210.0,
@@ -7140,7 +7786,7 @@ scene inventory {
             return
         }
         if (keyPressed("tab") || keyPressed("x")) {
-            inventoryTab = (inventoryTab + 1) % 4
+            inventoryTab = (inventoryTab + 1) % 5
             playSound("menu-move", 0.55, 1.1)
         }
         if (inventoryTab == 0) {
@@ -7152,6 +7798,7 @@ scene inventory {
             if (keyPressed("u")) { transmuteSatchel() }
         }
         if (inventoryTab == 3) { updateOathTabKeys() }
+        if (inventoryTab == 4) { updateCourtTabKeys() }
         if (inventoryTab == 2) {
             if (keyPressed("right") && journalPage < journalUnlocked - 1) {
                 journalPage += 1
@@ -7657,7 +8304,7 @@ scene settings {
 // ---------------------------------------------------------------------------
 
 fun boot() {
-    saveSetVersion(6)
+    saveSetVersion(7)
     sceneGo("menu")
     sceneEnter("menu")
 }
@@ -7713,5 +8360,10 @@ fun summary(): String {
         ":" + toString(contractState) +
         " rifts=" + toString(riftsClosed) +
         " echo=" + toString(echoTier) + "/" + toString(echoesSlain) +
-        " bond=" + toString(bondQuestsDone)
+        " bond=" + toString(bondQuestsDone) +
+        " court=" + toString(courtState) + ":" + toString(courtFavor) +
+        " edict=" + toString(courtEdict) +
+        " duels=" + toString(courtDuelsWon) +
+        " sieges=" + toString(siegesSurvived) +
+        " greater=" + toString(greaterRelics)
 }
