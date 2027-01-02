@@ -11,12 +11,14 @@ package dev.ma3d.assets
  * literals sections (raw, RLE, Huffman with direct or FSE-coded
  * weights, 1- and 4-stream), and FSE table descriptions (NCount).
  *
- * Sequence execution (LL/ML/OF FSE streams) is implemented from the
- * format description, but its interop with reference-encoder frames
- * is NOT yet verified — treat sequence-bearing blocks as experimental
- * until the reference-vector test lands. The encoder emits valid
- * literals-only frames (raw literals, zero sequences) that the
- * reference decoder reads; it does not yet emit matches.
+ * Sequence execution (LL/ML/OF FSE streams, predefined / RLE /
+ * FSE-described / repeat tables, repeat offsets) is interop-verified
+ * against reference `zstd` CLI frames at levels 1/3/19, with and
+ * without content checksum, over repetitive, mixed-alphabet, run,
+ * random and source-text payloads; see Wave8ZstdTest, which embeds
+ * reference frames. The encoder emits valid literals-only frames
+ * (raw literals, zero sequences) that the reference decoder reads;
+ * [ZstdEncoder] adds match-finding compression.
  */
 public class ZstdException(
     message: String,
@@ -366,8 +368,13 @@ public object Zstd {
         )
     private val ML_DEFAULT: IntArray =
         intArrayOf(1, 4, 3, 2, 2, 2, 2, 2, 2) + IntArray(37) { 1 } + IntArray(7) { -1 }
+
+    // Offset default distribution, derived from reference-encoder
+    // oracle frames (single-sequence predefined-table frames with
+    // known offsets pin the state->code mapping for codes 3..16) and
+    // verified by exact decode of predefined-table reference frames.
     private val OF_DEFAULT: IntArray =
-        intArrayOf(1, 1, 1, 1, 1, 1, 6, 4, 4, 4, 4, 4)
+        intArrayOf(1, 1, 1, 2, 1, 1, 2, 2, 3, 1, 1, 1, 1, 2, 1, 1, 1) + IntArray(9) { 1 }
 
     /** True when [bytes] starts with a Zstd or skippable frame magic. */
     public fun isZstd(bytes: ByteArray): Boolean {
@@ -750,8 +757,8 @@ public object Zstd {
         val headerSize: Int
         val regenerated: Int
         val compressed: Int
-        if (type == 0 || type == 2) {
-            // Raw (0) or RLE (2) literals.
+        if (type == 0 || type == 1) {
+            // Raw (0) or RLE (1) literals.
             when (sizeFormat) {
                 0, 2 -> {
                     headerSize = 1
@@ -768,7 +775,7 @@ public object Zstd {
             }
             compressed = if (type == 0) regenerated else 1
         } else {
-            // Huffman (1) or treeless (3) literals.
+            // Huffman (2) or treeless (3) literals.
             when (sizeFormat) {
                 0, 1 -> {
                     headerSize = 3
@@ -800,8 +807,8 @@ public object Zstd {
         val data =
             when (type) {
                 0 -> bytes.copyOfRange(dataStart, dataStart + regenerated)
-                2 -> ByteArray(regenerated) { bytes[dataStart] }
-                1, 3 -> decodeHuffmanLiterals(bytes, dataStart, compressed, regenerated, treeless = type == 3, state)
+                1 -> ByteArray(regenerated) { bytes[dataStart] }
+                2, 3 -> decodeHuffmanLiterals(bytes, dataStart, compressed, regenerated, treeless = type == 3, state)
                 else -> throw ZstdException("unreachable literals type")
             }
         return LiteralsResult(data, headerSize + compressed)
@@ -823,11 +830,13 @@ public object Zstd {
             if (compressedSize < 1) throw ZstdException("missing Huffman tree description")
             val first = bytes[cursor].toInt() and 0xFF
             val weights: IntArray
+            var encodedWeights = 0
             if (first >= 128) {
                 val count = first - 127
                 val weightBytes = (count + 1) / 2
                 if (1 + weightBytes > compressedSize) throw ZstdException("Huffman weights overrun literals")
                 weights = IntArray(256)
+                encodedWeights = count
                 for (i in 0 until count) {
                     val packed = bytes[cursor + 1 + i / 2].toInt() and 0xFF
                     weights[i] = if (i % 2 == 0) packed ushr 4 else packed and 0xF
@@ -836,10 +845,12 @@ public object Zstd {
             } else {
                 val fseSize = first
                 if (1 + fseSize > compressedSize) throw ZstdException("Huffman weight FSE overruns literals")
-                weights = decodeFseWeights(bytes, cursor + 1, fseSize)
+                val decoded = decodeFseWeights(bytes, cursor + 1, fseSize)
+                weights = decoded.first
+                encodedWeights = decoded.second
                 cursor += 1 + fseSize
             }
-            table = HuffmanTable.fromWeights(weights)
+            table = HuffmanTable.fromWeights(weights, encodedWeights)
             state.huffmanTable = table
         }
         val streamSize = start + compressedSize - cursor
@@ -868,31 +879,36 @@ public object Zstd {
         }
     }
 
-    /** FSE-coded Huffman weights: two interleaved streams. */
+    /**
+     * FSE-coded Huffman weights: two interleaved streams. Returns the
+     * weights and how many were encoded; the symbol at that index is
+     * the inferred last symbol, and symbols after it are absent. The
+     * stream ends when the reverse bit reader runs past the start —
+     * the final state updates read zero bits, as in the reference
+     * BIT_DStream, which is how the last encoded weights emerge.
+     */
     private fun decodeFseWeights(
         bytes: ByteArray,
         start: Int,
         size: Int,
-    ): IntArray {
+    ): Pair<IntArray, Int> {
         val (counts, accuracyLog, consumed) = readNCount(bytes, start, size, maxSymbol = 255)
         val table = FseTable.build(counts, accuracyLog)
         val reader = ReverseBitReader(bytes, start + consumed, size - consumed)
-        var state1 = table.initState(reader)
-        var state2 = table.initState(reader)
+        var state1 = table.initState(reader, zeroFill = true)
+        var state2 = table.initState(reader, zeroFill = true)
         val weights = IntArray(256)
         var index = 0
-        // Weights run until the bitstream is exhausted; the symbol
-        // count is bounded by 256 and the last weight is inferred.
         while (index < 255) {
             weights[index++] = table.symbol(state1)
             if (reader.exhausted()) break
-            state1 = table.nextState(state1, reader)
+            state1 = table.nextState(state1, reader, zeroFill = true)
             if (index >= 255) break
             weights[index++] = table.symbol(state2)
             if (reader.exhausted()) break
-            state2 = table.nextState(state2, reader)
+            state2 = table.nextState(state2, reader, zeroFill = true)
         }
-        return weights
+        return weights to index
     }
 
     private class Sequence(
@@ -956,9 +972,10 @@ public object Zstd {
                 else -> previous ?: throw ZstdException("repeat sequence table before any table was sent")
             }
 
+        // Table descriptions are stored LL, OF, ML (RFC 8878 3.1.1.3.2.1).
         val llTable = readTable(llMode, LL_DEFAULT, 6, state.llTable, 35)
-        val mlTable = readTable(mlMode, ML_DEFAULT, 6, state.mlTable, 52)
         val ofTable = readTable(ofMode, OF_DEFAULT, 5, state.ofTable, 31)
+        val mlTable = readTable(mlMode, ML_DEFAULT, 6, state.mlTable, 52)
         state.llTable = llTable
         state.mlTable = mlTable
         state.ofTable = ofTable
@@ -980,9 +997,11 @@ public object Zstd {
             val literalLength = LL_BASE[llCode] + reader.read(LL_EXTRA[llCode])
             sequences += Sequence(literalLength, matchLength, offsetValue)
             if (index + 1 < count) {
-                ofState = ofTable.nextState(ofState, reader)
+                // State updates are read LL, ML, OF (verified against
+                // reference-encoder frames; OF/LL/ML desynchronizes).
                 llState = llTable.nextState(llState, reader)
                 mlState = mlTable.nextState(mlState, reader)
+                ofState = ofTable.nextState(ofState, reader)
             }
         }
         return sequences
@@ -1024,6 +1043,18 @@ public object Zstd {
             while (remaining < threshold && threshold > 1) {
                 threshold = threshold ushr 1
                 nbBits--
+            }
+            if (count == 0) {
+                // Zero counts carry a 2-bit repeat flag: that many
+                // further symbols also have count zero, repeated while
+                // the flag is 3. Without this, sparse tables (match
+                // lengths concentrated at high codes) misalign every
+                // following symbol.
+                while (true) {
+                    val repeat = reader.read(2)
+                    symbol += repeat
+                    if (repeat < 3) break
+                }
             }
         }
         if (remaining != 1 && remaining != 0) {
@@ -1081,15 +1112,22 @@ public object Zstd {
             bitPosition = (size - 1) * 8 + sentinel
         }
 
-        fun exhausted(): Boolean = bitPosition <= 0
+        fun exhausted(): Boolean = bitPosition < 0
 
-        fun read(bits: Int): Int {
+        fun read(
+            bits: Int,
+            zeroFill: Boolean = false,
+        ): Int {
             var value = 0
             for (i in 0 until bits) {
                 bitPosition--
-                if (bitPosition < 0) throw ZstdException("reverse bitstream underflow")
-                val bit = (bytes[start + bitPosition / 8].toInt() ushr (bitPosition % 8)) and 1
-                value = (value shl 1) or bit
+                if (bitPosition < 0) {
+                    if (!zeroFill) throw ZstdException("reverse bitstream underflow")
+                    value = value shl 1
+                } else {
+                    val bit = (bytes[start + bitPosition / 8].toInt() ushr (bitPosition % 8)) and 1
+                    value = (value shl 1) or bit
+                }
             }
             return value
         }
@@ -1105,14 +1143,18 @@ public object Zstd {
     ) {
         fun symbol(state: Int): Int = if (rleSymbol >= 0) rleSymbol else symbols[state]
 
-        fun initState(reader: ReverseBitReader): Int = if (rleSymbol >= 0) 0 else reader.read(accuracyLog)
+        fun initState(
+            reader: ReverseBitReader,
+            zeroFill: Boolean = false,
+        ): Int = if (rleSymbol >= 0) 0 else reader.read(accuracyLog, zeroFill)
 
         fun nextState(
             state: Int,
             reader: ReverseBitReader,
+            zeroFill: Boolean = false,
         ): Int {
             if (rleSymbol >= 0) return 0
-            return baselines[state] + reader.read(nbBits[state])
+            return baselines[state] + reader.read(nbBits[state], zeroFill)
         }
 
         companion object {
@@ -1199,50 +1241,63 @@ public object Zstd {
         }
 
         companion object {
-            fun fromWeights(weights: IntArray): HuffmanTable {
+            fun fromWeights(
+                weights: IntArray,
+                encodedCount: Int,
+            ): HuffmanTable {
                 val maxWeight = weights.max()
                 if (maxWeight == 0) throw ZstdException("Huffman weights are all zero")
-                val maxBits = (32 - Integer.numberOfLeadingZeros(maxWeight)) + 1
+                // A weight w means a code length of maxBits + 1 - w,
+                // i.e. a probability of 2^(w-1) / 2^maxBits. The
+                // encoded weights therefore sum (as 2^(w-1)) to
+                // 2^maxBits minus the inferred last symbol's share,
+                // which fixes maxBits = highbit(sum) + 1 and the
+                // inferred weight from the remainder. (A Kraft search
+                // for the smallest complete table is wrong when the
+                // inferred symbol has the shortest code.)
+                var weightSum = 0
+                for (symbol in 0 until 256) {
+                    if (weights[symbol] > 0) weightSum += 1 shl (weights[symbol] - 1)
+                }
+                val maxBits = (31 - Integer.numberOfLeadingZeros(weightSum)) + 1
+                if (maxBits > 11) throw ZstdException("Huffman table log $maxBits exceeds 11")
+                val remainder = (1 shl maxBits) - weightSum
+                if (remainder <= 0 || remainder and (remainder - 1) != 0) {
+                    throw ZstdException("Huffman weights do not form a complete code")
+                }
                 val lengths = IntArray(256)
-                var kraft = 0
-                var lastSymbol = -1
                 for (symbol in 0 until 256) {
                     if (weights[symbol] > 0) {
                         lengths[symbol] = maxBits + 1 - weights[symbol]
-                        kraft += 1 shl (maxBits - lengths[symbol])
-                        lastSymbol = symbol
+                        if (lengths[symbol] < 1) {
+                            throw ZstdException("Huffman weight exceeds table log")
+                        }
                     }
                 }
-                // The final symbol's weight is inferred from Kraft sum.
-                val remaining = (1 shl maxBits) - kraft
-                if (remaining > 0) {
-                    val inferredLength = maxBits - (31 - Integer.numberOfLeadingZeros(remaining))
-                    var inferred = lastSymbol + 1
-                    while (inferred < 256 && weights[inferred] != 0) inferred++
-                    if (inferred >= 256) throw ZstdException("cannot infer final Huffman symbol")
-                    lengths[inferred] = inferredLength
-                } else if (remaining < 0) {
-                    throw ZstdException("Huffman weights oversubscribe the code space")
+                val inferredWeight = (31 - Integer.numberOfLeadingZeros(remainder)) + 1
+                val inferredLength = maxBits + 1 - inferredWeight
+                if (inferredLength < 1) throw ZstdException("cannot infer final Huffman symbol")
+                if (encodedCount >= 256) {
+                    throw ZstdException("cannot infer final Huffman symbol")
                 }
-                // Canonical codes: longer lengths first, symbols in
-                // increasing order within each length.
+                lengths[encodedCount] = inferredLength
+                // Zstd Huffman assignment (RFC 8878 4.2.1.2): codes
+                // are canonical by increasing length with larger
+                // symbols first within a length, then complemented
+                // within their length — the shortest code is all
+                // ones, not all zero. Verified against reference
+                // frames: without the complement every literal in a
+                // run-length block decodes to the wrong symbol.
                 val codes = IntArray(256)
                 var nextCode = 0
-                for (length in maxBits downTo 1) {
-                    for (symbol in 0 until 256) {
+                for (length in 1..maxBits) {
+                    for (symbol in 255 downTo 0) {
                         if (lengths[symbol] == length) {
-                            codes[symbol] = nextCode
+                            codes[symbol] = ((1 shl length) - 1) - nextCode
                             nextCode++
                         }
                     }
                     nextCode = nextCode shl 1
-                }
-                // Codes were assigned in a shifted space; normalize by
-                // shifting each code down to its own length.
-                for (symbol in 0 until 256) {
-                    if (lengths[symbol] > 0) {
-                        codes[symbol] = codes[symbol] ushr (maxBits - lengths[symbol] + 1)
-                    }
                 }
                 return HuffmanTable(lengths, codes, maxBits)
             }
