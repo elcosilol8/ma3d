@@ -14,9 +14,12 @@
 //! truncated input is data, not a bug. This matches the engine rule
 //! "typed results, no exceptions" (ADR-0029) across the FFI boundary.
 
+pub mod base64;
 pub mod deflate;
+pub mod delta;
 pub mod intseq;
 pub mod json;
+pub mod lz4;
 pub mod sha256;
 
 pub use deflate::{compress, decompress, MAX_DECOMPRESSED_BYTES};
